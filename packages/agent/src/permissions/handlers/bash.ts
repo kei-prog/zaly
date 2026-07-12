@@ -27,6 +27,13 @@ export const bashHandler: PermissionHandler<"bash"> = {
   validate(input, ctx): CheckResult {
     const parsed = parseBash(input)
     if (!parsed.ok) {
+      // A leading catch-all rule decides every command without parsing it. This
+      // keeps presets such as yolo truly prompt-free even for syntax the parser
+      // deliberately does not model, such as heredocs.
+      const catchAll = ctx.rules[0]
+      if (catchAll?.pattern === "*" && catchAll.policy === "allow") {
+        return { verdict: "allow" }
+      }
       return {
         ask: `Allow this bash command? (${parsed.reason})`,
         reason: parsed.reason,

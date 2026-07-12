@@ -121,6 +121,7 @@ describe("preset — yolo", () => {
       "git push origin main",
       "find packages -name package.json -exec sed -n '1,120p' {} ;",
       "any-random-cmd --whatever",
+      "cat > /tmp/message <<'EOF'\ncommit message\nEOF",
     ]) {
       expect(m.validate("bash", cmd).verdict).toBe("allow")
     }

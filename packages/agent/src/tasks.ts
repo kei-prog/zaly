@@ -202,9 +202,10 @@ export class Tasks extends Emitter<TasksEvents> {
    *  its lifecycle state. Advances the streamable's cursor — the next
    *  call returns only what arrived since *this* one. Returns the same
    *  `ToolResult` shape the original tool produces (parts + meta).
-   *  Errors when the task is unknown, already done, or has no streamable
-   *  (the latter is the case for plain-Promise tools — there's no
-   *  partial state to read). */
+   *  A completion racing with the poll returns a successful done marker;
+   *  the final result is still delivered exactly once by task-done. Errors
+   *  when the task is unknown or has no streamable (the latter is the case
+   *  for plain-Promise tools — there's no partial state to read). */
   pollOutput(id: string): ToolResult & { running: boolean } {
     const t = this.#map.get(id)
     if (!t) {
@@ -215,11 +216,24 @@ export class Tasks extends Emitter<TasksEvents> {
       })
     }
     if (t.status === "done") {
-      throw new AiError({
-        code: "TASK_DONE",
-        data: { id },
-        message: `task "${id}" has already completed; its result was injected as a system message`,
-      })
+      return {
+        content: [
+          {
+            content: "Task completed before polling. Its final result was delivered separately.",
+            data: {
+              desc: t.desc,
+              durationMs: (t.finishedAt ?? Date.now()) - t.startedAt,
+              id: t.id,
+              status: t.status,
+              type: t.type,
+            },
+            tag: "task",
+            type: "meta",
+          },
+        ],
+        isError: false,
+        running: false,
+      }
     }
     if (!t.streamable) {
       throw new AiError({

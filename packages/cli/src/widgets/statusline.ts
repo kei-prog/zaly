@@ -29,6 +29,9 @@ export const statusline = widget((props: AppState) =>
         components.push(s.primary.bold("zaly"))
 
         if (props.status !== "ready") components.push(s.accent(props.status))
+        if (props.backgroundTasks > 0) {
+          components.push(s.accent(`bg ${fmt(props.backgroundTasks)}`))
+        }
 
         if (props.scroll.offset < props.scroll.total) {
           const pct = Math.round((props.scroll.offset / props.scroll.total) * 100)

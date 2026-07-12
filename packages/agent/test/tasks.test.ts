@@ -404,12 +404,25 @@ describe("Tasks.pollOutput / hasNewOutput", () => {
     expect(() => tasks.pollOutput("missing")).toThrow(/no task with id/)
   })
 
-  test("pollOutput on a done task → TASK_DONE", async () => {
+  test("pollOutput on a done task returns a non-duplicating done marker", async () => {
     const tasks = new Tasks()
     tasks.$tools = [syncTool]
     await tasks.run([callOf("sync", { value: "x" })], {})
     const id = tasks.finished()[0].id
-    expect(() => tasks.pollOutput(id)).toThrow(/already completed/)
+    const result = tasks.pollOutput(id)
+
+    expect(result.isError).toBe(false)
+    expect(result.running).toBe(false)
+    expect(result.content).toEqual([
+      expect.objectContaining({
+        content: expect.stringContaining("final result was delivered separately"),
+        data: expect.objectContaining({ id, status: "done" }),
+        tag: "task",
+        type: "meta",
+      }),
+    ])
+    expect(JSON.stringify(result.content)).not.toContain('"result"')
+    expect(JSON.stringify(result.content)).not.toContain('"x"')
   })
 
   test("pollOutput on a non-streamable running task → NOT_STREAMABLE", async () => {

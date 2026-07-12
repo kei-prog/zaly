@@ -115,6 +115,18 @@ export function attachState(agent: Agent, state: AppState): void {
       const err = agent.lastStop?.error
       if (err) console.error(`${err.name}: ${err.message}`)
     })
+  const syncBackgroundTasks = () => {
+    state.backgroundTasks = agent.tasks.running().length
+  }
+  agent.tasks
+    .on("task-added", syncBackgroundTasks)
+    .on("task-done", syncBackgroundTasks)
+    .on("task-removed", syncBackgroundTasks)
+  // Completions inside the grace window are folded into the tool round and
+  // intentionally do not emit task-done. tool-result closes that UI gap.
+  agent.on("tool-result", syncBackgroundTasks)
+
   agent.ctx.on("session", () => (state.usage = agent.usage))
   state.usage = agent.usage
+  syncBackgroundTasks()
 }

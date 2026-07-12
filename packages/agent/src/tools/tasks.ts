@@ -55,13 +55,12 @@ export const taskListTool = defineTool({
 export const taskPollTool = defineTool({
   name: "task_poll",
   desc:
-    "Read the latest incremental output from a running task. Returns " +
-    "only what's arrived since the previous `task_poll` (or since the " +
-    "task's running placeholder was first surfaced). Use when a heartbeat " +
-    "flagged a task with `*new*`, or to peek at progress on a long " +
-    "command (build, test run, tail -f). Errors if the task is already " +
-    "done (its result was injected as a system message) or has no " +
-    "streaming output.",
+    "Read incremental output only when a heartbeat flagged a running task " +
+    "with `*new*`, or when the user explicitly asks for live progress. Do " +
+    "not poll merely to detect completion: final results are injected " +
+    "automatically. Returns only output since the previous poll. If completion " +
+    "races with the poll, returns a done marker without duplicating the final " +
+    "result. Errors when the task has no streaming output.",
   parallel: true,
   params: Type.Object({
     id: Type.String({ description: "Task id to poll." }),

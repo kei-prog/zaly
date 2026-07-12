@@ -44,6 +44,7 @@ export class App {
   #stickyLogs: Node[] = []
 
   #state = createStore<AppState>({
+    backgroundTasks: 0,
     busy: true,
     loading: true,
     scroll: { below: 0, offset: 0, total: 0 },

@@ -43,6 +43,8 @@ export interface Flags {
 
 export type AppState = {
   step: number
+  /** Number of pending or running background tasks. */
+  backgroundTasks: number
   /** Whether the agent is currently processing a request. */
   busy: boolean
   /** True if the agent is busy, or the app is doing something like OAuth login. */

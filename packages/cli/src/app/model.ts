@@ -74,9 +74,33 @@ export async function pickModel(
   })
 
   if (!ret) return
+  model.active = await loadAuthenticatedModel(app, ret.model.id)
   void app.config.state.update({ lastModel: ret.model.id })
-  model.active = await model.load(ret.model.id)
   return model.active
+}
+
+async function loadAuthenticatedModel(app: App, id: string, apiKey?: string): Promise<Model> {
+  const models = await app.ctx.models()
+  const spec = await models.get(id)
+
+  // An explicit key is applied as a model override by ModelCollection.load,
+  // so it is valid even when the provider has no stored credentials.
+  if (spec && !apiKey) {
+    const auth = await app.ctx.auth()
+    if (auth.needAuth(spec.provider) && !(await auth.getAuth(spec))) {
+      const alternatives = await models.list({
+        auth: true,
+        filter: (candidate) => candidate.model === spec.model,
+      })
+      const alternative = alternatives.find((candidate) => candidate.id !== id)
+      const suggestion = alternative
+        ? ` Authenticated alternative: \`${alternative.id}\`. Select it with \`/model\`.`
+        : ` Use \`/login\` to authenticate with ${spec.provider.name}.`
+      throw new Error(`No authentication available for \`${id}\`.${suggestion}`)
+    }
+  }
+
+  return await models.load({ apiKey, id })
 }
 
 export async function bootstrapModel(
@@ -98,7 +122,7 @@ export async function bootstrapModel(
   const model = await ctx.models()
   if (model.active && !opts.force) return
   try {
-    model.active = await model.load({ apiKey: ctx.flags.apiKey, id: modelId })
+    model.active = await loadAuthenticatedModel(app, modelId, ctx.flags.apiKey)
     // Only update lastModel from flags if it could actually be loaded
     if (ctx.flags.model) void app.config.state.update({ lastModel: ctx.flags.model })
   } catch (error) {

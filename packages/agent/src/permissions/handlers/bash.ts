@@ -25,13 +25,16 @@ import { TOOLS } from "../../utils/bash/tools.ts"
  */
 export const bashHandler: PermissionHandler<"bash"> = {
   validate(input, ctx): CheckResult {
+    const firstRule = ctx.rules.at(0)
+    const allowUnparsed = firstRule?.pattern === "*" && firstRule.policy === "allow"
+    const fallbackRule = ctx.rules.find((rule) => rule.pattern === "*")
+    const allowDynamicFallback = fallbackRule?.policy === "allow"
     const parsed = parseBash(input)
     if (!parsed.ok) {
       // A leading catch-all rule decides every command without parsing it. This
       // keeps presets such as yolo truly prompt-free even for syntax the parser
       // deliberately does not model, such as heredocs.
-      const catchAll = ctx.rules[0]
-      if (catchAll?.pattern === "*" && catchAll.policy === "allow") {
+      if (allowUnparsed) {
         return { verdict: "allow" }
       }
       return {
@@ -49,7 +52,9 @@ export const bashHandler: PermissionHandler<"bash"> = {
       // Bash rule match for the command itself. Resolve this before the
       // conservative safety checks so explicit allow-all presets like yolo can
       // mean exactly that instead of degrading to an unimplemented ask prompt.
-      const cmdVerdict = resolveRules(ctx.rules, seg) ?? "ask"
+      const cmdRule = resolveRule(ctx.rules, seg)
+      const cmdVerdict = cmdRule?.policy ?? "ask"
+      const allowDynamicPaths = cmdVerdict === "allow" && allowDynamicFallback
       if (seg.hasCommandSubst && cmdVerdict !== "allow") {
         return {
           ask: `Allow command substitution in \`${seg.cmd}\`?`,
@@ -84,6 +89,7 @@ export const bashHandler: PermissionHandler<"bash"> = {
 
       for (const path of reads) {
         if (seg.dyn?.has(path)) {
+          if (allowDynamicPaths) continue
           segVerdict = combine(segVerdict, "ask")
           segReason ??= `${seg.cmd}: read ${path}: dynamic path`
           suggestions.push({
@@ -104,6 +110,7 @@ export const bashHandler: PermissionHandler<"bash"> = {
       if (segVerdict !== "deny") {
         for (const path of writes) {
           if (seg.dyn?.has(path)) {
+            if (allowDynamicPaths) continue
             segVerdict = combine(segVerdict, "ask")
             segReason ??= `${seg.cmd}: write ${path}: dynamic path`
             suggestions.push({
@@ -218,9 +225,6 @@ export function matchRule(rule: Rule, seg: Segment): boolean {
 }
 
 /** First-match-wins resolution. Returns `undefined` if no rule matches. */
-function resolveRules(rules: readonly Rule[], seg: Segment): Verdict | undefined {
-  for (const r of rules) {
-    if (matchRule(r, seg)) return r.policy
-  }
-  return undefined
+function resolveRule(rules: readonly Rule[], seg: Segment): Rule | undefined {
+  return rules.find((rule) => matchRule(rule, seg))
 }

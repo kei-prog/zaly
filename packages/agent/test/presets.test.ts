@@ -122,6 +122,8 @@ describe("preset — yolo", () => {
       "find packages -name package.json -exec sed -n '1,120p' {} ;",
       "any-random-cmd --whatever",
       "cat > /tmp/message <<'EOF'\ncommit message\nEOF",
+      'for f in /tmp/a /tmp/b; do cat "$f"; done',
+      'echo ok > "/tmp/$f"',
     ]) {
       expect(m.validate("bash", cmd).verdict).toBe("allow")
     }
@@ -137,6 +139,14 @@ describe("preset — yolo", () => {
     // yolo doesn't override that.
     expect(m.validate("read", `${cwd}/.env`).verdict).toBe("deny")
   })
+})
+
+test("dynamic paths still ask outside yolo", () => {
+  for (const preset of ["readonly", "permissive"] as const) {
+    const m = manager(preset)
+    expect(m.validate("bash", 'cat "$f"').verdict).toBe("ask")
+    expect(m.validate("bash", 'echo ok > "/tmp/$f"').verdict).toBe("ask")
+  }
 })
 
 describe("preset overrides", () => {
@@ -160,6 +170,22 @@ describe("preset overrides", () => {
     })
     expect(base.validate("bash", "my-tool --foo").verdict).toBe("ask")
     expect(extended.validate("bash", "my-tool --foo").verdict).toBe("allow")
+  })
+
+  test("overrides preserve yolo dynamic path fallback for allowed commands", () => {
+    const m = manager("yolo", {
+      rules: { allow: ["bash(cat:*)"], deny: ["bash(ls:*)"] },
+    })
+    expect(m.validate("bash", "ls -la").verdict).toBe("deny")
+    expect(m.validate("bash", 'cat "$f"').verdict).toBe("allow")
+    expect(m.validate("bash", 'echo ok > "/tmp/$f"').verdict).toBe("allow")
+  })
+
+  test("catch-all overrides shadow the yolo dynamic path fallback", () => {
+    const m = manager("yolo", {
+      rules: { allow: ["bash(cat:*)"], ask: ["bash"] },
+    })
+    expect(m.validate("bash", 'cat "$f"').verdict).toBe("ask")
   })
 })
 

@@ -41,6 +41,7 @@ export type AcpSelectChoice = {
 export type AcpBackendEvents = {
   message: { message: Message }
   pending: { messages: Message[] }
+  "pending-discard": { messages: Message[] }
   "session-reset": Record<string, never>
   state: Record<string, never>
   status: { status: AgentStatus }
@@ -104,6 +105,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #tools = new Map<string, TrackedToolCall>()
   #queue: Message[][] = []
   #running?: Promise<AgentStopKind>
+  #inFlight = new Map<number, Promise<void>>()
+  #nextInFlightId = 1
   #lastReplyText = ""
   #replaying = false
   #suppressReplay = false
@@ -139,6 +142,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     })
     this.#client.on("exit", ({ code, exitSignal }) => {
       if (this.#disposed) return
+      this.#discardQueue()
       const err = new Error(
         `ACP agent \`${this.agent.label}\` exited unexpectedly (${exitSignal ?? `code ${code ?? "unknown"}`})`
       )
@@ -452,27 +456,45 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     return true
   }
 
+  get supportsConcurrentPrompt(): boolean {
+    if (this.agent.id === "agy") return true
+    const cmd0 = this.agent.command[0]
+    if (cmd0 && /(?:^|[/\\])agy(?:\.exe)?$/i.test(cmd0)) return true
+    const name = this.#initResult?.agentInfo?.name?.toLowerCase()
+    return name !== undefined && (name === "agy" || name.includes("antigravity"))
+  }
+
   send(message: Message | Message[]): void {
     if (this.#disposed) return
     const messages = Array.isArray(message) ? message : [message]
     if (messages.length === 0) return
     for (const m of messages) m.id ??= uuidv7()
-    this.#queue.push(messages)
     void this.emit("pending", { messages })
+    if (this.supportsConcurrentPrompt && this.#sessionId) {
+      void this.#dispatchConcurrent(messages)
+      return
+    }
+    this.#queue.push(messages)
     if (!this.#running) void this.#drain()
   }
 
   stop(): void {
-    this.#queue = []
-    if (this.#running && this.#sessionId) {
+    this.#discardQueue()
+    if ((this.#running || this.#inFlight.size > 0) && this.#sessionId) {
       this.#client.cancel(this.#sessionId)
     }
   }
 
   async waitIdle(): Promise<void> {
-    while (this.#running) {
-      // oxlint-disable-next-line no-await-in-loop
-      await this.#running
+    while (this.#running || this.#inFlight.size > 0) {
+      if (this.#running) {
+        // oxlint-disable-next-line no-await-in-loop
+        await this.#running
+      }
+      if (this.#inFlight.size > 0) {
+        // oxlint-disable-next-line no-await-in-loop
+        await Promise.all(this.#inFlight.values())
+      }
     }
   }
 
@@ -524,7 +546,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   async dispose(): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
-    this.#queue = []
+    this.#discardQueue()
     this.#stateFile?.remove()
     if (this.#sessionId && !this.#client.closed) {
       await Promise.race([
@@ -696,6 +718,72 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     void this.emit("status", { status })
   }
 
+  #discardQueue(): void {
+    if (this.#queue.length === 0) return
+    const dropped = this.#queue.splice(0).flat()
+    if (dropped.length > 0) {
+      void this.emit("pending-discard", { messages: dropped })
+    }
+  }
+
+  #dispatchConcurrent(batch: Message[]): Promise<void> {
+    const prompt = messagesToAcpPrompt(batch)
+    for (const m of batch) void this.emit("message", { message: m })
+    if (prompt.length === 0) return Promise.resolve()
+
+    const hadInFlight = this.#inFlight.size > 0
+    if (!hadInFlight) {
+      this.#tools.clear()
+      this.#quotaStuck = false
+      this.#quotaError = undefined
+    }
+    this.#lastReplyText = ""
+    this.#setStatus("streaming")
+
+    const id = this.#nextInFlightId++
+    const task = (async () => {
+      try {
+        const res = await this.#client.prompt({ prompt, sessionId: this.#sessionId })
+        this.#usage.addPromptUsage(res.usage)
+        const kind: AgentStopKind = res.stopReason === "cancelled" ? "aborted" : "natural"
+        this.#lastStop = { kind, reason: res.stopReason }
+        this.#inFlight.delete(id)
+
+        if (this.#inFlight.size === 0) {
+          this.#tools.clear()
+          void this.emit("step-end", {})
+          void this.emit("state", {})
+          if (isQuotaErrorText(this.#lastReplyText)) {
+            this.#markQuotaStuck(this.#lastReplyText.trim())
+          }
+          this.#setStatus("idle")
+          void this.emit("stop", { ...this.#lastStop, status: this.#status })
+        } else {
+          void this.emit("state", {})
+        }
+      } catch (error) {
+        const err = toError(error)
+        this.#lastStop = { error: err, kind: "error", reason: err.message }
+        if (isQuotaErrorText(err.message)) {
+          this.#markQuotaStuck(err.message)
+        }
+        this.#inFlight.delete(id)
+
+        if (this.#inFlight.size === 0) {
+          this.#tools.clear()
+          void this.emit("step-end", {})
+          this.#setStatus("idle")
+          void this.emit("stop", { ...this.#lastStop, status: this.#status })
+        } else {
+          void this.emit("state", {})
+        }
+      }
+    })()
+
+    this.#inFlight.set(id, task)
+    return task
+  }
+
   #drain(): Promise<AgentStopKind> {
     if (this.#running) return this.#running
     this.#running = this.#runLoop().finally(() => {
@@ -730,6 +818,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         }
       } catch (error) {
         const err = toError(error)
+        this.#discardQueue()
         void this.emit("step-end", {})
         this.#lastStop = { error: err, kind: "error", reason: err.message }
         this.#setStatus("idle")

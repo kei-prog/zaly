@@ -181,6 +181,7 @@ class AgentStream {
   onMessage(message: Message): void {
     const pending = message.id ? this.#pending.get(message.id) : undefined
     if (pending && message.id) {
+      this.#flushActive()
       pending.setMessage?.(message)
       pending.setPending(false)
       this.#pending.delete(message.id)
@@ -193,6 +194,28 @@ class AgentStream {
     this.#flushActive()
     for (const { widgets } of entries)
       for (const create of widgets) this.app.renderer.stream.append(create)
+  }
+
+  onPendingDiscard(messages?: readonly Message[]): void {
+    if (!messages) {
+      for (const pending of this.#pending.values()) pending.setPending(false)
+      this.#pending.clear()
+      return
+    }
+    for (const message of messages) {
+      if (!message.id) continue
+      const pending = this.#pending.get(message.id)
+      if (!pending) continue
+      if (message.role === "user" && pending.setMessage) {
+        const content =
+          typeof message.content === "string"
+            ? `${message.content} [cancelled]`
+            : [...message.content, { text: " [cancelled]", type: "text" as const }]
+        pending.setMessage({ ...message, content })
+      }
+      pending.setPending(false)
+      this.#pending.delete(message.id)
+    }
   }
 
   onSessionNode(node: SessionNode<"custom" | "state">): void {
@@ -219,6 +242,7 @@ class AgentStream {
         opts
       )
       acp.on("pending", ({ messages }) => this.onPending(messages), opts)
+      acp.on("pending-discard", ({ messages }) => this.onPendingDiscard(messages), opts)
       acp.on("message", ({ message }) => this.onMessage(message), opts)
       acp.on(
         "stream-event",
@@ -235,7 +259,14 @@ class AgentStream {
       acp.on("tool-calls", ({ calls }) => this.onToolCalls(calls), opts)
       acp.on("tool-result", ({ call, result }) => this.onToolResult(call, result), opts)
       acp.on("step-end", () => this.flush(), opts)
-      acp.on("stop", () => this.flush(), opts)
+      acp.on(
+        "stop",
+        () => {
+          this.flush()
+          this.onPendingDiscard()
+        },
+        opts
+      )
       return this
     }
 

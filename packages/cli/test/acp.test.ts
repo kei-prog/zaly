@@ -556,7 +556,9 @@ test("AcpMcpServer enforces auth and executes real grep, find, and fetch tools o
   const target = createServer((req, res) => {
     if (req.url === "/page") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
-      res.end("<html><head><title>Demo</title></head><body><h1>Hello Zaly</h1><p>Static doc</p></body></html>")
+      res.end(
+        "<html><head><title>Demo</title></head><body><h1>Hello Zaly</h1><p>Static doc</p></body></html>"
+      )
       return
     }
     res.writeHead(200, { "Content-Type": "application/json" })
@@ -629,7 +631,9 @@ test("AcpMcpServer enforces auth and executes real grep, find, and fetch tools o
     arguments: { url: `http://127.0.0.1:${targetPort}/page` },
     name: "fetch",
   })
-  const htmlText = (htmlRes.result.content as { text?: string }[]).map((c) => c.text ?? "").join("\n")
+  const htmlText = (htmlRes.result.content as { text?: string }[])
+    .map((c) => c.text ?? "")
+    .join("\n")
   expect(htmlText).toContain("Hello Zaly")
   expect(htmlText).toContain("Static doc")
 
@@ -637,7 +641,9 @@ test("AcpMcpServer enforces auth and executes real grep, find, and fetch tools o
     arguments: { jsonpath: "$.items[*].name", url: `http://127.0.0.1:${targetPort}/api` },
     name: "fetch",
   })
-  const jsonText = (jsonRes.result.content as { text?: string }[]).map((c) => c.text ?? "").join("\n")
+  const jsonText = (jsonRes.result.content as { text?: string }[])
+    .map((c) => c.text ?? "")
+    .join("\n")
   expect(jsonText).toContain('"first"')
   expect(jsonText).toContain('"second"')
 
@@ -751,4 +757,234 @@ rl.on("line", (line) => {
   expect((records[2].params.mcpServers as unknown[]).length).toBe(1)
   expect(JSON.stringify(records[2].params._meta)).toContain("`fetch`")
   expect(JSON.stringify(records[2].params._meta)).not.toContain("`grep`")
+})
+
+test("AcpBackend dispatches follow-up prompts immediately for agy while background tasks hold the previous prompt open", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-concurrent-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const fakeServer = join(dir, "concurrent-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+let firstPromptId = null
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "agy" } } })
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-concurrent-1" } })
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params.prompt.map((p) => p.text ?? "").join("")
+    if (text === "start timer") {
+      firstPromptId = msg.id
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-concurrent-1", update: {
+        sessionUpdate: "tool_call", toolCallId: "tc-bg", kind: "execute", name: "run_command",
+        status: "in_progress", rawInput: { CommandLine: "sleep 10", toolSummary: "Background timer" }
+      }}})
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-concurrent-1", update: {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FIRST_REPLY" }
+      }}})
+      // Keep firstPromptId open until a follow-up prompt arrives (mirrors agy acp background task behavior)
+      return
+    }
+    if (text === "follow up") {
+      // Handoff: close first prompt immediately, keep background tool alive, then answer follow-up
+      if (firstPromptId !== null) {
+        send({ jsonrpc: "2.0", id: firstPromptId, result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 100, outputTokens: 20 }
+        }})
+        firstPromptId = null
+      }
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-concurrent-1", update: {
+          sessionUpdate: "tool_call_update", toolCallId: "tc-bg", kind: "execute", name: "run_command",
+          status: "completed", rawOutput: { exit_code: 0, output: "BG_DONE" }
+        }}})
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-concurrent-1", update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SECOND_REPLY" }
+        }}})
+        send({ jsonrpc: "2.0", id: msg.id, result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 50, outputTokens: 15 }
+        }})
+      }, 25)
+    }
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  const backend = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => backend.dispose())
+
+  const nodes: Node[] = []
+  const widgets = new WidgetCollection()
+  const app = {
+    $: { ui: { collapsedTools: [], reasoning: true } },
+    acp: backend,
+    ctx: { widgets },
+    renderer: {
+      stream: {
+        append: (create: () => Node) => {
+          const node = create()
+          nodes.push(node)
+          return node
+        },
+        reset: () => {
+          nodes.length = 0
+        },
+      },
+    },
+  } as unknown as App
+
+  const stream = attachStream(app)
+  cleanups.push(() => stream.reset())
+
+  const statusHistory: string[] = []
+  backend.on("status", ({ status }) => statusHistory.push(status))
+
+  await backend.start()
+  expect(backend.supportsConcurrentPrompt).toBe(true)
+
+  backend.send({ content: "start timer", role: "user" })
+  const ctx = await createCtx({ width: 120 })
+  // Wait for first reply chunk to arrive while first prompt is still open
+  const deadline = Date.now() + 2000
+  while (Date.now() < deadline) {
+    const rows = await Promise.all(nodes.map((n) => n.render(ctx)))
+    if (stripAnsi(rows.flat().join("\n")).includes("FIRST_REPLY")) break
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  expect(backend.status).toBe("streaming")
+
+  // Send follow-up while first prompt has not resolved yet
+  backend.send({ content: "follow up", role: "user" })
+  await backend.waitIdle()
+
+  expect(backend.status).toBe("idle")
+  // Must stay busy across the first prompt handoff and only go idle once at the end
+  expect(statusHistory.filter((s) => s === "idle")).toHaveLength(1)
+  expect(backend.usage.input).toBe(50)
+  expect(backend.usage.output).toBe(15)
+  expect(backend.usage.total.input).toBe(150)
+  expect(backend.usage.total.output).toBe(35)
+
+  const finalRows = await Promise.all(nodes.map((n) => n.render(ctx)))
+  const rendered = stripAnsi(finalRows.flat().join("\n"))
+  expect(rendered).toContain("FIRST_REPLY")
+  expect(rendered).toContain("follow up")
+  expect(rendered).toContain("BG_DONE")
+  expect(rendered).toContain("SECOND_REPLY")
+  // First assistant reply must stay before the follow-up user message (no sticky inversion)
+  expect(rendered.indexOf("FIRST_REPLY")).toBeLessThan(rendered.indexOf("follow up"))
+  expect(rendered.indexOf("follow up")).toBeLessThan(rendered.indexOf("SECOND_REPLY"))
+  // No lingering sticky/pending widgets after completion
+  for (const node of nodes) {
+    expect(node.state.sticky).toBe(false)
+  }
+})
+
+test("AcpBackend stop clears queued pending messages so sticky spinners never linger in AgentStream", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-cancel-queue-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const sentPrompts: string[] = []
+  const fakeServer = join(dir, "serial-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+let pendingPromptId = null
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "Serial Agent" } } })
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-serial-1" } })
+  } else if (msg.method === "session/prompt") {
+    pendingPromptId = msg.id
+  } else if (msg.method === "session/cancel") {
+    if (pendingPromptId !== null) {
+      const id = pendingPromptId
+      pendingPromptId = null
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } })
+    }
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  const backend = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "serial", label: "serial" },
+    cwd: dir,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => backend.dispose())
+  backend.on("message", ({ message }) => {
+    if (typeof message.content === "string") sentPrompts.push(message.content)
+  })
+
+  const nodes: Node[] = []
+  const widgets = new WidgetCollection()
+  const app = {
+    $: { ui: { collapsedTools: [], reasoning: true } },
+    acp: backend,
+    ctx: { widgets },
+    renderer: {
+      stream: {
+        append: (create: () => Node) => {
+          const node = create()
+          nodes.push(node)
+          return node
+        },
+        reset: () => {
+          nodes.length = 0
+        },
+      },
+    },
+  } as unknown as App
+
+  const stream = attachStream(app)
+  cleanups.push(() => stream.reset())
+
+  await backend.start()
+  expect(backend.supportsConcurrentPrompt).toBe(false)
+
+  backend.send({ content: "first hanging", role: "user" })
+  backend.send({ content: "queued second", role: "user" })
+  backend.send({ content: "queued third", role: "user" })
+
+  const ctx = await createCtx({ width: 120 })
+  await Promise.all(nodes.map((n) => n.render(ctx)))
+  // Queued messages start sticky/pending before cancellation
+  expect(nodes).toHaveLength(3)
+  expect(nodes[1].state.sticky).toBe(true)
+  expect(nodes[2].state.sticky).toBe(true)
+
+  backend.stop()
+  await backend.waitIdle()
+
+  expect(sentPrompts).toEqual(["first hanging"])
+  const rows = await Promise.all(nodes.map((n) => n.render(ctx)))
+  const rendered = stripAnsi(rows.flat().join("\n"))
+  expect(rendered).toContain("queued second [cancelled]")
+  expect(rendered).toContain("queued third [cancelled]")
+  for (const node of nodes) {
+    expect(node.state.sticky).toBe(false)
+  }
 })

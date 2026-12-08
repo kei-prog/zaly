@@ -2,6 +2,33 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "definitions": {
+    "AcpAgentConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Command and arguments used to spawn the ACP stdio server.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra environment variables merged into the ACP subprocess environment.",
+          "type": "object"
+        },
+        "label": {
+          "description": "Short display label shown in the statusline (defaults to the agent key).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
     "AnyKey<BuiltinTool>": {
       "anyOf": [
         {
@@ -238,6 +265,13 @@
   "properties": {
     "$schema": {
       "type": "string"
+    },
+    "agents": {
+      "additionalProperties": {
+        "$ref": "#/definitions/AcpAgentConfig"
+      },
+      "description": "External ACP agent definitions selectable via `--agent <name>`.",
+      "type": "object"
     },
     "bash": {
       "additionalProperties": false,

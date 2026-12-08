@@ -1,6 +1,7 @@
 import type { Agent } from "@zaly/agent"
 import type { ConfigManager } from "@zaly/config"
 import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
+import type { AcpBackend } from "../acp/backend.ts"
 import type { CliContext } from "../core/ctx.ts"
 import type { AppState } from "../types.ts"
 import type { Composer } from "./composer.ts"
@@ -84,6 +85,10 @@ export class App {
     return this.#ctx.agent
   }
 
+  get acp(): AcpBackend | undefined {
+    return this.#ctx.acp
+  }
+
   get state(): AppState {
     return this.#state
   }
@@ -102,7 +107,7 @@ export class App {
 
   /** True if bootstrapping is complete and the app is interactive. */
   get ready(): boolean {
-    return !this.#loading && this.#ctx.$agent !== undefined
+    return !this.#loading && (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
   }
 
   static async start(ctx: CliContext): Promise<App> {
@@ -281,6 +286,17 @@ export class App {
    *  the agent (heavy). The user sees their conversation history
    *  before model resolution finishes. */
   async #initSessionAndAgent(): Promise<void> {
+    if (this.ctx.isAcp) {
+      await this.ctx.timings.span("startup", (t) => t.span("acp", () => this.initAcp()))
+      if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
+      this.#loading = false
+      this.#state.busy = false
+      this.#state.status = "ready"
+      for (const node of this.#stickyLogs) node.state.sticky = false
+      this.#stickyLogs = []
+      return
+    }
+
     await this.ctx.timings.span("startup", async (t) => {
       if (!this.ctx.timings.parallel) {
         const session = await t.span("session", () => this.ctx.session())
@@ -339,6 +355,54 @@ export class App {
     await this.#ctx.loadModel(undefined, { notify: true })
 
     void import("./stream.ts").then(({ attachStream }) => attachStream(this))
+  }
+
+  async initAcp(): Promise<void> {
+    const [{ AcpBackend, acpAgentState }, { resolveAcpAgent }, { attachStream }, { allowAcp }] =
+      await Promise.all([
+        import("../acp/backend.ts"),
+        import("../acp/presets.ts"),
+        import("./stream.ts"),
+        import("./permissions.ts"),
+      ])
+
+    const agent = resolveAcpAgent({
+      agent: this.ctx.flags.agent,
+      agentCmd: this.ctx.flags.agentCmd,
+      configured: this.$.agents,
+    })
+    if (!agent) throw new Error("ACP agent configuration could not be resolved")
+
+    const backend = new AcpBackend({
+      agent,
+      cwd: this.config.paths.cwd,
+      env: {
+        ...this.ctx.systemEnv,
+        ...agent.env,
+      },
+      logger: this.ctx.logger.child("acp"),
+      model: this.ctx.flags.model,
+      onPermission: (req) => allowAcp(req, this),
+      reasoning: this.ctx.flags.reasoning,
+      sessionId: this.ctx.flags.new ? undefined : this.ctx.flags.session,
+      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+    })
+
+    this.#ctx.acp = backend
+    acpAgentState(backend, this.#state)
+    attachStream(this)
+
+    try {
+      await backend.start()
+    } catch (error) {
+      this.#ctx.acp = undefined
+      await backend.dispose()
+      throw error
+    }
+
+    if (this.isExiting()) {
+      await backend.dispose()
+    }
   }
 
   async reload(): Promise<void> {

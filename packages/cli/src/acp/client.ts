@@ -1,0 +1,330 @@
+import type { Logger } from "@zaly/shared/logger"
+import type { ChildProcessWithoutNullStreams } from "node:child_process"
+import type {
+  AcpInitializeParams,
+  AcpInitializeResult,
+  AcpRequestPermissionParams,
+  AcpRequestPermissionResult,
+  AcpSessionListParams,
+  AcpSessionListResult,
+  AcpSessionLoadParams,
+  AcpSessionLoadResult,
+  AcpSessionNewParams,
+  AcpSessionNewResult,
+  AcpSessionPromptParams,
+  AcpSessionPromptResult,
+  AcpSessionState,
+  AcpSessionUpdateNotification,
+  JsonRpcError,
+  JsonRpcId,
+  JsonRpcNotification,
+  JsonRpcRequest,
+  JsonRpcResponse,
+} from "./types.ts"
+
+import { Emitter, toError } from "@zaly/shared"
+import { spawn } from "node:child_process"
+
+export type AcpClientEvents = {
+  exit: { code?: number; exitSignal?: NodeJS.Signals }
+  stderr: { line: string }
+  update: AcpSessionUpdateNotification
+}
+
+export type AcpPermissionHandler = (
+  req: AcpRequestPermissionParams
+) => Promise<AcpRequestPermissionResult>
+
+export type AcpClientOptions = {
+  command: string[]
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  logger?: Logger
+  onPermission?: AcpPermissionHandler
+}
+
+type PendingRequest = {
+  method: string
+  reject: (error: Error) => void
+  resolve: (value: unknown) => void
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && Boolean(value) && !Array.isArray(value)
+}
+
+function formatRpcError(method: string, error: JsonRpcError): Error {
+  const err = new Error(`ACP ${method} failed (${error.code}): ${error.message}`)
+  err.name = "AcpRpcError"
+  return err
+}
+
+/**
+ * Low-level stdio JSON-RPC 2.0 client for Agent Client Protocol (ACP) servers.
+ */
+export class AcpClient extends Emitter<AcpClientEvents> {
+  #proc?: ChildProcessWithoutNullStreams
+  #nextId = 1
+  #pending = new Map<JsonRpcId, PendingRequest>()
+  #stdoutBuf = ""
+  #stderrBuf = ""
+  #recentStderr: string[] = []
+  #closed = false
+  #opts: AcpClientOptions
+  #onPermission?: AcpPermissionHandler
+
+  constructor(opts: AcpClientOptions) {
+    super()
+    this.#opts = opts
+    this.#onPermission = opts.onPermission
+  }
+
+  set onPermission(handler: AcpPermissionHandler | undefined) {
+    this.#onPermission = handler
+  }
+
+  get closed(): boolean {
+    return this.#closed
+  }
+
+  start(): void {
+    if (this.#proc) return
+    const [cmd, ...args] = this.#opts.command
+    if (!cmd) throw new Error("ACP command cannot be empty")
+    const proc = spawn(cmd, args, {
+      cwd: this.#opts.cwd,
+      env: this.#opts.env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    this.#proc = proc
+
+    proc.stdout.setEncoding("utf8")
+    proc.stdout.on("data", (chunk: string) => this.#onStdout(chunk))
+
+    proc.stderr.setEncoding("utf8")
+    proc.stderr.on("data", (chunk: string) => this.#onStderr(chunk))
+
+    proc.on("error", (error) => {
+      this.#failAll(
+        new Error(`Failed to start ACP agent \`${this.#opts.command.join(" ")}\`: ${error.message}`)
+      )
+    })
+
+    proc.on("close", (code, signal) => {
+      this.#closed = true
+      this.#proc = undefined
+      const detail = this.#recentStderr.slice(-5).join("\n").trim()
+      const suffix = detail ? `\n${detail}` : ""
+      const exitDesc = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`
+      this.#failAll(new Error(`ACP agent exited (${exitDesc})${suffix}`))
+      void this.emit("exit", {
+        code: code ?? undefined,
+        exitSignal: signal ?? undefined,
+      })
+    })
+  }
+
+  #onStdout(chunk: string): void {
+    this.#stdoutBuf += chunk
+    for (;;) {
+      const idx = this.#stdoutBuf.indexOf("\n")
+      if (idx === -1) break
+      const line = this.#stdoutBuf.slice(0, idx).replace(/\r$/, "")
+      this.#stdoutBuf = this.#stdoutBuf.slice(idx + 1)
+      if (!line.trim()) continue
+      this.#handleLine(line)
+    }
+  }
+
+  #onStderr(chunk: string): void {
+    this.#stderrBuf += chunk
+    for (;;) {
+      const idx = this.#stderrBuf.indexOf("\n")
+      if (idx === -1) break
+      const line = this.#stderrBuf.slice(0, idx).replace(/\r$/, "")
+      this.#stderrBuf = this.#stderrBuf.slice(idx + 1)
+      if (!line.trim()) continue
+      this.#recentStderr.push(line)
+      if (this.#recentStderr.length > 30) this.#recentStderr.shift()
+      this.#opts.logger?.debug(`[acp stderr] ${line}`)
+      void this.emit("stderr", { line })
+    }
+  }
+
+  #handleLine(line: string): void {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      this.#opts.logger?.debug(`[acp stdout non-json] ${line}`)
+      return
+    }
+    if (!isObject(parsed)) return
+
+    // Server -> Client request (both `id` and `method`)
+    if ("method" in parsed && "id" in parsed && typeof parsed.method === "string") {
+      void this.#handleServerRequest(parsed as unknown as JsonRpcRequest)
+      return
+    }
+
+    // Response to our outgoing request
+    if ("id" in parsed && !("method" in parsed)) {
+      const resp = parsed as unknown as JsonRpcResponse
+      const pending = this.#pending.get(resp.id)
+      if (!pending) return
+      this.#pending.delete(resp.id)
+      if (resp.error) pending.reject(formatRpcError(pending.method, resp.error))
+      else pending.resolve(resp.result)
+      return
+    }
+
+    // Server -> Client notification
+    if ("method" in parsed && typeof parsed.method === "string") {
+      const notif = parsed as unknown as JsonRpcNotification
+      if (notif.method === "session/update" && isObject(notif.params)) {
+        void this.emit("update", notif.params as unknown as AcpSessionUpdateNotification)
+      }
+    }
+  }
+
+  async #handleServerRequest(req: JsonRpcRequest): Promise<void> {
+    if (req.method === "session/request_permission") {
+      const params = req.params as AcpRequestPermissionParams
+      try {
+        const result: AcpRequestPermissionResult = this.#onPermission
+          ? await this.#onPermission(params)
+          : { outcome: { outcome: "cancelled" } }
+        this.#write({ id: req.id, jsonrpc: "2.0", result })
+      } catch (error) {
+        this.#opts.logger?.error("ACP permission handler failed:", toError(error))
+        this.#write({
+          id: req.id,
+          jsonrpc: "2.0",
+          result: { outcome: { outcome: "cancelled" } } satisfies AcpRequestPermissionResult,
+        })
+      }
+      return
+    }
+
+    // Unsupported client capability method
+    this.#write({
+      error: {
+        code: -32_601,
+        message: `Method not implemented by client: ${req.method}`,
+      },
+      id: req.id,
+      jsonrpc: "2.0",
+    })
+  }
+
+  #write(payload: JsonRpcNotification | JsonRpcRequest | JsonRpcResponse): void {
+    const proc = this.#proc
+    if (!proc || this.#closed || proc.stdin.destroyed) {
+      throw new Error("ACP agent process is not running")
+    }
+    proc.stdin.write(`${JSON.stringify(payload)}\n`)
+  }
+
+  #failAll(error: Error): void {
+    for (const [, pending] of this.#pending) pending.reject(error)
+    this.#pending.clear()
+  }
+
+  request<T>(method: string, params?: unknown): Promise<T> {
+    if (!this.#proc) this.start()
+    const id = this.#nextId++
+    const { promise, reject, resolve } = Promise.withResolvers<T>()
+    this.#pending.set(id, {
+      method,
+      reject,
+      resolve: (value) => resolve(value as T),
+    })
+    try {
+      this.#write({ id, jsonrpc: "2.0", method, params })
+    } catch (error) {
+      this.#pending.delete(id)
+      reject(toError(error))
+    }
+    return promise
+  }
+
+  notify(method: string, params?: unknown): void {
+    if (!this.#proc || this.#closed) return
+    try {
+      this.#write({ jsonrpc: "2.0", method, params })
+    } catch (error) {
+      this.#opts.logger?.debug(`ACP notify ${method} failed:`, toError(error))
+    }
+  }
+
+  initialize(params: AcpInitializeParams): Promise<AcpInitializeResult> {
+    return this.request<AcpInitializeResult>("initialize", params)
+  }
+
+  newSession(params: AcpSessionNewParams): Promise<AcpSessionNewResult> {
+    return this.request<AcpSessionNewResult>("session/new", params)
+  }
+
+  loadSession(params: AcpSessionLoadParams): Promise<AcpSessionLoadResult> {
+    return this.request<AcpSessionLoadResult>("session/load", params)
+  }
+
+  listSessions(params: AcpSessionListParams = {}): Promise<AcpSessionListResult> {
+    return this.request<AcpSessionListResult>("session/list", params)
+  }
+
+  closeSession(sessionId: string): Promise<unknown> {
+    return this.request("session/close", { sessionId })
+  }
+
+  prompt(params: AcpSessionPromptParams): Promise<AcpSessionPromptResult> {
+    return this.request<AcpSessionPromptResult>("session/prompt", params)
+  }
+
+  cancel(sessionId: string): void {
+    this.notify("session/cancel", { sessionId })
+  }
+
+  setConfigOption(sessionId: string, configId: string, value: string): Promise<AcpSessionState> {
+    return this.request<AcpSessionState>("session/set_config_option", {
+      configId,
+      sessionId,
+      value,
+    })
+  }
+
+  setModel(sessionId: string, modelId: string): Promise<unknown> {
+    return this.request("session/set_model", { modelId, sessionId })
+  }
+
+  setMode(sessionId: string, modeId: string): Promise<unknown> {
+    return this.request("session/set_mode", { modeId, sessionId })
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#closed) return
+    this.#closed = true
+    const proc = this.#proc
+    this.#proc = undefined
+    this.#failAll(new Error("ACP client disposed"))
+    if (!proc) return
+    try {
+      proc.stdin.end()
+    } catch {}
+    if (typeof proc.exitCode === "number") return
+    proc.kill("SIGTERM")
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        try {
+          proc.kill("SIGKILL")
+        } catch {}
+        resolve()
+      }, 1500)
+      timer.unref()
+      proc.once("close", () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  }
+}

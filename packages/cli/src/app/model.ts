@@ -13,6 +13,36 @@ export async function pickModel(
   app: App,
   opts?: { all?: boolean; filter?: string; refresh?: boolean }
 ): Promise<Model | undefined> {
+  const acp = app.acp
+  if (acp) {
+    const models = acp.listModels()
+    if (models.length === 0) {
+      app.notify(`\`${acp.agent.label}\` does not expose selectable models.`, { level: "info" })
+      return undefined
+    }
+    const filter = opts?.filter?.trim().toLowerCase() ?? ""
+    const items = models
+      .filter((m) => !filter || `${m.id} ${m.name}`.toLowerCase().includes(filter))
+      .map((m) => ({
+        desc: m.description ?? (m.name !== m.id ? m.id : undefined),
+        id: m.id,
+        name: m.name,
+        text: `${m.id} ${m.name}`,
+      }))
+    const active = items.findIndex((m) => m.id === acp.currentModelId)
+    const ret = await app.pick({
+      active: active !== -1 ? active : undefined,
+      items,
+      reverse: true,
+      sort: ["score:desc", "idx"],
+      title: `Select a model (${acp.agent.label})`,
+      whichKey: true,
+    })
+    if (!ret) return undefined
+    await acp.setModel(ret.id)
+    return acp.displayModel
+  }
+
   const model = await app.ctx.models()
   if (opts?.refresh) model.refresh()
   const filter = opts?.filter ?? ""

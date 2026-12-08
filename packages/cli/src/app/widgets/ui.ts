@@ -52,7 +52,7 @@ export const autocompleteOverlay = (props: {
   const ac = autocomplete({
     enabled: props.enabled,
     frecency: async () => {
-      if (!props.app.ready) return () => 0
+      if (!props.app.ready || props.app.acp) return () => 0
       const { extractFileUsage } = await import("@zaly/agent")
       const usage = extractFileUsage(props.app.agent.messages)
       const scores = new Map<string, number>()

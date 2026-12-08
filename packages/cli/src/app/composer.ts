@@ -43,7 +43,7 @@ export type ComposerRenderCtx = ComposerCtx & {
 export type ComposerSubmitCtx = ComposerCtx &
   InputValue & {
     extra: Message[]
-    agent: Agent
+    agent?: Agent
     send?: boolean
   }
 
@@ -166,7 +166,12 @@ export class Composer {
 
   async submit(value: InputValue): Promise<void> {
     if (value.value.trim() === "") return
-    const ctx = this.ctx({ ...value, agent: this.#app.agent, extra: [], send: true })
+    const ctx = this.ctx({
+      ...value,
+      agent: this.#app.acp ? undefined : this.#app.agent,
+      extra: [],
+      send: true,
+    })
     for (const plugin of this.plugins("submit", ctx)) {
       if (plugin === false) return
       await plugin.submit(value.value, ctx)
@@ -179,8 +184,13 @@ export class Composer {
     if (!messages.length) return
 
     if (ctx.send) {
-      this.#app.agent.send(messages)
-      void this.#app.agent.waitIdle()
+      if (this.#app.acp) {
+        this.#app.acp.send(messages)
+        void this.#app.acp.waitIdle()
+      } else {
+        this.#app.agent.send(messages)
+        void this.#app.agent.waitIdle()
+      }
     } else {
       const entries = messageWidgets(messages, ctx.app, {
         cwd: ctx.app.config.paths.cwd,
@@ -191,8 +201,14 @@ export class Composer {
   }
 
   get ui() {
+    const cliCtx = this.#app.ctx as App["ctx"] | undefined
+    const agentLabel = cliCtx?.flags.agent?.trim() ?? ""
+    const placeholder = cliCtx?.isAcp
+      ? ` Ask ${agentLabel || "agent"} anything… (/ for actions)`
+      : " Ask zaly anything… (/ for actions)"
     const ret = (this.#input = input({
       canAttach: (att) => {
+        if (this.#app.acp) return att.type === "image" && this.#app.acp.supportsImage
         const model = this.#app.agent.model
         if (!model) return false
         if (att.type === "image" && model.canAttach("image")) return true
@@ -202,7 +218,7 @@ export class Composer {
       format: (value, ctx) => this.format(value, ctx),
       history: this.#app.config.state.$.inputHistory ?? [],
       maxHeight: toAccessor(() => Math.max(1, Math.floor(this.#app.renderer.terminal.rows / 3))),
-      placeholder: " Ask zaly anything… (/ for actions)",
+      placeholder,
       validate: (value: string) => this.validate(value),
     }).on("submit", (value) => this.submit(value)))
       .on("attach", ({ attachment }) => {

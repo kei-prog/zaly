@@ -22,6 +22,13 @@ import { ShikiSelection } from '@zaly/tui';
 import { Simplify } from '@zaly/shared';
 
 // @public (undocumented)
+export type AcpAgentConfig = {
+    command: string[];
+    env?: Record<string, string>;
+    label?: string;
+};
+
+// @public (undocumented)
 export type Config = Simplify<DeepPartial<ResolvedConfig> & {
     $schema?: string;
 }>;
@@ -185,6 +192,7 @@ export type PluginPack = ResourcePack & {
 
 // @public (undocumented)
 export type ResolvedConfig = {
+    agents?: Record<string, AcpAgentConfig>;
     editor?: string;
     model?: string;
     reasoning: ReasoningEffort;

@@ -2,6 +2,10 @@ import type { AgentStatus, TaskInfo, TokenUsage } from "@zaly/agent"
 import type { Model, ReasoningEffort } from "@zaly/ai"
 
 export type AgentState = {
+  /** Active external ACP mode (e.g. default, accept-edits, auto, plan). */
+  agentMode?: string
+  /** Active external ACP agent label (undefined when running local zaly agent). */
+  agentName?: string
   cwd: string
   /** Whether the agent is currently processing a request. */
   busy: boolean

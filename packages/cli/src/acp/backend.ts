@@ -1,0 +1,686 @@
+import type { AgentStatus, AgentStop, AgentStopKind, TokenUsage } from "@zaly/agent"
+import type {
+  Message,
+  Model,
+  ReasoningEffort,
+  StreamEvent,
+  ToolCallPart,
+  ToolResult,
+} from "@zaly/ai"
+import type { Logger } from "@zaly/shared/logger"
+import type { AgentState } from "../core/types.ts"
+import type { AcpPermissionHandler } from "./client.ts"
+import type { TrackedToolCall } from "./mapper.ts"
+import type {
+  AcpAvailableCommand,
+  AcpConfigOption,
+  AcpInitializeResult,
+  AcpModeEntry,
+  AcpModelEntry,
+  AcpResolvedAgent,
+  AcpSessionState,
+  AcpSessionSummary,
+  AcpSessionUpdate,
+} from "./types.ts"
+
+import { uuidv7 } from "@zaly/agent"
+import { Emitter, formatNumber, prettyPath, toError } from "@zaly/shared"
+import { AcpClient } from "./client.ts"
+import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "./mapper.ts"
+
+export type AcpSelectChoice = {
+  description?: string
+  id: string
+  name: string
+}
+
+export type AcpBackendEvents = {
+  message: { message: Message }
+  pending: { messages: Message[] }
+  "session-reset": Record<string, never>
+  state: Record<string, never>
+  status: { status: AgentStatus }
+  "step-end": Record<string, never>
+  stop: AgentStop & { status: AgentStatus }
+  "stream-event": { event: StreamEvent }
+  "tool-calls": { calls: ToolCallPart[] }
+  "tool-result": { call: ToolCallPart; result: ToolResult }
+}
+
+export type AcpBackendOptions = {
+  agent: AcpResolvedAgent
+  cwd: string
+  env?: NodeJS.ProcessEnv
+  logger?: Logger
+  model?: string
+  onPermission?: AcpPermissionHandler
+  reasoning?: string
+  sessionId?: string
+  version?: string
+}
+
+const VALID_REASONING = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+
+function isReasoningEffort(value?: string): value is ReasoningEffort {
+  return value !== undefined && VALID_REASONING.has(value)
+}
+
+/**
+ * Long-lived ACP execution backend that drives an external ACP stdio agent
+ * (such as `agy acp` or `opencode acp`) and emits UI-ready events for Zaly.
+ */
+export class AcpBackend extends Emitter<AcpBackendEvents> {
+  readonly agent: AcpResolvedAgent
+  readonly cwd: string
+  readonly #opts: AcpBackendOptions
+  #client: AcpClient
+  #logger?: Logger
+  #initResult?: AcpInitializeResult
+  #sessionId = ""
+  #sessionTitle?: string
+  #configOptions: AcpConfigOption[] = []
+  #models: AcpModelEntry[] = []
+  #currentModelId?: string
+  #modes: AcpModeEntry[] = []
+  #currentModeId?: string
+  #availableCommands: AcpAvailableCommand[] = []
+  #usage = new AcpTokenUsage()
+  #contextLimit?: number
+  #status: AgentStatus = "idle"
+  #lastStop?: AgentStop
+  #tools = new Map<string, TrackedToolCall>()
+  #queue: Message[][] = []
+  #running?: Promise<AgentStopKind>
+  #lastReplyText = ""
+  #replaying = false
+  #replayUserBuf = ""
+  #disposed = false
+
+  constructor(opts: AcpBackendOptions) {
+    super()
+    this.agent = opts.agent
+    this.cwd = opts.cwd
+    this.#opts = opts
+    this.#logger = opts.logger
+    this.#client = new AcpClient({
+      command: opts.agent.command,
+      cwd: opts.cwd,
+      env: opts.env,
+      logger: opts.logger,
+      onPermission: opts.onPermission,
+    })
+    this.#client.on("update", ({ sessionId, update }) => {
+      if (this.#sessionId && sessionId !== this.#sessionId) return
+      this.#handleUpdate(update)
+    })
+    this.#client.on("exit", ({ code, exitSignal }) => {
+      if (this.#disposed) return
+      const err = new Error(
+        `ACP agent \`${this.agent.label}\` exited unexpectedly (${exitSignal ?? `code ${code ?? "unknown"}`})`
+      )
+      this.#lastStop = { error: err, kind: "error", reason: err.message }
+      this.#setStatus("idle")
+      void this.emit("stop", { ...this.#lastStop, status: this.#status })
+    })
+  }
+
+  static async connect(opts: AcpBackendOptions): Promise<AcpBackend> {
+    const backend = new AcpBackend(opts)
+    try {
+      await backend.start()
+      return backend
+    } catch (error) {
+      await backend.dispose()
+      throw error
+    }
+  }
+
+  async start(): Promise<void> {
+    await this.#bootstrap(this.#opts)
+  }
+
+  set onPermission(handler: AcpPermissionHandler | undefined) {
+    this.#client.onPermission = handler
+  }
+
+  get sessionId(): string {
+    return this.#sessionId
+  }
+
+  get sessionTitle(): string | undefined {
+    return this.#sessionTitle
+  }
+
+  get agentName(): string {
+    return this.#initResult?.agentInfo?.name ?? this.agent.label
+  }
+
+  get agentVersion(): string | undefined {
+    return this.#initResult?.agentInfo?.version
+  }
+
+  get status(): AgentStatus {
+    return this.#status
+  }
+
+  get lastStop(): AgentStop | undefined {
+    return this.#lastStop
+  }
+
+  get lastReplyText(): string {
+    return this.#lastReplyText
+  }
+
+  get usage(): AcpTokenUsage {
+    return this.#usage
+  }
+
+  get supportsImage(): boolean {
+    return this.#initResult?.agentCapabilities?.promptCapabilities?.image === true
+  }
+
+  get supportsLoadSession(): boolean {
+    const caps = this.#initResult?.agentCapabilities
+    return caps?.loadSession === true || caps?.sessionCapabilities?.load !== undefined
+  }
+
+  get supportsListSessions(): boolean {
+    return this.#initResult?.agentCapabilities?.sessionCapabilities?.list !== undefined
+  }
+
+  get availableCommands(): readonly AcpAvailableCommand[] {
+    return this.#availableCommands
+  }
+
+  hasCommand(name: string): boolean {
+    return this.#availableCommands.some((c) => c.name === name)
+  }
+
+  #findConfigOption(category: string, fallbackId?: string): AcpConfigOption | undefined {
+    return (
+      this.#configOptions.find((o) => o.category === category) ??
+      this.#configOptions.find((o) => o.id === (fallbackId ?? category))
+    )
+  }
+
+  get currentModelId(): string | undefined {
+    return this.#findConfigOption("model")?.currentValue ?? this.#currentModelId
+  }
+
+  get currentReasoning(): ReasoningEffort | undefined {
+    const val = this.#findConfigOption("thought_level")?.currentValue
+    return isReasoningEffort(val) ? val : undefined
+  }
+
+  get currentModeId(): string | undefined {
+    return this.#findConfigOption("mode")?.currentValue ?? this.#currentModeId
+  }
+
+  /**
+   * Lightweight `Model`-compatible object consumed by Zaly's footer widgets
+   * (`model`, `reasoning`, `context`).
+   */
+  get displayModel(): Model | undefined {
+    const id = this.currentModelId
+    if (!id) return undefined
+    const choice = this.listModels().find((m) => m.id === id)
+    return {
+      id,
+      spec: {
+        contextSize: this.#contextLimit ?? 0,
+        id,
+        input: this.supportsImage ? ["text", "image"] : ["text"],
+        name: choice?.name ?? id,
+        output: ["text"],
+        provider: {
+          id: this.agent.id,
+          name: this.agent.label,
+        },
+        reasoning: this.listReasoningLevels().length > 0,
+      },
+    } as unknown as Model
+  }
+
+  listModels(): AcpSelectChoice[] {
+    const opt = this.#findConfigOption("model")
+    if (opt?.options?.length) {
+      return opt.options.map((o) => ({
+        description: o.description,
+        id: o.value,
+        name: o.name,
+      }))
+    }
+    return this.#models.map((m) => ({
+      description: m.description,
+      id: m.modelId,
+      name: m.name ?? m.modelId,
+    }))
+  }
+
+  listReasoningLevels(): AcpSelectChoice[] {
+    const opt = this.#findConfigOption("thought_level")
+    if (!opt?.options?.length) return []
+    return opt.options.map((o) => ({
+      description: o.description,
+      id: o.value,
+      name: o.name,
+    }))
+  }
+
+  listModes(): AcpSelectChoice[] {
+    const opt = this.#findConfigOption("mode")
+    if (opt?.options?.length) {
+      return opt.options.map((o) => ({
+        description: o.description,
+        id: o.value,
+        name: o.name,
+      }))
+    }
+    return this.#modes.map((m) => ({
+      description: m.description,
+      id: m.id,
+      name: m.name,
+    }))
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    const opt = this.#findConfigOption("model")
+    if (opt) {
+      const state = await this.#client.setConfigOption(this.#sessionId, opt.id, modelId)
+      this.#applySessionState(state)
+    } else {
+      await this.#client.setModel(this.#sessionId, modelId)
+      this.#currentModelId = modelId
+    }
+    void this.emit("state", {})
+  }
+
+  async setReasoning(level: string): Promise<void> {
+    const opt = this.#findConfigOption("thought_level")
+    if (!opt) throw new Error(`Agent \`${this.agent.label}\` does not expose reasoning levels`)
+    const state = await this.#client.setConfigOption(this.#sessionId, opt.id, level)
+    this.#applySessionState(state)
+    void this.emit("state", {})
+  }
+
+  async setMode(modeId: string): Promise<void> {
+    const opt = this.#findConfigOption("mode")
+    if (opt) {
+      const state = await this.#client.setConfigOption(this.#sessionId, opt.id, modeId)
+      this.#applySessionState(state)
+    } else {
+      await this.#client.setMode(this.#sessionId, modeId)
+      this.#currentModeId = modeId
+    }
+    void this.emit("state", {})
+  }
+
+  async listSessions(): Promise<AcpSessionSummary[]> {
+    const res = await this.#client.listSessions({ cwd: this.cwd })
+    return res.sessions
+  }
+
+  async loadSession(sessionId: string): Promise<void> {
+    if (!this.supportsLoadSession) {
+      throw new Error(`Agent \`${this.agent.label}\` does not support resuming sessions via ACP`)
+    }
+    this.stop()
+    await this.waitIdle()
+    const prevId = this.#sessionId
+    this.#tools.clear()
+    this.#usage = new AcpTokenUsage()
+    this.#sessionTitle = undefined
+    this.#sessionId = sessionId
+    this.#replayUserBuf = ""
+    this.#replaying = true
+    void this.emit("session-reset", {})
+    try {
+      const state = await this.#client.loadSession({
+        cwd: this.cwd,
+        mcpServers: [],
+        sessionId,
+      })
+      this.#flushReplayUser()
+      this.#applySessionState(state)
+      void this.emit("step-end", {})
+      void this.emit("state", {})
+    } finally {
+      this.#replaying = false
+    }
+    if (prevId && prevId !== sessionId) {
+      await this.#client.closeSession(prevId).catch(() => {})
+    }
+  }
+
+  async newSession(): Promise<void> {
+    this.stop()
+    await this.waitIdle()
+    const prevId = this.#sessionId
+    this.#tools.clear()
+    this.#usage = new AcpTokenUsage()
+    this.#sessionTitle = undefined
+    const res = await this.#client.newSession({ cwd: this.cwd, mcpServers: [] })
+    this.#sessionId = res.sessionId
+    this.#applySessionState(res)
+    void this.emit("session-reset", {})
+    void this.emit("state", {})
+    if (prevId && prevId !== res.sessionId) {
+      await this.#client.closeSession(prevId).catch(() => {})
+    }
+  }
+
+  send(message: Message | Message[]): void {
+    if (this.#disposed) return
+    const messages = Array.isArray(message) ? message : [message]
+    if (messages.length === 0) return
+    for (const m of messages) m.id ??= uuidv7()
+    this.#queue.push(messages)
+    void this.emit("pending", { messages })
+    if (!this.#running) void this.#drain()
+  }
+
+  stop(): void {
+    this.#queue = []
+    if (this.#running && this.#sessionId) {
+      this.#client.cancel(this.#sessionId)
+    }
+  }
+
+  async waitIdle(): Promise<void> {
+    while (this.#running) {
+      // oxlint-disable-next-line no-await-in-loop
+      await this.#running
+    }
+  }
+
+  async runSingle(prompt: string): Promise<string> {
+    this.send({ content: prompt, role: "user" })
+    await this.waitIdle()
+    if (this.#lastStop?.kind === "error") {
+      throw this.#lastStop.error ?? new Error(this.#lastStop.reason ?? "ACP prompt failed")
+    }
+    if (this.#lastStop?.kind === "aborted") {
+      throw new Error(this.#lastStop.reason ?? "ACP prompt cancelled")
+    }
+    return this.#lastReplyText.trim()
+  }
+
+  sessionSummary(): string {
+    const lines = [
+      `## Current ACP session (${this.agent.label})`,
+      `- **agent:** \`${this.agentName}${this.agentVersion ? ` v${this.agentVersion}` : ""}\``,
+      `- **command:** \`${this.agent.command.join(" ")}\``,
+      `- **session id:** \`${this.#sessionId}\``,
+      `- **cwd:** \`${prettyPath(this.cwd, "~")}\``,
+    ]
+    if (this.#sessionTitle) lines.push(`- **title:** ${this.#sessionTitle}`)
+    if (this.currentModelId) lines.push(`- **model:** \`${this.currentModelId}\``)
+    if (this.currentReasoning) lines.push(`- **reasoning:** \`${this.currentReasoning}\``)
+    if (this.currentModeId) lines.push(`- **mode:** \`${this.currentModeId}\``)
+    if (this.#usage.contextSize > 0) {
+      const limit = this.#contextLimit ? ` / ${formatNumber(this.#contextLimit)}` : ""
+      lines.push(
+        `- **context:** \`${formatNumber(this.#usage.contextSize)}${limit}\` (↑\`${formatNumber(this.#usage.input)}\` ↓\`${formatNumber(this.#usage.output)}\`)`
+      )
+    }
+    return `${lines.join("\n")}\n`
+  }
+
+  async dispose(): Promise<void> {
+    if (this.#disposed) return
+    this.#disposed = true
+    this.#queue = []
+    if (this.#sessionId && !this.#client.closed) {
+      await Promise.race([
+        this.#client.closeSession(this.#sessionId).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 400)),
+      ])
+    }
+    await this.#client.dispose()
+  }
+
+  async #bootstrap(opts: AcpBackendOptions): Promise<void> {
+    this.#client.start()
+    this.#initResult = await this.#client.initialize({
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: {
+        name: "zaly",
+        version: opts.version ?? "0.5.0",
+      },
+      protocolVersion: 1,
+    })
+
+    if (opts.sessionId) {
+      if (!this.supportsLoadSession) {
+        throw new Error(`Agent \`${this.agent.label}\` does not support \`--session\` resume`)
+      }
+      this.#sessionId = opts.sessionId
+      this.#replaying = true
+      try {
+        const loaded = await this.#client.loadSession({
+          cwd: this.cwd,
+          mcpServers: [],
+          sessionId: opts.sessionId,
+        })
+        this.#flushReplayUser()
+        this.#applySessionState(loaded)
+      } finally {
+        this.#replaying = false
+      }
+    } else {
+      const created = await this.#client.newSession({ cwd: this.cwd, mcpServers: [] })
+      this.#sessionId = created.sessionId
+      this.#applySessionState(created)
+    }
+
+    if (opts.model) {
+      const match = this.listModels().find(
+        (m) => m.id === opts.model || m.name.toLowerCase() === opts.model?.toLowerCase()
+      )
+      if (match) await this.setModel(match.id)
+      else this.#logger?.warn(`ACP model \`${opts.model}\` not found in available models`)
+    }
+
+    if (opts.reasoning) {
+      const match = this.listReasoningLevels().find((r) => r.id === opts.reasoning)
+      if (match) await this.setReasoning(match.id)
+    }
+
+    void this.emit("state", {})
+  }
+
+  #applySessionState(state?: AcpSessionState): void {
+    if (!state) return
+    if (state.configOptions) this.#configOptions = state.configOptions
+    if (state.models?.availableModels) this.#models = state.models.availableModels
+    if (state.models?.currentModelId) this.#currentModelId = state.models.currentModelId
+    if (state.modes?.availableModes) this.#modes = state.modes.availableModes
+    if (state.modes?.currentModeId) this.#currentModeId = state.modes.currentModeId
+  }
+
+  #setStatus(status: AgentStatus): void {
+    if (this.#status === status) return
+    this.#status = status
+    void this.emit("status", { status })
+  }
+
+  #drain(): Promise<AgentStopKind> {
+    if (this.#running) return this.#running
+    this.#running = this.#runLoop().finally(() => {
+      this.#running = undefined
+    })
+    return this.#running
+  }
+
+  async #runLoop(): Promise<AgentStopKind> {
+    let lastKind: AgentStopKind = "natural"
+    while (this.#queue.length > 0 && !this.#disposed) {
+      const batch = this.#queue.shift()!
+      const prompt = messagesToAcpPrompt(batch)
+      for (const m of batch) void this.emit("message", { message: m })
+      if (prompt.length === 0) continue
+
+      this.#lastReplyText = ""
+      this.#tools.clear()
+      this.#setStatus("streaming")
+      try {
+        // oxlint-disable-next-line no-await-in-loop
+        const res = await this.#client.prompt({ prompt, sessionId: this.#sessionId })
+        this.#usage.addPromptUsage(res.usage)
+        void this.emit("step-end", {})
+        void this.emit("state", {})
+        lastKind = res.stopReason === "cancelled" ? "aborted" : "natural"
+        this.#lastStop = { kind: lastKind, reason: res.stopReason }
+      } catch (error) {
+        const err = toError(error)
+        void this.emit("step-end", {})
+        this.#lastStop = { error: err, kind: "error", reason: err.message }
+        this.#setStatus("idle")
+        void this.emit("stop", { ...this.#lastStop, status: this.#status })
+        return "error"
+      }
+    }
+    this.#setStatus("idle")
+    void this.emit("stop", {
+      ...(this.#lastStop ?? { kind: lastKind }),
+      status: this.#status,
+    })
+    return lastKind
+  }
+
+  #flushReplayUser(): void {
+    if (!this.#replayUserBuf) return
+    const text = this.#replayUserBuf
+    this.#replayUserBuf = ""
+    const message: Message<"user"> = {
+      content: text,
+      id: uuidv7(),
+      role: "user",
+    }
+    void this.emit("pending", { messages: [message] })
+    void this.emit("message", { message })
+  }
+
+  #handleUpdate(update: AcpSessionUpdate): void {
+    switch (update.sessionUpdate) {
+      case "user_message_chunk": {
+        if (!this.#replaying) return
+        const block = update.content
+        if (block.type === "text" && block.text) this.#replayUserBuf += block.text
+        return
+      }
+      case "agent_thought_chunk": {
+        this.#flushReplayUser()
+        const block = update.content
+        if (block.type === "text" && block.text) {
+          if (!this.#replaying) this.#setStatus("streaming")
+          void this.emit("stream-event", {
+            event: { delta: block.text, type: "reasoning-delta" },
+          })
+        }
+        return
+      }
+      case "agent_message_chunk": {
+        this.#flushReplayUser()
+        const block = update.content
+        if (block.type === "text" && block.text) {
+          if (!this.#replaying) {
+            this.#setStatus("streaming")
+            this.#lastReplyText += block.text
+          }
+          void this.emit("stream-event", {
+            event: { delta: block.text, type: "text-delta" },
+          })
+        }
+        return
+      }
+      case "tool_call":
+      case "tool_call_update": {
+        this.#flushReplayUser()
+        const toolUpdate = update
+        const existing = this.#tools.get(toolUpdate.toolCallId)
+        const { result, tracked } = mapToolCallUpdate(toolUpdate, existing)
+        this.#tools.set(tracked.id, tracked)
+        if (!this.#replaying && !tracked.completed) this.#setStatus("running-tools")
+        void this.emit("tool-calls", { calls: [tracked.call] })
+        if (result) {
+          void this.emit("tool-result", { call: tracked.call, result })
+        }
+        return
+      }
+      case "usage_update": {
+        if (typeof update.size === "number" && update.size > 0) {
+          this.#contextLimit = update.size
+        }
+        if (typeof update.used === "number") {
+          this.#usage.setContextUsed(update.used)
+        }
+        void this.emit("state", {})
+        return
+      }
+      case "config_option_update": {
+        if (Array.isArray(update.configOptions)) {
+          this.#configOptions = update.configOptions
+          void this.emit("state", {})
+        }
+        return
+      }
+      case "current_mode_update": {
+        if (typeof update.currentModeId === "string") {
+          this.#currentModeId = update.currentModeId
+          void this.emit("state", {})
+        }
+        return
+      }
+      case "available_commands_update": {
+        if (Array.isArray(update.availableCommands)) {
+          this.#availableCommands = update.availableCommands
+        }
+        return
+      }
+      case "session_info_update": {
+        if (typeof update.title === "string") {
+          this.#sessionTitle = update.title
+        }
+        return
+      }
+      default: {
+        return
+      }
+    }
+  }
+}
+
+/**
+ * Wire an `AcpBackend` to Zaly's reactive `AgentState` / `AppState` store.
+ */
+export function acpAgentState(backend: AcpBackend, state: AgentState): void {
+  const sync = () => {
+    state.agentName = backend.agent.label
+    state.agentMode = backend.currentModeId
+    state.cwd = backend.cwd
+    state.model = backend.displayModel
+    state.reasoning = backend.currentReasoning
+    state.usage = backend.usage as unknown as TokenUsage
+  }
+
+  backend
+    .on("state", sync)
+    .on("step-end", sync)
+    .on("status", ({ status }) => {
+      const busy = status !== "idle" && status !== "paused"
+      state.busy = busy
+      state.status = status === "idle" ? "ready" : status
+    })
+    .on("stop", ({ error, kind }) => {
+      if (kind !== "error") return
+      state.status = "error"
+      state.busy = false
+      if (error) console.error(`${error.name}: ${error.message}`)
+    })
+
+  sync()
+}

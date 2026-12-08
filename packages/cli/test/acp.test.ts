@@ -1,0 +1,413 @@
+import type { Node } from "@zaly/tui"
+import type { AcpRequestPermissionParams } from "../src/acp/types.ts"
+import type { App } from "../src/app/app.ts"
+import type { AppState } from "../src/types.ts"
+
+import { defaultSettings } from "@zaly/config"
+import { WidgetCollection } from "@zaly/plugin/widgets"
+import { stripAnsi } from "@zaly/shared/ansi"
+import { createCtx, createStore } from "@zaly/tui"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "pathe"
+import { afterEach, expect, test, vi } from "vitest"
+import { mockMountCtx } from "../../tui/test/renderer/mock.ts"
+import { AcpBackend, acpAgentState } from "../src/acp/backend.ts"
+import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "../src/acp/mapper.ts"
+import { resolveAcpAgent, splitCommand } from "../src/acp/presets.ts"
+import { allowAcp } from "../src/app/permissions.ts"
+import { attachStream } from "../src/app/stream.ts"
+import { footer } from "../src/app/widgets/footer.ts"
+
+const cleanups: (() => void | Promise<void>)[] = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup()
+  vi.restoreAllMocks()
+})
+
+test("splitCommand parses quoted and escaped arguments", () => {
+  expect(splitCommand("agy acp --stdio")).toEqual(["agy", "acp", "--stdio"])
+  expect(splitCommand("npx -y \"@scope/acp agent\" --flag='a b'")).toEqual([
+    "npx",
+    "-y",
+    "@scope/acp agent",
+    "--flag=a b",
+  ])
+  expect(() => splitCommand('agy "unterminated')).toThrow(/Unterminated quote/)
+})
+
+test("resolveAcpAgent resolves built-in presets, custom config, and --agent-cmd", () => {
+  expect(resolveAcpAgent({ agent: "agy" })).toEqual({
+    command: ["agy", "acp", "--stdio"],
+    env: undefined,
+    id: "agy",
+    label: "agy",
+  })
+  expect(resolveAcpAgent({ agent: "opencode" })?.command).toEqual(["opencode", "acp"])
+  expect(
+    resolveAcpAgent({
+      agent: "claude",
+      configured: {
+        claude: {
+          command: ["npx", "-y", "claude-agent-acp"],
+          env: { FOO: "bar" },
+          label: "claude-code",
+        },
+      },
+    })
+  ).toEqual({
+    command: ["npx", "-y", "claude-agent-acp"],
+    env: { FOO: "bar" },
+    id: "claude",
+    label: "claude-code",
+  })
+  expect(resolveAcpAgent({ agentCmd: "my-acp --stdio" })).toEqual({
+    command: ["my-acp", "--stdio"],
+    id: "my-acp",
+    label: "my-acp",
+  })
+  expect(() => resolveAcpAgent({ agent: "nonexistent" })).toThrow(/Unknown ACP agent/)
+})
+
+test("mapToolCallUpdate maps ACP edit diffs, execute commands, and read calls for Zaly renderers", () => {
+  const editStart = mapToolCallUpdate({
+    kind: "edit",
+    locations: [{ path: "/tmp/app.ts" }],
+    name: "edit_file",
+    rawInput: { Path: "/tmp/app.ts", Replacement: "world", Target: "hello" },
+    sessionUpdate: "tool_call",
+    status: "in_progress",
+    toolCallId: "t1",
+  })
+  expect(editStart.tracked.call.name).toBe("edit")
+  expect(editStart.tracked.call.params).toEqual({ path: "/tmp/app.ts" })
+  expect(editStart.result).toBeUndefined()
+
+  const editDone = mapToolCallUpdate(
+    {
+      content: [{ newText: "world\n", oldText: "hello\n", path: "/tmp/app.ts", type: "diff" }],
+      kind: "edit",
+      name: "edit_file",
+      sessionUpdate: "tool_call_update",
+      status: "completed",
+      toolCallId: "t1",
+    },
+    editStart.tracked
+  )
+  expect(editDone.tracked.call.name).toBe("edit")
+  expect(editDone.result).toEqual({
+    content: "Edited",
+    meta: { content: "world\n", original: "hello\n", path: "/tmp/app.ts" },
+  })
+
+  const execDone = mapToolCallUpdate({
+    content: [{ content: { text: "ok\n", type: "text" }, type: "content" }],
+    kind: "execute",
+    name: "run_command",
+    rawInput: { CommandLine: "echo ok", toolSummary: "Say ok" },
+    rawOutput: { exit_code: 0, output: "ok\n" },
+    sessionUpdate: "tool_call_update",
+    status: "completed",
+    toolCallId: "t2",
+  })
+  expect(execDone.tracked.call.name).toBe("bash")
+  expect(execDone.tracked.call.params).toEqual({ command: "echo ok", description: "Say ok" })
+  expect(execDone.result).toEqual({ content: "ok\n" })
+
+  const execFailed = mapToolCallUpdate({
+    kind: "execute",
+    name: "run_command",
+    rawInput: { CommandLine: "false" },
+    rawOutput: { exit_code: 1, output: "boom" },
+    sessionUpdate: "tool_call_update",
+    status: "failed",
+    toolCallId: "t3",
+  })
+  expect(execFailed.result?.isError).toBe(true)
+  expect(execFailed.result?.error?.code).toBe("TOOL_ERROR")
+  expect(execFailed.result?.error?.message).toBe("boom")
+})
+
+test("AcpTokenUsage tracks live context fill separately from cumulative prompt usage", () => {
+  const usage = new AcpTokenUsage()
+  usage.setContextUsed(16_789)
+  expect(usage.contextSize).toBe(16_789)
+  expect(usage.input).toBe(0)
+
+  usage.addPromptUsage({
+    cachedReadTokens: 14_021,
+    inputTokens: 19_122,
+    outputTokens: 337,
+    thoughtTokens: 244,
+  })
+  expect(usage.contextSize).toBe(16_789)
+  expect(usage.input).toBe(19_122)
+  expect(usage.output).toBe(337)
+  expect(usage.cacheRead).toBe(14_021)
+  expect(usage.reasoning).toBe(244)
+})
+
+test("messagesToAcpPrompt converts text and base64 images", () => {
+  const blocks = messagesToAcpPrompt([
+    {
+      content: [
+        { text: "inspect", type: "text" },
+        { mime: "image/png", source: { data: "AAAA", type: "base64" }, type: "image" },
+      ],
+      role: "user",
+    },
+  ])
+  expect(blocks).toEqual([
+    { text: "inspect", type: "text" },
+    { data: "AAAA", mimeType: "image/png", type: "image" },
+  ])
+})
+
+test("allowAcp maps ACP permission options into Zaly picker and returns selected or cancelled", async () => {
+  const req: AcpRequestPermissionParams = {
+    options: [
+      { kind: "allow_once", name: "Allow once", optionId: "allow-1" },
+      { kind: "reject_once", name: "Deny", optionId: "deny-1" },
+    ],
+    sessionId: "s1",
+    toolCall: {
+      kind: "execute",
+      rawInput: { CommandLine: "rm -rf /tmp/foo" },
+      title: "Run rm -rf /tmp/foo",
+      toolCallId: "c1",
+    },
+  }
+
+  const pickApprove = vi.fn(async (opts: { items: { optionId: string }[] }) => opts.items[0])
+  const approved = await allowAcp(req, { pick: pickApprove } as unknown as App)
+  expect(approved).toEqual({ outcome: { optionId: "allow-1", outcome: "selected" } })
+
+  const pickCancel = vi.fn(async () => undefined)
+  const cancelled = await allowAcp(req, { pick: pickCancel } as unknown as App)
+  expect(cancelled).toEqual({ outcome: { outcome: "cancelled" } })
+})
+
+test("AcpBackend end-to-end over real stdio subprocess drives AgentStream, diffs, permissions, cancel, config, and session replay", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-test-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const fakeServer = join(dir, "fake-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+let currentModel = "gemini-4-neon"
+let currentLevel = "high"
+let currentMode = "default"
+let pendingPerm = null
+let pendingPromptId = null
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+const configOptions = () => [
+  { id: "model", name: "Model", category: "model", currentValue: currentModel, options: [
+    { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+    { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+  ]},
+  { id: "thought_level", name: "Thinking", category: "thought_level", currentValue: currentLevel, options: [
+    { value: "low", name: "Low" },
+    { value: "high", name: "High" },
+  ]},
+  { id: "mode", name: "Mode", category: "mode", currentValue: currentMode, options: [
+    { value: "default", name: "Default" },
+    { value: "plan", name: "Plan" },
+  ]},
+]
+
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.id && !msg.method && pendingPerm && msg.id === pendingPerm.id) {
+    const res = msg.result
+    const chosen = res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled"
+    const promptId = pendingPerm.promptId
+    pendingPerm = null
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: {
+      sessionUpdate: "tool_call_update", toolCallId: "tc-edit", kind: "edit", name: "edit_file", status: "completed",
+      content: [{ type: "diff", path: "demo.ts", oldText: "const a = 1\\n", newText: "const a = 2\\n" }]
+    }}})
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Updated via " + chosen }
+    }}})
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: {
+      sessionUpdate: "usage_update", used: 12000, size: 100000
+    }}})
+    send({ jsonrpc: "2.0", id: promptId, result: {
+      stopReason: "end_turn",
+      usage: { inputTokens: 12000, outputTokens: 250, cachedReadTokens: 8000 }
+    }})
+    return
+  }
+
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: "Fake ACP", version: "1.0.0" },
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: { image: true },
+        sessionCapabilities: { list: {}, load: {}, close: {} }
+      }
+    }})
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-1", configOptions: configOptions() } })
+  } else if (msg.method === "session/set_config_option") {
+    if (msg.params.configId === "model") currentModel = msg.params.value
+    if (msg.params.configId === "thought_level") currentLevel = msg.params.value
+    if (msg.params.configId === "mode") currentMode = msg.params.value
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptions() } })
+  } else if (msg.method === "session/list") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessions: [
+      { sessionId: "sess-old", title: "Previous chat", updatedAt: "2026-12-08T10:00:00Z" }
+    ]}})
+  } else if (msg.method === "session/load") {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: {
+      sessionUpdate: "user_message_chunk", content: { type: "text", text: "old question" }
+    }}})
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "old answer" }
+    }}})
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptions() } })
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params.prompt.map((p) => p.text ?? "").join("")
+    if (text === "HANG") {
+      pendingPromptId = msg.id
+      return
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: {
+      sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking carefully" }
+    }}})
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-1", update: {
+      sessionUpdate: "tool_call", toolCallId: "tc-edit", kind: "edit", name: "edit_file",
+      status: "in_progress", locations: [{ path: "demo.ts" }], rawInput: { Path: "demo.ts" }
+    }}})
+    pendingPerm = { id: 9001, promptId: msg.id }
+    send({ jsonrpc: "2.0", id: 9001, method: "session/request_permission", params: {
+      sessionId: "sess-1",
+      toolCall: { toolCallId: "tc-edit", title: "Edit demo.ts", kind: "edit", locations: [{ path: "demo.ts" }] },
+      options: [
+        { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+        { optionId: "reject_once", name: "Deny", kind: "reject_once" }
+      ]
+    }})
+  } else if (msg.method === "session/cancel") {
+    if (pendingPromptId !== null) {
+      const id = pendingPromptId
+      pendingPromptId = null
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } })
+    }
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  const permissionSeen: AcpRequestPermissionParams[] = []
+  const backend = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "fake", label: "agy" },
+    cwd: dir,
+    onPermission: async (req) => {
+      permissionSeen.push(req)
+      return { outcome: { optionId: req.options[0].optionId, outcome: "selected" } }
+    },
+  })
+  cleanups.push(() => backend.dispose())
+
+  const nodes: Node[] = []
+  const state = createStore<AppState>(
+    {
+      busy: false,
+      cwd: dir,
+      footer: structuredClone(defaultSettings.ui.footer),
+      loading: false,
+      scroll: { below: 0, offset: 0, total: 0 },
+      status: "ready",
+    },
+    { equals: { usage: false } }
+  )
+  acpAgentState(backend, state)
+
+  const widgets = new WidgetCollection()
+  const line = footer(state, widgets)
+  line.mount(mockMountCtx("ui"))
+  cleanups.push(() => {
+    line.unmount()
+  })
+
+  const app = {
+    $: { ui: { collapsedTools: [], reasoning: true } },
+    acp: backend,
+    ctx: { widgets },
+    renderer: {
+      stream: {
+        append: (create: () => Node) => {
+          const node = create()
+          nodes.push(node)
+          return node
+        },
+        reset: () => {
+          nodes.length = 0
+        },
+      },
+    },
+  } as unknown as App
+
+  const stream = attachStream(app)
+  cleanups.push(() => stream.reset())
+
+  await backend.start()
+  expect(backend.sessionId).toBe("sess-1")
+  expect(backend.supportsImage).toBe(true)
+  expect(state.agentName).toBe("agy")
+  expect(state.model?.id).toBe("gemini-4-neon")
+  expect(state.reasoning).toBe("high")
+
+  // 1. Prompt with thought + tool diff + permission approval + usage update
+  backend.send({ content: "edit demo.ts", role: "user" })
+  await backend.waitIdle()
+
+  expect(permissionSeen).toHaveLength(1)
+  expect(permissionSeen[0].toolCall?.title).toBe("Edit demo.ts")
+
+  const ctx = await createCtx({ width: 120 })
+  const streamRows = await Promise.all(nodes.map((node) => node.render(ctx)))
+  const renderedStream = stripAnsi(streamRows.flat().join("\n"))
+  expect(renderedStream).toContain("edit demo.ts")
+  expect(renderedStream).toContain("thinking carefully")
+  expect(renderedStream).toContain("const a = 1")
+  expect(renderedStream).toContain("const a = 2")
+  expect(renderedStream).toContain("Updated via allow_once")
+
+  // 2. Switch model, reasoning, and mode and verify footer reflects all of them
+  await backend.setModel("claude-opus-5-5")
+  await backend.setReasoning("low")
+  await backend.setMode("plan")
+
+  const footerRows = await line.render(ctx)
+  const renderedFooter = stripAnsi(footerRows.join("\n"))
+  expect(renderedFooter).toContain("zaly/agy (plan)")
+  expect(renderedFooter).toContain("ctx 12K (12%)")
+  expect(renderedFooter).toContain("↑12K ↓250 ⚡8K")
+  expect(renderedFooter).toContain("claude-opus-5-5")
+  expect(renderedFooter).toContain("∴ low")
+
+  // 3. Cancellation (Esc -> stop -> session/cancel)
+  backend.send({ content: "HANG", role: "user" })
+  await new Promise((r) => setTimeout(r, 30))
+  backend.stop()
+  await backend.waitIdle()
+  expect(backend.lastStop?.kind).toBe("aborted")
+
+  // 4. Session list & load replay
+  const sessions = await backend.listSessions()
+  expect(sessions).toHaveLength(1)
+  await backend.loadSession("sess-old")
+  const replayRows = await Promise.all(nodes.map((node) => node.render(ctx)))
+  const replayed = stripAnsi(replayRows.flat().join("\n"))
+  expect(replayed).toContain("old question")
+  expect(replayed).toContain("old answer")
+})

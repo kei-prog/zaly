@@ -26,7 +26,18 @@ export type FooterConfig = {
   right: string[]
 }
 
+export type AcpAgentConfig = {
+  /** Command and arguments used to spawn the ACP stdio server. */
+  command: string[]
+  /** Extra environment variables merged into the ACP subprocess environment. */
+  env?: Record<string, string>
+  /** Short display label shown in the statusline (defaults to the agent key). */
+  label?: string
+}
+
 export type ResolvedConfig = {
+  /** External ACP agent definitions selectable via `--agent <name>`. */
+  agents?: Record<string, AcpAgentConfig>
   /** External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL. */
   editor?: string
   /** Default model to use for the agent. */

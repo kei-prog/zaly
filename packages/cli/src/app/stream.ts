@@ -80,6 +80,10 @@ class AgentStream {
     return entry
   }
 
+  #cwd(): string {
+    return this.app.acp?.cwd ?? this.app.agent.ctx.cwd
+  }
+
   #appendTool(entry: StreamingTool, call?: ToolCallPart): void {
     if (entry.view || !entry.name) return
     this.#flushActive()
@@ -90,7 +94,7 @@ class AgentStream {
       params: entry.args,
       type: "tool-call",
     }
-    const cwd = this.app.agent.ctx.cwd
+    const cwd = this.#cwd()
     this.app.renderer.stream.append(() => {
       const view: ToolView = new ToolView({
         call: initial,
@@ -150,8 +154,8 @@ class AgentStream {
       const [pending, setPending] = signal(true)
       this.app.renderer.stream.append(() =>
         type === "text"
-          ? assistantMessage({ content, cwd: this.app.agent.ctx.cwd, pending })
-          : reasoningMessage({ content, cwd: this.app.agent.ctx.cwd, pending })
+          ? assistantMessage({ content, cwd: this.#cwd(), pending })
+          : reasoningMessage({ content, cwd: this.#cwd(), pending })
       )
       active = { setContent, setPending, type }
       this.active = active
@@ -161,7 +165,7 @@ class AgentStream {
 
   onPending(messages: readonly Message[]): void {
     for (const mf of messageWidgets(messages, this.app, {
-      cwd: this.app.agent.ctx.cwd,
+      cwd: this.#cwd(),
       pending: true,
     })) {
       if (mf.setPending)
@@ -184,7 +188,7 @@ class AgentStream {
     }
     // Ordinary assistant/tool messages already have live previews.
     if (!message.kind || !this.app.ctx.widgets.get("message", message.kind)) return
-    const entries = messageWidgets([message], this.app, { cwd: this.app.agent.ctx.cwd })
+    const entries = messageWidgets([message], this.app, { cwd: this.#cwd() })
     if (!entries.length) return
     this.#flushActive()
     for (const { widgets } of entries)
@@ -202,6 +206,39 @@ class AgentStream {
     this.reset()
     this.#ac = new AbortController()
     const opts = { signal: this.#ac.signal }
+    const { acp } = this.app
+    if (acp) {
+      acp.on(
+        "session-reset",
+        () => {
+          this.flush()
+          for (const pending of this.#pending.values()) pending.setPending(false)
+          this.#pending.clear()
+          this.app.renderer.stream.reset()
+        },
+        opts
+      )
+      acp.on("pending", ({ messages }) => this.onPending(messages), opts)
+      acp.on("message", ({ message }) => this.onMessage(message), opts)
+      acp.on(
+        "stream-event",
+        ({ event }) => {
+          if (event.type === "reasoning-delta" && event.delta !== "")
+            this.onDelta("reasoning", event.delta)
+          else if (event.type === "text-delta" && event.delta !== "")
+            this.onDelta("text", event.delta)
+          else if (event.type === "tool-call-delta") this.onToolDelta(event)
+          else if (event.type === "tool-call") this.onToolCall(event)
+        },
+        opts
+      )
+      acp.on("tool-calls", ({ calls }) => this.onToolCalls(calls), opts)
+      acp.on("tool-result", ({ call, result }) => this.onToolResult(call, result), opts)
+      acp.on("step-end", () => this.flush(), opts)
+      acp.on("stop", () => this.flush(), opts)
+      return this
+    }
+
     const { agent } = this.app
     agent.ctx.on("session", () => this.attach(), opts)
     agent.session.on(

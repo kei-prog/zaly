@@ -87,6 +87,10 @@ export type CustomWidget<T extends CustomWidgetType = CustomWidgetType> = Extrac
 >
 
 export type FooterProps = {
+  /** Active external ACP mode (e.g. default, accept-edits, auto, plan). */
+  agentMode?: string
+  /** Active external ACP agent label (undefined when running local zaly agent). */
+  agentName?: string
   cwd: string
   gitBranch?: string
   /** Whether the agent is currently processing a request. */

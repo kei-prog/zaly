@@ -24,6 +24,15 @@ export class BashComposer implements ComposerPlugin {
   async submit(value: string, ctx: ComposerSubmitCtx): Promise<void> {
     const bashMatch = value.match(bashCmdRe())
     if (!bashMatch) return
+    if (!ctx.agent) {
+      ctx.message = undefined
+      ctx.send = false
+      ctx.stop()
+      ctx.app.notify("Local `!` shell shortcut is disabled in ACP mode — ask the agent directly.", {
+        level: "warn",
+      })
+      return
+    }
     const prefix = bashMatch[1].trim()
     const command = bashMatch[2]
     const toolUse = await ctx.agent.useTool<BashTool>(

@@ -64,6 +64,10 @@ export class FilesComposer implements ComposerPlugin {
       ctx.message.meta.fileRefs = [...refs.values()]
     }
 
+    // In ACP mode, let the external agent read referenced files with its own tools.
+    if (!ctx.agent) return
+
+    const agent = ctx.agent
     await Promise.all(
       [...refs.values()].map(async (ref) => {
         const { path, from, to } = ref
@@ -83,7 +87,7 @@ export class FilesComposer implements ComposerPlugin {
           }
         }
 
-        const toolUse = await ctx.agent.useTool<ReadTool>(
+        const toolUse = await agent.useTool<ReadTool>(
           "read",
           { limit, offset, path },
           "File references from the previous user message were read automatically",

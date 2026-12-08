@@ -56,4 +56,11 @@ describe("resolveConfig", () => {
     const cfg = await resolveConfig([flag, "Test prompt"])
     expect(cfg.prompt).toBe("Test prompt")
   })
+
+  test("--agent and --agent-cmd parse external ACP agent flags", async () => {
+    const a = await resolveConfig(["--agent", "agy"])
+    const b = await resolveConfig(["--agent-cmd", "opencode acp"])
+    expect(a.agent).toBe("agy")
+    expect(b.agentCmd).toBe("opencode acp")
+  })
 })

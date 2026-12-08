@@ -15,13 +15,53 @@ export type AppAction = keyof ReturnType<typeof appActions>
  * the help overlay and in `/`-triggered autocomplete.
  */
 export function appActions({ app }: { app: App }) {
+  const acpUnsupported = (name: string) =>
+    app.notify(
+      `\`/${name}\` is not supported in ACP mode (\`${app.acp?.agent.label ?? "acp"}\`).`,
+      {
+        level: "info",
+      }
+    )
+
   return {
     "agent.context": {
       cmd: "context",
       desc: "Show a tree view of the current session's context.",
       fn: async () => {
+        if (app.acp) return acpUnsupported("context")
         const { contextTree } = await import("./context.ts")
         await contextTree(app)
+      },
+    },
+    "agent.mode": {
+      cmd: "mode",
+      desc: "Switch the execution/permission mode for the current ACP agent.",
+      fn: async () => {
+        const acp = app.acp
+        if (!acp) {
+          app.notify("`/mode` is available when connected to an ACP agent (e.g. `--agent agy`).", {
+            level: "info",
+          })
+          return
+        }
+        const modes = acp.listModes()
+        if (modes.length === 0) {
+          app.notify(`\`${acp.agent.label}\` does not expose selectable modes.`, { level: "info" })
+          return
+        }
+        const items = modes.map((m) => ({
+          desc: m.description,
+          id: m.id,
+          name: m.name,
+          text: `${m.id} ${m.name}`,
+        }))
+        const active = items.findIndex((i) => i.id === acp.currentModeId)
+        const picked = await app.pick({
+          active: active !== -1 ? active : undefined,
+          items,
+          title: `Select mode (${acp.agent.label})`,
+        })
+        if (picked) await acp.setMode(picked.id)
       },
     },
     "agent.model": defineAction({
@@ -52,6 +92,29 @@ export function appActions({ app }: { app: App }) {
       cmd: "reasoning",
       desc: "Change how much reasoning the model uses for future turns.",
       fn: async () => {
+        const acp = app.acp
+        if (acp) {
+          const levels = acp.listReasoningLevels()
+          if (!levels.length)
+            return app.notify(`\`${acp.agent.label}\` has no configurable reasoning effort.`, {
+              level: "info",
+            })
+          const items = levels.map((l) => ({
+            desc: l.description,
+            id: l.id,
+            name: l.name,
+            text: l.id,
+          }))
+          const active = items.findIndex((i) => i.id === acp.currentReasoning)
+          const effort = await app.pick({
+            active: active !== -1 ? active : undefined,
+            items,
+            title: `Select reasoning level (${acp.agent.label})`,
+          })
+          if (effort) await acp.setReasoning(effort.id)
+          return
+        }
+
         const model = app.agent.model
         if (!model) return
         const items: (Option & { text: ReasoningEffort })[] = reasoningLevels(model.spec).map(
@@ -88,6 +151,7 @@ export function appActions({ app }: { app: App }) {
       cmd: "tasks",
       desc: "Show the current tasks.",
       fn: async (ctx) => {
+        if (app.acp) return acpUnsupported("tasks")
         const { tasksInfo } = await import("./tasks.ts")
         const info = await tasksInfo(app, { includeDone: ctx.args?.all })
         app.ctx.info(info)
@@ -124,6 +188,15 @@ export function appActions({ app }: { app: App }) {
       cmd: "compact",
       desc: "Summarize older history while preserving recent messages.",
       fn: () => {
+        if (app.acp) {
+          if (app.acp.hasCommand("compact")) {
+            app.acp.send({ content: "/compact", role: "user" })
+            void app.acp.waitIdle()
+            return
+          }
+          acpUnsupported("compact")
+          return
+        }
         app.ctx.info("Compacting history...\n")
         void app.agent
           .compact()
@@ -161,6 +234,13 @@ export function appActions({ app }: { app: App }) {
       cmd: "login",
       desc: "Authenticate with a model provider",
       fn: async ({ args }) => {
+        if (app.acp) {
+          app.notify(
+            `Authentication is managed directly by \`${app.acp.agent.label}\` (run its own login CLI outside Zaly).`,
+            { level: "info" }
+          )
+          return
+        }
         const { listProviders, login } = await import("./provider.ts")
         // oxlint-disable-next-line unicorn/prefer-ternary
         if (args?.model) await login(app)
@@ -171,14 +251,17 @@ export function appActions({ app }: { app: App }) {
       cmd: "pwd",
       desc: "Show the workspace directory the agent is running in.",
       fn: () => {
-        const cwd = prettyPath(app.agent.ctx.cwd, "~")
+        const cwd = prettyPath(app.acp?.cwd ?? app.agent.ctx.cwd, "~")
         app.ctx.info(`Current working directory: \`${cwd}\``)
       },
     },
     "app.reload": {
       cmd: "reload",
       desc: "Reload plugins & resources",
-      fn: () => void app.reload(),
+      fn: () => {
+        if (app.acp) return void app.ctx.config.refresh()
+        void app.reload()
+      },
     },
     "app.scroll-bottom": {
       cmd: "scroll-bottom",
@@ -205,7 +288,10 @@ export function appActions({ app }: { app: App }) {
     "app.stop": {
       cmd: "stop",
       desc: "Stop the current agent turn or running tool batch.",
-      fn: () => app.agent.stop(),
+      fn: () => {
+        if (app.acp) app.acp.stop()
+        else app.agent.stop()
+      },
       keys: ["esc"],
     },
     "app.theme": {
@@ -340,6 +426,10 @@ export function appActions({ app }: { app: App }) {
       cmd: "new",
       desc: "Start a new session in the current workspace.",
       fn: async () => {
+        if (app.acp) {
+          await app.withLoading(() => app.acp!.newSession())
+          return
+        }
         const { newSession } = await import("../core/session.ts")
         await newSession(app.ctx)
       },
@@ -356,6 +446,7 @@ export function appActions({ app }: { app: App }) {
       cmd: "tree",
       desc: "Show a tree view of the current session's message history.",
       fn: async () => {
+        if (app.acp) return acpUnsupported("tree")
         const { sessionTree } = await import("./session.ts")
         await sessionTree(app, { filter: app.$.ui.sessionTree })
       },

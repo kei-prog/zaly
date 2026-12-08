@@ -126,12 +126,26 @@ const builtin = {
           const write = u.cacheWrite > 0 ? ` ${s.dim("+")}${fmt(u.cacheWrite)}` : ""
           return `${s.dim("↑")}${fmt(u.input)} ${s.dim("↓")}${fmt(u.output)}${read}${write}`
         },
-        { visible: memo(() => (props.usage?.contextSize ?? 0) > 0) }
+        {
+          visible: memo(() => {
+            const u = props.usage
+            return u !== undefined && u.input + u.output + u.cacheRead + u.cacheWrite > 0
+          }),
+        }
       ),
   },
   zaly: {
     desc: "Zaly application name",
-    widget: () => text((ctx) => ctx.style.primary.bold("zaly")),
+    widget: (props) =>
+      text((ctx) => {
+        const brand = ctx.style.primary.bold("zaly")
+        if (!props.agentName) return brand
+        const mode =
+          props.agentMode && props.agentMode !== "default"
+            ? ` ${ctx.style.muted(`(${props.agentMode})`)}`
+            : ""
+        return `${brand}${ctx.style.dim("/")}${ctx.style.accent.bold(props.agentName)}${mode}`
+      }),
   },
 } as const satisfies Record<string, FooterWidget>
 

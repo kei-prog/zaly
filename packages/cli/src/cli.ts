@@ -86,6 +86,15 @@ export function mainCommand(cli = new Cli()) {
         type: "boolean",
         description: "Enable debug logging",
       },
+      agent: {
+        type: "string",
+        description:
+          "External ACP agent to run instead of zaly's built-in agent (e.g. agy, opencode, or a key from `agents` in config.json)",
+      },
+      "agent-cmd": {
+        type: "string",
+        description: "Custom command line to launch an external ACP stdio server",
+      },
       model: {
         type: "string",
         alias: ["m"],

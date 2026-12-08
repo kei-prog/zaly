@@ -43,6 +43,11 @@ export async function run(ctx: CliContext): Promise<void> {
       "No prompt provided for non-interactive mode.\nPipe input or pass `--prompt <text>`"
     )
 
+  if (ctx.isAcp) {
+    await runAcpHeadless(ctx, prompt)
+    return
+  }
+
   if (ctx.flags.session !== undefined)
     throw new Error(
       "Non-interactive mode starts a fresh session and cannot be used with --session."
@@ -78,78 +83,106 @@ export async function run(ctx: CliContext): Promise<void> {
     const reply = agent.messages.findLast((msg) => msg.role === "assistant")
     const content = reply?.content
     const text = justText(content ?? "").trim()
-
-    const render = async (str: string, lang?: string) => {
-      if (!str.trim()) return
-      if (hasColors && lang !== "text") {
-        // render as markdown
-        if (!lang) return ctx.log(str)
-
-        // Render code block with syntax highlighting
-        const { codeToAnsi, shikiTheme } = await import("@zaly/tui")
-        const theme = await ctx.theme()
-        str = await codeToAnsi(str, lang, { theme: shikiTheme(theme) })
-      }
-      // Write directly to stdout to prevent loggers from adding extra indent or formatting
-      process.stdout.write(str.endsWith("\n") ? str : `${str}\n`)
-    }
-
-    if (format && format !== "text") {
-      const { shikiLangs } = await import("@zaly/tui")
-      const langs = await shikiLangs()
-
-      const lang = (l?: string) => {
-        if (!l) return undefined
-        l = langs.get(l) ?? l
-        return plain.has(l) ? undefined : l
-      }
-
-      // Normalize the requested format to a known language identifier, if possible
-      format = lang(format)
-
-      const blocks = parseCodeBlocks(text)
-      const block =
-        blocks.find((b) => lang(b.lang) === format) ??
-        blocks.find((b) => format?.startsWith("json") && lang(b.lang) === "json") ??
-        blocks.find((b) => lang(b.lang) === undefined)
-      let code = block?.code ?? text
-
-      // code is "valid" if:
-      // - we found a code block that matches the requested format, or
-      // - there was a block with no language specified, or
-      // - there was a plain-text block, or
-      // - there were no code blocks at all (in which case we just use the whole text), or
-      // - the format was validated (only for json)
-      let valid = !!block || !blocks.length
-
-      // validate and repair JSON
-      if (format === "json") {
-        const { parseJson } = await import("@zaly/ai")
-        const parsed = /[[{]/.test(code) ? await parseJson(code) : undefined
-        if (parsed?.success && parsed.data !== null && typeof parsed.data === "object") {
-          code = JSON.stringify(parsed.data, undefined, 2)
-          valid = true
-        } else {
-          process.stderr.write(`${text.trimEnd()}\n`)
-          throw new Error(`Agent did not return a valid JSON object or list`)
-        }
-      }
-
-      // Only render if:
-      // - we found a code block that matches the requested format, or
-      // - there was a block with no language specified, or
-      // - there were no code blocks at all (in which case we just render the whole text)
-      if (valid) {
-        await render(code, lang(format) ?? format)
-        return
-      }
-    }
-
-    await render(text, format === "text" ? "text" : undefined)
+    await renderHeadlessOutput(ctx, text)
   } finally {
     await agent.dispose()
     await agent.session.close()
   }
+}
+
+async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
+  const [{ AcpBackend }, { resolveAcpAgent }] = await Promise.all([
+    import("../acp/backend.ts"),
+    import("../acp/presets.ts"),
+  ])
+  const agent = resolveAcpAgent({
+    agent: ctx.flags.agent,
+    agentCmd: ctx.flags.agentCmd,
+    configured: ctx.$.agents,
+  })
+  if (!agent) throw new Error("ACP agent configuration could not be resolved")
+
+  const autoApprove = ctx.flags.permission === "yolo" || ctx.flags.yolo === true
+  const backend = await AcpBackend.connect({
+    agent,
+    cwd: ctx.config.paths.cwd,
+    env: {
+      ...ctx.systemEnv,
+      ...agent.env,
+    },
+    logger: ctx.logger.child("acp"),
+    model: ctx.flags.model,
+    onPermission: async (req) => {
+      if (!autoApprove) return { outcome: { outcome: "cancelled" } }
+      const allow = req.options.find((o) => o.kind === "allow_once" || o.kind === "allow_always")
+      return allow
+        ? { outcome: { optionId: allow.optionId, outcome: "selected" } }
+        : { outcome: { outcome: "cancelled" } }
+    },
+    reasoning: ctx.flags.reasoning,
+    sessionId: ctx.flags.new ? undefined : ctx.flags.session,
+    version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+  })
+
+  try {
+    const reply = await backend.runSingle(prompt)
+    await renderHeadlessOutput(ctx, reply)
+  } finally {
+    await backend.dispose()
+  }
+}
+
+async function renderHeadlessOutput(ctx: CliContext, text: string): Promise<void> {
+  const plain = new Set(["text", "txt", "plain", "plaintext"])
+  let format = ctx.flags.format?.trim().toLowerCase()
+  if (["md", "markdown"].includes(format ?? "")) format = undefined
+  else if (format && plain.has(format)) format = "text"
+
+  const render = async (str: string, lang?: string) => {
+    if (!str.trim()) return
+    if (hasColors && lang !== "text") {
+      if (!lang) return ctx.log(str)
+      const { codeToAnsi, shikiTheme } = await import("@zaly/tui")
+      const theme = await ctx.theme()
+      str = await codeToAnsi(str, lang, { theme: shikiTheme(theme) })
+    }
+    process.stdout.write(str.endsWith("\n") ? str : `${str}\n`)
+  }
+
+  if (format && format !== "text") {
+    const { shikiLangs } = await import("@zaly/tui")
+    const langs = await shikiLangs()
+    const lang = (l?: string) => {
+      if (!l) return undefined
+      l = langs.get(l) ?? l
+      return plain.has(l) ? undefined : l
+    }
+    format = lang(format)
+    const blocks = parseCodeBlocks(text)
+    const block =
+      blocks.find((b) => lang(b.lang) === format) ??
+      blocks.find((b) => format?.startsWith("json") && lang(b.lang) === "json") ??
+      blocks.find((b) => lang(b.lang) === undefined)
+    let code = block?.code ?? text
+    let valid = !!block || !blocks.length
+    if (format === "json") {
+      const { parseJson } = await import("@zaly/ai")
+      const parsed = /[[{]/.test(code) ? await parseJson(code) : undefined
+      if (parsed?.success && parsed.data !== null && typeof parsed.data === "object") {
+        code = JSON.stringify(parsed.data, undefined, 2)
+        valid = true
+      } else {
+        process.stderr.write(`${text.trimEnd()}\n`)
+        throw new Error(`Agent did not return a valid JSON object or list`)
+      }
+    }
+    if (valid) {
+      await render(code, lang(format) ?? format)
+      return
+    }
+  }
+
+  await render(text, format === "text" ? "text" : undefined)
 }
 
 export function parseCodeBlocks(str: string): { code: string; lang?: string }[] {

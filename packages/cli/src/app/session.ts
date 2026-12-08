@@ -13,6 +13,41 @@ import { toolParams } from "./widgets/params.ts"
 type SessionItem = Option & { value: SessionInfo }
 
 export async function pickSession(app: App) {
+  const acp = app.acp
+  if (acp) {
+    if (!acp.supportsListSessions || !acp.supportsLoadSession) {
+      app.notify(`\`${acp.agent.label}\` does not support listing/resuming sessions via ACP.`, {
+        level: "info",
+      })
+      return
+    }
+    const { formatRelativeTime } = await import("@zaly/shared")
+    const sessions = await app.withLoading(() => acp.listSessions())
+    if (sessions.length === 0) {
+      app.ctx.info("No ACP sessions found in this workspace.")
+      return
+    }
+    const items = sessions.map((s) => {
+      const ts = s.updatedAt ? Date.parse(s.updatedAt) : Number.NaN
+      const when = Number.isFinite(ts) ? formatRelativeTime(ts) : undefined
+      return {
+        desc: [when, s.sessionId.slice(0, 8)].filter(Boolean).join(" · "),
+        sessionId: s.sessionId,
+        text: (s.title?.trim() ?? "") !== "" ? s.title!.trim() : s.sessionId,
+      }
+    })
+    const active = items.findIndex((i) => i.sessionId === acp.sessionId)
+    const ret = await app.pick({
+      active: active !== -1 ? active : undefined,
+      items,
+      sort: false,
+      title: `Resume session (${acp.agent.label})`,
+    })
+    if (!ret) return
+    await app.withLoading(() => acp.loadSession(ret.sessionId))
+    return
+  }
+
   const { listSessions } = await import("@zaly/agent/session")
   const { stringifyContent } = await import("@zaly/ai")
   const { formatRelativeTime, formatSize } = await import("@zaly/shared")
@@ -298,6 +333,11 @@ function usageStats(usage: Usage): Record<string, number> {
 }
 
 export async function sessionInfo(app: App) {
+  if (app.acp) {
+    app.ctx.info(app.acp.sessionSummary())
+    return
+  }
+
   const session = app.agent.session
   const info: string[] = ["## Current session"]
 

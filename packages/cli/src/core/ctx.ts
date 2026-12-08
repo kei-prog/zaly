@@ -8,6 +8,7 @@ import type { Picker } from "@zaly/tui/services/picker"
 import type { Prompt as Prompter } from "@zaly/tui/services/prompt"
 import type { ThemeCollection } from "@zaly/tui/themes"
 import type { Overlay } from "@zaly/tui/widgets/overlay"
+import type { AcpBackend } from "../acp/backend.ts"
 import type { CliEvents, CliSlots, Flags } from "../types.ts"
 
 import { WidgetCollection } from "@zaly/plugin/widgets"
@@ -30,6 +31,7 @@ export class CliContext extends BaseLogger {
   #config?: ConfigManager
   #startupLogs: LogEntry[] = []
   #agent?: Agent
+  #acp?: AcpBackend
   systemEnv = systemEnv
   events = new Emitter<CliEvents>()
   renderer?: Renderer
@@ -87,6 +89,7 @@ export class CliContext extends BaseLogger {
     try {
       await this.plugins.loading.catch(() => {})
       await this.plugins.dispose()
+      await this.#acp?.dispose()
       await this.#agent?.dispose()
       await this.#agent?.session.close()
     } catch (error) {
@@ -148,6 +151,20 @@ export class CliContext extends BaseLogger {
 
   get widgets(): WidgetCollection {
     return (this.#widgets ??= new WidgetCollection())
+  }
+
+  get isAcp(): boolean {
+    return (
+      (this.flags.agent?.trim().length ?? 0) > 0 || (this.flags.agentCmd?.trim().length ?? 0) > 0
+    )
+  }
+
+  get acp(): AcpBackend | undefined {
+    return this.#acp
+  }
+
+  set acp(backend: AcpBackend | undefined) {
+    this.#acp = backend
   }
 
   get $agent(): Agent | undefined {

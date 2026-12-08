@@ -96,7 +96,7 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
     import("../acp/presets.ts"),
   ])
   const agent = resolveAcpAgent({
-    agent: ctx.flags.agent,
+    agent: ctx.effectiveAgent,
     agentCmd: ctx.flags.agentCmd,
     configured: ctx.$.agents,
   })
@@ -111,6 +111,7 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
       ...agent.env,
     },
     logger: ctx.logger.child("acp"),
+    mode: ctx.flags.agentMode,
     model: ctx.flags.model,
     onPermission: async (req) => {
       if (!autoApprove) return { outcome: { outcome: "cancelled" } }

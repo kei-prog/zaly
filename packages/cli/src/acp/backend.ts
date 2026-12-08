@@ -27,6 +27,7 @@ import { uuidv7 } from "@zaly/agent"
 import { Emitter, formatNumber, prettyPath, toError } from "@zaly/shared"
 import { AcpClient } from "./client.ts"
 import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "./mapper.ts"
+import { AcpStateFile, isQuotaErrorText, triggerQuotaResumeService } from "./state-file.ts"
 
 export type AcpSelectChoice = {
   description?: string
@@ -52,10 +53,15 @@ export type AcpBackendOptions = {
   cwd: string
   env?: NodeJS.ProcessEnv
   logger?: Logger
+  mode?: string
   model?: string
   onPermission?: AcpPermissionHandler
   reasoning?: string
   sessionId?: string
+  /** Write live PID state JSON (`true` = default path, string = custom path). */
+  stateFile?: boolean | string
+  /** Trigger `agy-quota-resume` service when quota-stuck inside Rex (default true when stateFile is enabled). */
+  triggerQuotaResume?: boolean
   version?: string
 }
 
@@ -94,6 +100,9 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #lastReplyText = ""
   #replaying = false
   #replayUserBuf = ""
+  #quotaStuck = false
+  #quotaError?: string
+  #stateFile?: AcpStateFile
   #disposed = false
 
   constructor(opts: AcpBackendOptions) {
@@ -102,6 +111,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.cwd = opts.cwd
     this.#opts = opts
     this.#logger = opts.logger
+    if (opts.stateFile === true) this.#stateFile = new AcpStateFile()
+    else if (typeof opts.stateFile === "string") this.#stateFile = new AcpStateFile(opts.stateFile)
     this.#client = new AcpClient({
       command: opts.agent.command,
       cwd: opts.cwd,
@@ -169,6 +180,18 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   get lastReplyText(): string {
     return this.#lastReplyText
+  }
+
+  get quotaStuck(): boolean {
+    return this.#quotaStuck
+  }
+
+  get quotaError(): string | undefined {
+    return this.#quotaError
+  }
+
+  get stateFilePath(): string | undefined {
+    return this.#stateFile?.path
   }
 
   get usage(): AcpTokenUsage {
@@ -341,7 +364,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         sessionId,
       })
       this.#flushReplayUser()
+      this.#quotaStuck = false
+      this.#quotaError = undefined
       this.#applySessionState(state)
+      this.#persistState()
       void this.emit("step-end", {})
       void this.emit("state", {})
     } finally {
@@ -361,7 +387,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#sessionTitle = undefined
     const res = await this.#client.newSession({ cwd: this.cwd, mcpServers: [] })
     this.#sessionId = res.sessionId
+    this.#quotaStuck = false
+    this.#quotaError = undefined
     this.#applySessionState(res)
+    this.#persistState()
     void this.emit("session-reset", {})
     void this.emit("state", {})
     if (prevId && prevId !== res.sessionId) {
@@ -430,6 +459,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (this.#disposed) return
     this.#disposed = true
     this.#queue = []
+    this.#stateFile?.remove()
     if (this.#sessionId && !this.#client.closed) {
       await Promise.race([
         this.#client.closeSession(this.#sessionId).catch(() => {}),
@@ -489,7 +519,52 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       if (match) await this.setReasoning(match.id)
     }
 
+    if (opts.mode) {
+      const match = this.listModes().find(
+        (m) => m.id === opts.mode || m.name.toLowerCase() === opts.mode?.toLowerCase()
+      )
+      if (match) await this.setMode(match.id)
+    }
+
+    this.#quotaStuck = false
+    this.#quotaError = undefined
+    this.#persistState()
     void this.emit("state", {})
+  }
+
+  #persistState(statusOverride?: AgentStatus | "starting"): void {
+    if (!this.#stateFile || this.#disposed || !this.#sessionId) return
+    this.#stateFile.write({
+      agent: this.agent.id,
+      cwd: this.cwd,
+      ...(this.currentModeId ? { mode: this.currentModeId } : {}),
+      ...(this.currentModelId ? { model: this.currentModelId } : {}),
+      pid: process.pid,
+      ...(this.#quotaError ? { quotaError: this.#quotaError } : {}),
+      quotaStuck: this.#quotaStuck,
+      ...(this.currentReasoning ? { reasoning: this.currentReasoning } : {}),
+      ...((this.#opts.env?.REX_BLOCK ?? process.env.REX_BLOCK)
+        ? { rexBlock: this.#opts.env?.REX_BLOCK ?? process.env.REX_BLOCK }
+        : {}),
+      sessionId: this.#sessionId,
+      status: statusOverride ?? this.#status,
+      updatedAt: Math.floor(Date.now() / 1000),
+    })
+  }
+
+  #markQuotaStuck(message: string): void {
+    const wasStuck = this.#quotaStuck
+    this.#quotaStuck = true
+    this.#quotaError = message
+    this.#persistState("idle")
+    if (
+      !wasStuck &&
+      this.agent.id === "agy" &&
+      this.#stateFile !== undefined &&
+      this.#opts.triggerQuotaResume !== false
+    ) {
+      triggerQuotaResumeService(this.#opts.env ?? process.env)
+    }
   }
 
   #applySessionState(state?: AcpSessionState): void {
@@ -499,11 +574,13 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (state.models?.currentModelId) this.#currentModelId = state.models.currentModelId
     if (state.modes?.availableModes) this.#modes = state.modes.availableModes
     if (state.modes?.currentModeId) this.#currentModeId = state.modes.currentModeId
+    this.#persistState()
   }
 
   #setStatus(status: AgentStatus): void {
     if (this.#status === status) return
     this.#status = status
+    this.#persistState(status)
     void this.emit("status", { status })
   }
 
@@ -525,6 +602,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
       this.#lastReplyText = ""
       this.#tools.clear()
+      this.#quotaStuck = false
+      this.#quotaError = undefined
       this.#setStatus("streaming")
       try {
         // oxlint-disable-next-line no-await-in-loop
@@ -534,11 +613,17 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         void this.emit("state", {})
         lastKind = res.stopReason === "cancelled" ? "aborted" : "natural"
         this.#lastStop = { kind: lastKind, reason: res.stopReason }
+        if (isQuotaErrorText(this.#lastReplyText)) {
+          this.#markQuotaStuck(this.#lastReplyText.trim())
+        }
       } catch (error) {
         const err = toError(error)
         void this.emit("step-end", {})
         this.#lastStop = { error: err, kind: "error", reason: err.message }
         this.#setStatus("idle")
+        if (isQuotaErrorText(err.message)) {
+          this.#markQuotaStuck(err.message)
+        }
         void this.emit("stop", { ...this.#lastStop, status: this.#status })
         return "error"
       }
@@ -624,6 +709,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       case "config_option_update": {
         if (Array.isArray(update.configOptions)) {
           this.#configOptions = update.configOptions
+          this.#persistState()
           void this.emit("state", {})
         }
         return
@@ -631,6 +717,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       case "current_mode_update": {
         if (typeof update.currentModeId === "string") {
           this.#currentModeId = update.currentModeId
+          this.#persistState()
           void this.emit("state", {})
         }
         return

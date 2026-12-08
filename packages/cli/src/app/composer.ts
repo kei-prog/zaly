@@ -202,7 +202,7 @@ export class Composer {
 
   get ui() {
     const cliCtx = this.#app.ctx as App["ctx"] | undefined
-    const agentLabel = cliCtx?.flags.agent?.trim() ?? ""
+    const agentLabel = cliCtx?.effectiveAgent ?? cliCtx?.flags.agent?.trim() ?? ""
     const placeholder = cliCtx?.isAcp
       ? ` Ask ${agentLabel || "agent"} anything… (/ for actions)`
       : " Ask zaly anything… (/ for actions)"

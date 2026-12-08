@@ -367,7 +367,7 @@ export class App {
       ])
 
     const agent = resolveAcpAgent({
-      agent: this.ctx.flags.agent,
+      agent: this.ctx.effectiveAgent,
       agentCmd: this.ctx.flags.agentCmd,
       configured: this.$.agents,
     })
@@ -381,15 +381,20 @@ export class App {
         ...agent.env,
       },
       logger: this.ctx.logger.child("acp"),
+      mode: this.ctx.flags.agentMode,
       model: this.ctx.flags.model,
       onPermission: (req) => allowAcp(req, this),
       reasoning: this.ctx.flags.reasoning,
       sessionId: this.ctx.flags.new ? undefined : this.ctx.flags.session,
+      stateFile: true,
       version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
     })
 
     this.#ctx.acp = backend
     acpAgentState(backend, this.#state)
+    backend.on("stop", ({ error, kind }) => {
+      if (kind === "error" && error) this.notify(error.message, { level: "error" })
+    })
     attachStream(this)
 
     try {

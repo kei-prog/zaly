@@ -192,6 +192,7 @@ export type PluginPack = ResourcePack & {
 
 // @public (undocumented)
 export type ResolvedConfig = {
+    agent?: string;
     agents?: Record<string, AcpAgentConfig>;
     editor?: string;
     model?: string;

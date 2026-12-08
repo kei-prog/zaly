@@ -7,7 +7,7 @@ import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx, createStore } from "@zaly/tui"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "pathe"
 import { afterEach, expect, test, vi } from "vitest"
@@ -15,9 +15,11 @@ import { mockMountCtx } from "../../tui/test/renderer/mock.ts"
 import { AcpBackend, acpAgentState } from "../src/acp/backend.ts"
 import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "../src/acp/mapper.ts"
 import { resolveAcpAgent, splitCommand } from "../src/acp/presets.ts"
+import { isQuotaErrorText } from "../src/acp/state-file.ts"
 import { allowAcp } from "../src/app/permissions.ts"
 import { attachStream } from "../src/app/stream.ts"
 import { footer } from "../src/app/widgets/footer.ts"
+import { CliContext } from "../src/core/ctx.ts"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -410,4 +412,96 @@ rl.on("line", (line) => {
   const replayed = stripAnsi(replayRows.flat().join("\n"))
   expect(replayed).toContain("old question")
   expect(replayed).toContain("old answer")
+})
+
+test("AcpBackend writes live PID state file, marks quotaStuck on RESOURCE_EXHAUSTED, applies initial mode, and cleans up on dispose", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-state-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const statePath = join(dir, "live.json")
+  const fakeServer = join(dir, "quota-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+let currentMode = "default"
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+const configOptions = () => [
+  { id: "model", name: "Model", category: "model", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+  { id: "thought_level", name: "Thinking", category: "thought_level", currentValue: "high", options: [{ value: "high", name: "High" }] },
+  { id: "mode", name: "Mode", category: "mode", currentValue: currentMode, options: [{ value: "default", name: "Default" }, { value: "auto", name: "Auto" }] },
+]
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-quota-1", configOptions: configOptions() } })
+  } else if (msg.method === "session/set_config_option") {
+    if (msg.params.configId === "mode") currentMode = msg.params.value
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptions() } })
+  } else if (msg.method === "session/prompt") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "RESOURCE_EXHAUSTED (code 429): Individual quota reached." } })
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  const backend = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    env: { ...process.env, REX_BLOCK: "block:test-123" },
+    mode: "auto",
+    stateFile: statePath,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => backend.dispose())
+
+  await backend.start()
+  expect(backend.currentModeId).toBe("auto")
+  expect(existsSync(statePath)).toBe(true)
+
+  const initial = JSON.parse(readFileSync(statePath, "utf8"))
+  expect(initial.agent).toBe("agy")
+  expect(initial.sessionId).toBe("sess-quota-1")
+  expect(initial.mode).toBe("auto")
+  expect(initial.rexBlock).toBe("block:test-123")
+  expect(initial.quotaStuck).toBe(false)
+
+  backend.send({ content: "trigger quota", role: "user" })
+  await backend.waitIdle()
+  expect(backend.quotaStuck).toBe(true)
+  expect(isQuotaErrorText(backend.quotaError)).toBe(true)
+
+  const stuck = JSON.parse(readFileSync(statePath, "utf8"))
+  expect(stuck.quotaStuck).toBe(true)
+  expect(stuck.quotaError).toContain("Individual quota reached")
+
+  await backend.dispose()
+  expect(existsSync(statePath)).toBe(false)
+})
+
+test("CliContext respects config.agent default and allows --agent local override", async () => {
+  const ctxDefault = new CliContext({})
+  cleanups.push(() => ctxDefault.stop())
+  await ctxDefault.loadConfig()
+  // Inject a config-level default agent without touching user's real config file
+  const prev = ctxDefault.config.$.agent
+  ctxDefault.config.$.agent = "agy"
+  try {
+    expect(ctxDefault.isAcp).toBe(true)
+    expect(ctxDefault.effectiveAgent).toBe("agy")
+  } finally {
+    ctxDefault.config.$.agent = prev
+  }
+
+  const ctxLocal = new CliContext({ agent: "local" })
+  cleanups.push(() => ctxLocal.stop())
+  await ctxLocal.loadConfig()
+  ctxLocal.config.$.agent = "agy"
+  expect(ctxLocal.isAcp).toBe(false)
+  expect(ctxLocal.effectiveAgent).toBeUndefined()
 })

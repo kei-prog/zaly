@@ -95,6 +95,11 @@ export function mainCommand(cli = new Cli()) {
         type: "string",
         description: "Custom command line to launch an external ACP stdio server",
       },
+      "agent-mode": {
+        type: "string",
+        description:
+          "Initial execution/permission mode for an ACP agent (e.g. default, accept-edits, auto, plan)",
+      },
       model: {
         type: "string",
         alias: ["m"],

@@ -153,10 +153,24 @@ export class CliContext extends BaseLogger {
     return (this.#widgets ??= new WidgetCollection())
   }
 
+  get effectiveAgent(): string | undefined {
+    const flag = this.flags.agent?.trim()
+    if (flag) {
+      if (["local", "none", "zaly"].includes(flag.toLowerCase())) return undefined
+      return flag
+    }
+    if ((this.flags.agentCmd?.trim().length ?? 0) > 0) return undefined
+    const configured = this.#config?.$.agent?.trim()
+    if (!configured || ["local", "none", "zaly"].includes(configured.toLowerCase())) {
+      return undefined
+    }
+    return configured
+  }
+
   get isAcp(): boolean {
-    return (
-      (this.flags.agent?.trim().length ?? 0) > 0 || (this.flags.agentCmd?.trim().length ?? 0) > 0
-    )
+    const flag = this.flags.agent?.trim()
+    if (flag && ["local", "none", "zaly"].includes(flag.toLowerCase())) return false
+    return (this.flags.agentCmd?.trim().length ?? 0) > 0 || this.effectiveAgent !== undefined
   }
 
   get acp(): AcpBackend | undefined {

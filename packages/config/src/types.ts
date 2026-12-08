@@ -36,6 +36,8 @@ export type AcpAgentConfig = {
 }
 
 export type ResolvedConfig = {
+  /** Default external ACP agent name (e.g. "agy", "opencode"), or "local" for zaly's built-in agent. */
+  agent?: string
   /** External ACP agent definitions selectable via `--agent <name>`. */
   agents?: Record<string, AcpAgentConfig>
   /** External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL. */

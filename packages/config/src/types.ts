@@ -35,6 +35,31 @@ export type AcpAgentConfig = {
   label?: string
 }
 
+export type McpOAuthConfig = {
+  /** Pre-registered OAuth client ID (Dynamic Client Registration is used when omitted). */
+  clientId?: string
+  /** Optional OAuth client secret (supports `${ENV_VAR}` expansion). */
+  clientSecret?: string
+  /** Space-separated OAuth scopes to request (discovered automatically when omitted). */
+  scope?: string
+}
+
+export type McpServerConfig = {
+  /** Forward this remote MCP server to external ACP agents (e.g. `agy`).
+   *  Defaults to `false` to avoid duplicating servers already configured in the ACP agent. */
+  acp?: boolean
+  /** Set to `false` to disable this MCP server without removing it. Defaults to `true`. */
+  enabled?: boolean
+  /** Optional HTTP headers sent with every request (values support `${ENV_VAR}` expansion). */
+  headers?: Record<string, string>
+  /** Enable OAuth 2.1 browser authentication (also auto-detected when the server responds with HTTP 401). */
+  oauth?: boolean | McpOAuthConfig
+  /** Per-request timeout in milliseconds (defaults to 30000). */
+  timeoutMs?: number
+  /** Remote MCP Streamable HTTP endpoint URL (e.g. `https://mcp.example.com/mcp`). */
+  url: string
+}
+
 export type ResolvedConfig = {
   /** Default external ACP agent name (e.g. "agy", "opencode"), or "local" for zaly's built-in agent. */
   agent?: string
@@ -45,6 +70,9 @@ export type ResolvedConfig = {
   agentTools?: boolean | string[]
   /** External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL. */
   editor?: string
+  /** Remote MCP (Streamable HTTP) servers available to Zaly's built-in agent.
+   *  Not forwarded to ACP agents unless an entry sets `acp: true`. */
+  mcpServers?: Record<string, McpServerConfig>
   /** Default model to use for the agent. */
   model?: string
   /** Default reasoning effort. */

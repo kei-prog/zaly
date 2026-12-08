@@ -182,6 +182,23 @@ export type FooterConfig = {
 // @public (undocumented)
 export function loadConfig(opts: ConfigManagerOpts): Promise<ConfigManager>;
 
+// @public (undocumented)
+export type McpOAuthConfig = {
+    clientId?: string;
+    clientSecret?: string;
+    scope?: string;
+};
+
+// @public (undocumented)
+export type McpServerConfig = {
+    acp?: boolean;
+    enabled?: boolean;
+    headers?: Record<string, string>;
+    oauth?: boolean | McpOAuthConfig;
+    timeoutMs?: number;
+    url: string;
+};
+
 // @public
 export const merge: DefuFn;
 
@@ -196,6 +213,7 @@ export type ResolvedConfig = {
     agents?: Record<string, AcpAgentConfig>;
     agentTools?: boolean | string[];
     editor?: string;
+    mcpServers?: Record<string, McpServerConfig>;
     model?: string;
     reasoning: ReasoningEffort;
     tools: string[];

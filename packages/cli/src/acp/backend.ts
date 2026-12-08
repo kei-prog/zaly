@@ -55,6 +55,8 @@ export type AcpBackendOptions = {
   agent: AcpResolvedAgent
   cwd: string
   env?: NodeJS.ProcessEnv
+  /** Opt-in remote MCP servers forwarded to the ACP agent (empty by default so ACP agents don't get duplicates). */
+  extraMcpServers?: readonly AcpHttpMcpServer[]
   logger?: Logger
   mode?: string
   model?: string
@@ -107,6 +109,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #suppressReplay = false
   #replayUserBuf = ""
   #bridgeTools: AcpBridgeToolName[] = []
+  #extraMcpServers: AcpHttpMcpServer[] = []
   #mcpServer?: AcpMcpServer
   #quotaStuck = false
   #quotaError?: string
@@ -120,6 +123,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#opts = opts
     this.#logger = opts.logger
     this.#bridgeTools = resolveAcpBridgeTools(opts.tools)
+    this.#extraMcpServers = opts.extraMcpServers ? [...opts.extraMcpServers] : []
     if (opts.stateFile === true) this.#stateFile = new AcpStateFile()
     else if (typeof opts.stateFile === "string") this.#stateFile = new AcpStateFile(opts.stateFile)
     this.#client = new AcpClient({
@@ -503,6 +507,11 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
           : "`off` (pure standard)"
       }`
     )
+    if (this.#extraMcpServers.length > 0) {
+      lines.push(
+        `- **forwarded remote mcp:** ${this.#extraMcpServers.map((s) => `\`${s.name}\``).join(", ")}`
+      )
+    }
     if (this.#usage.contextSize > 0) {
       const limit = this.#contextLimit ? ` / ${formatNumber(this.#contextLimit)}` : ""
       lines.push(
@@ -553,11 +562,17 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     _meta?: Record<string, unknown>
     mcpServers: AcpHttpMcpServer[]
   } {
-    if (this.#bridgeTools.length === 0 || !this.#mcpServer?.url) {
-      return { mcpServers: [] }
+    const mcpServers: AcpHttpMcpServer[] = []
+    if (this.#bridgeTools.length > 0 && this.#mcpServer?.url) {
+      mcpServers.push(this.#mcpServer.acpConfig())
     }
-    const mcpServers = [this.#mcpServer.acpConfig()]
-    const hint = this.agent.id === "agy" ? buildAgyMcpPromptHint(this.#bridgeTools) : undefined
+    if (this.#extraMcpServers.length > 0) {
+      mcpServers.push(...this.#extraMcpServers)
+    }
+    const hint =
+      this.#bridgeTools.length > 0 && this.#mcpServer?.url && this.agent.id === "agy"
+        ? buildAgyMcpPromptHint(this.#bridgeTools)
+        : undefined
     return {
       ...(hint ? { _meta: { antigravity: { systemPrompt: { append: hint } } } } : {}),
       mcpServers,

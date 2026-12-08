@@ -67,7 +67,12 @@ async function runPrompt(model: Model, flags: string[] = []) {
   try {
     const config = await ctx.loadConfig()
     Object.defineProperty(config, "$", {
-      value: { ...config.$, agent: undefined, permissions: { preset: "strict" } },
+      value: {
+        ...config.$,
+        agent: undefined,
+        mcpServers: undefined,
+        permissions: { preset: "strict" },
+      },
     })
     const updateState = vi.spyOn(config.state, "update")
     const models = await ctx.models()

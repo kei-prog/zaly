@@ -58,7 +58,8 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
     search: () => ctx.$.search,
     tools: async () => {
       const tools = await ctx.tools()
-      return tools.load()
+      const base = await tools.load()
+      return [...base, ...ctx.mcp.tools()]
     },
     ...opts,
     session,

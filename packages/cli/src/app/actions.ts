@@ -504,6 +504,122 @@ export function appActions({ app }: { app: App }) {
       fn: () => app.ctx.exit(),
       keys: [],
     },
+    "mcp.manage": defineAction({
+      args: {
+        action: {
+          desc: "list, login, logout, or reload",
+          positional: true,
+          type: "string",
+        },
+        name: {
+          desc: "Configured Remote MCP server name",
+          positional: true,
+          type: "string",
+        },
+      },
+      cmd: "mcp",
+      desc: "Inspect, authenticate (OAuth 2.1), or reload Remote MCP servers.",
+      fn: async ({ args }) => {
+        const rawAction = args?.action?.trim().toLowerCase()
+        const targetName = args?.name?.trim()
+
+        if (rawAction === "reload") {
+          if (app.acp) {
+            app.notify(
+              "Remote MCP servers are not forwarded to ACP by default (`acp: false`). Use `zaly --local` or set `acp: true` and restart.",
+              { level: "info" }
+            )
+            return
+          }
+          const list = await app.withLoading(() => app.ctx.mcp.connectAll())
+          const ok = list.filter((s) => s.state === "connected").length
+          app.notify(`Reloaded Remote MCP servers (${ok}/${list.length} connected).`, {
+            level: "info",
+          })
+          return
+        }
+
+        if (rawAction === "login") {
+          const names = app.ctx.mcp.configuredNames()
+          if (names.length === 0) {
+            app.notify("No `mcpServers` configured in `~/.config/zaly/config.json`.", {
+              level: "info",
+            })
+            return
+          }
+          let name = targetName
+          if (!name) {
+            const picked = await app.pick({
+              items: names.map((n) => ({ id: n, name: n, text: n })),
+              title: "Select Remote MCP server to log in",
+            })
+            if (!picked) return
+            name = picked.id
+          }
+          const summary = await app.withLoading(() =>
+            app.ctx.mcp.login(name, {
+              notify: (msg) => {
+                app.ctx.info(msg)
+              },
+            })
+          )
+          if (summary.state === "connected") {
+            app.notify(
+              `Connected Remote MCP **${summary.name}** (${summary.tools.length} tools).`,
+              { level: "info" }
+            )
+          } else {
+            app.notify(summary.error ?? `Failed to connect **${summary.name}**.`, {
+              level: "error",
+            })
+          }
+          return
+        }
+
+        if (rawAction === "logout") {
+          const names = app.ctx.mcp.configuredNames()
+          let name = targetName
+          if (!name && names.length > 0) {
+            const picked = await app.pick({
+              items: names.map((n) => ({ id: n, name: n, text: n })),
+              title: "Select Remote MCP server to log out",
+            })
+            if (!picked) return
+            name = picked.id
+          }
+          if (!name) {
+            app.notify("No `mcpServers` configured.", { level: "info" })
+            return
+          }
+          const removed = await app.ctx.mcp.logout(name)
+          app.notify(
+            removed
+              ? `Cleared OAuth token for Remote MCP **${name}**.`
+              : `No stored OAuth token for **${name}**.`,
+            { level: "info" }
+          )
+          return
+        }
+
+        const summaries = app.ctx.mcp.list()
+        if (summaries.length === 0) {
+          app.ctx.info(
+            "No Remote MCP servers configured. Add `mcpServers` to `~/.config/zaly/config.json`.\n"
+          )
+          return
+        }
+        const rows = [
+          "## Remote MCP Servers",
+          "| Server | State | Tools | ACP Forward | URL |",
+          "|-|-|-:|-|-|",
+          ...summaries.map(
+            (s) =>
+              `| **${s.name}** | \`${s.state}\` | ${s.tools.length} | ${s.acp ? "yes" : "no (default)"} | \`${s.url}\` |`
+          ),
+        ]
+        app.ctx.info(`${rows.join("\n")}\n`)
+      },
+    }),
     "plugins.install": defineAction({
       args: {
         plugins: {

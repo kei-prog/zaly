@@ -352,6 +352,20 @@ export class App {
 
     await this.loadResources()
     if (this.isExiting()) return
+    if (this.ctx.flags.mcp !== false && this.ctx.mcp.configuredNames().length > 0) {
+      const summaries = await this.ctx.mcp.connectAll()
+      for (const s of summaries) {
+        if (s.state === "auth_required") {
+          this.notify(
+            `Remote MCP **${s.name}** requires login. Run \`/mcp login ${s.name}\`.`,
+            { level: "warn" }
+          )
+        } else if (s.state === "error" && s.error) {
+          this.notify(`Remote MCP **${s.name}** failed: ${s.error}`, { level: "warn" })
+        }
+      }
+    }
+    if (this.isExiting()) return
     await this.#ctx.loadModel(undefined, { notify: true })
 
     void import("./stream.ts").then(({ attachStream }) => attachStream(this))
@@ -373,6 +387,13 @@ export class App {
     })
     if (!agent) throw new Error("ACP agent configuration could not be resolved")
 
+    const extraMcpServers =
+      this.ctx.flags.mcp === false
+        ? []
+        : await this.ctx.mcp.resolveAcpForwardServers({
+            forwardAll: this.ctx.flags.forwardMcp === true,
+          })
+
     const backend = new AcpBackend({
       agent,
       cwd: this.config.paths.cwd,
@@ -380,6 +401,7 @@ export class App {
         ...this.ctx.systemEnv,
         ...agent.env,
       },
+      extraMcpServers,
       logger: this.ctx.logger.child("acp"),
       mode: this.ctx.flags.agentMode,
       model: this.ctx.flags.model,

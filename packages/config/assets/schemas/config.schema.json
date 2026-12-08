@@ -64,6 +64,67 @@
       ],
       "type": "string"
     },
+    "McpOAuthConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "clientId": {
+          "description": "Pre-registered OAuth client ID (Dynamic Client Registration is used when omitted).",
+          "type": "string"
+        },
+        "clientSecret": {
+          "description": "Optional OAuth client secret (supports `${ENV_VAR}` expansion).",
+          "type": "string"
+        },
+        "scope": {
+          "description": "Space-separated OAuth scopes to request (discovered automatically when omitted).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "McpServerConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "acp": {
+          "description": "Forward this remote MCP server to external ACP agents (e.g. `agy`). Defaults to `false` to avoid duplicating servers already configured in the ACP agent.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "description": "Set to `false` to disable this MCP server without removing it. Defaults to `true`.",
+          "type": "boolean"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional HTTP headers sent with every request (values support `${ENV_VAR}` expansion).",
+          "type": "object"
+        },
+        "oauth": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/McpOAuthConfig"
+            }
+          ],
+          "description": "Enable OAuth 2.1 browser authentication (also auto-detected when the server responds with HTTP 401)."
+        },
+        "timeoutMs": {
+          "description": "Per-request timeout in milliseconds (defaults to 30000).",
+          "type": "number"
+        },
+        "url": {
+          "description": "Remote MCP Streamable HTTP endpoint URL (e.g. `https://mcp.example.com/mcp`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
     "PathRules": {
       "additionalProperties": false,
       "properties": {
@@ -261,7 +322,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-2380-3550-src_types.ts-2374-3550-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-3723-4893-src_types.ts-3717-4893-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -330,7 +391,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-3560-3836-src_types.ts-3550-3836-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-4903-5179-src_types.ts-4893-5179-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -349,7 +410,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-3876-4135-src_types.ts-3836-4135-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-666895114889>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-5219-5478-src_types.ts-5179-5478-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-801195114889>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -368,7 +429,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-4149-4834-src_types.ts-4135-4834-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-5492-6177-src_types.ts-5478-6177-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -403,7 +464,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-4845-5585-src_types.ts-4834-5585-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-6188-6928-src_types.ts-6177-6928-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -430,7 +491,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-5600-5770-src_types.ts-5585-5770-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-6943-7113-src_types.ts-6928-7113-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -450,7 +511,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-5925-6043-src_types.ts-5917-6043-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-7268-7386-src_types.ts-7260-7386-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -464,7 +525,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-6118-6315-src_types.ts-6043-6315-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-66681472311933>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-7461-7658-src_types.ts-7386-7658-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-80111472311933>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -523,13 +584,13 @@
       "type": "object"
     },
     "bash": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5925-6043-src_types.ts-5917-6043-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-7268-7386-src_types.ts-7260-7386-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011%3E%3E"
     },
     "commands": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3876-4135-src_types.ts-3836-4135-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-666895114889%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5219-5478-src_types.ts-5179-5478-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-801195114889%3E%3E"
     },
     "compaction": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4149-4834-src_types.ts-4135-4834-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5492-6177-src_types.ts-5478-6177-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011%3E%3E"
     },
     "editor": {
       "description": "External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL.",
@@ -552,14 +613,21 @@
       "type": "object"
     },
     "masking": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4845-5585-src_types.ts-4834-5585-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6188-6928-src_types.ts-6177-6928-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011%3E%3E"
+    },
+    "mcpServers": {
+      "additionalProperties": {
+        "$ref": "#/definitions/McpServerConfig"
+      },
+      "description": "Remote MCP (Streamable HTTP) servers available to Zaly's built-in agent. Not forwarded to ACP agents unless an entry sets `acp: true`.",
+      "type": "object"
     },
     "model": {
       "description": "Default model to use for the agent.",
       "type": "string"
     },
     "permissions": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5600-5770-src_types.ts-5585-5770-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6943-7113-src_types.ts-6928-7113-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011%3E%3E"
     },
     "plugins": {
       "items": {
@@ -583,10 +651,10 @@
       "description": "Backend configuration for the web search tool."
     },
     "skills": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3560-3836-src_types.ts-3550-3836-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4903-5179-src_types.ts-4893-5179-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011%3E%3E"
     },
     "system": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6118-6315-src_types.ts-6043-6315-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-66681472311933%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-7461-7658-src_types.ts-7386-7658-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-80111472311933%3E%3E"
     },
     "tools": {
       "items": {
@@ -595,7 +663,7 @@
       "type": "array"
     },
     "ui": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-2380-3550-src_types.ts-2374-3550-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3723-4893-src_types.ts-3717-4893-src_types.ts-2696-7660-src_types.ts-2666-7660-src_types.ts-0-8011%3E%3E"
     }
   },
   "type": "object"

@@ -20,6 +20,7 @@ import { BaseLogger, installLogger, Logger } from "@zaly/shared/logger"
 import { dotenv, zalyPaths } from "@zaly/shared/paths"
 import { join } from "pathe"
 import { resolveAcpBridgeTools } from "../acp/mcp-server.ts"
+import { RemoteMcpManager } from "../mcp/manager.ts"
 import { PluginManager } from "./plugins.ts"
 import { createTimings } from "./timings.ts"
 
@@ -41,6 +42,7 @@ export class CliContext extends BaseLogger {
   #exiting = false
   #plugins?: PluginManager
   #widgets?: WidgetCollection
+  #mcp?: RemoteMcpManager
 
   constructor(
     public flags: Flags = {},
@@ -91,6 +93,7 @@ export class CliContext extends BaseLogger {
     try {
       await this.plugins.loading.catch(() => {})
       await this.plugins.dispose()
+      await this.#mcp?.close()
       await this.#acp?.dispose()
       await this.#agent?.dispose()
       await this.#agent?.session.close()
@@ -153,6 +156,15 @@ export class CliContext extends BaseLogger {
 
   get widgets(): WidgetCollection {
     return (this.#widgets ??= new WidgetCollection())
+  }
+
+  get mcp(): RemoteMcpManager {
+    return (this.#mcp ??= new RemoteMcpManager({
+      env: this.systemEnv,
+      getServers: () => this.#config?.$.mcpServers,
+      logger: this.logger.child("mcp"),
+      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+    }))
   }
 
   get effectiveAgent(): string | undefined {

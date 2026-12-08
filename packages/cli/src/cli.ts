@@ -145,6 +145,15 @@ export function mainCommand(cli = new Cli()) {
         type: "boolean",
         description: "Don't load any resource packs",
       },
+      "no-mcp": {
+        type: "boolean",
+        description: "Don't connect Remote MCP servers configured in config.json",
+      },
+      "forward-mcp": {
+        type: "boolean",
+        description:
+          "Forward configured Remote MCP servers to external ACP agents (by default only entries with `acp: true` are forwarded)",
+      },
       tools: {
         type: "string",
         description:
@@ -188,6 +197,7 @@ export function mainCommand(cli = new Cli()) {
     // command name appears on the cli. The factory pattern lets us hand
     // each subcommand the shared `cli` so it can read `cli.config`.
     subCommands: {
+      mcp: () => import("./commands/mcp.ts").then((m) => m.mcpCommand(cli)),
       models: () => import("./commands/models.ts").then((m) => m.modelsCommand(cli)),
     },
 

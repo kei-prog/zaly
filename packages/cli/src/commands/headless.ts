@@ -54,6 +54,9 @@ export async function run(ctx: CliContext): Promise<void> {
     )
 
   await ctx.plugins.load()
+  if (ctx.flags.mcp !== false && ctx.mcp.configuredNames().length > 0) {
+    await ctx.mcp.connectAll()
+  }
 
   const paths = ctx.$.skills.enabled ? await ctx.config.resources.skills() : []
   const skills = await Skills.load({ paths })
@@ -85,6 +88,7 @@ export async function run(ctx: CliContext): Promise<void> {
     const text = justText(content ?? "").trim()
     await renderHeadlessOutput(ctx, text)
   } finally {
+    await ctx.mcp.close()
     await agent.dispose()
     await agent.session.close()
   }
@@ -103,6 +107,12 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
   if (!agent) throw new Error("ACP agent configuration could not be resolved")
 
   const autoApprove = ctx.flags.permission === "yolo" || ctx.flags.yolo === true
+  const extraMcpServers =
+    ctx.flags.mcp === false
+      ? []
+      : await ctx.mcp.resolveAcpForwardServers({
+          forwardAll: ctx.flags.forwardMcp === true,
+        })
   const backend = await AcpBackend.connect({
     agent,
     cwd: ctx.config.paths.cwd,
@@ -110,6 +120,7 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
       ...ctx.systemEnv,
       ...agent.env,
     },
+    extraMcpServers,
     logger: ctx.logger.child("acp"),
     mode: ctx.flags.agentMode,
     model: ctx.flags.model,

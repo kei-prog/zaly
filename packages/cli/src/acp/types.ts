@@ -118,9 +118,22 @@ export type AcpSessionState = {
   }
 }
 
+export type AcpHttpHeader = {
+  name: string
+  value: string
+}
+
+export type AcpHttpMcpServer = {
+  headers: AcpHttpHeader[]
+  name: string
+  type: "http"
+  url: string
+}
+
 export type AcpSessionNewParams = {
+  _meta?: Record<string, unknown>
   cwd: string
-  mcpServers: unknown[]
+  mcpServers: AcpHttpMcpServer[]
 }
 
 export type AcpSessionNewResult = AcpSessionState & {
@@ -128,8 +141,9 @@ export type AcpSessionNewResult = AcpSessionState & {
 }
 
 export type AcpSessionLoadParams = {
+  _meta?: Record<string, unknown>
   cwd: string
-  mcpServers: unknown[]
+  mcpServers: AcpHttpMcpServer[]
   sessionId: string
 }
 

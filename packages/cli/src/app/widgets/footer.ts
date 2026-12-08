@@ -140,11 +140,13 @@ const builtin = {
       text((ctx) => {
         const brand = ctx.style.primary.bold("zaly")
         if (!props.agentName) return brand
+        const tools =
+          (props.agentTools?.length ?? 0) > 0 ? ctx.style.success("+tools") : ""
         const mode =
           props.agentMode && props.agentMode !== "default"
             ? ` ${ctx.style.muted(`(${props.agentMode})`)}`
             : ""
-        return `${brand}${ctx.style.dim("/")}${ctx.style.accent.bold(props.agentName)}${mode}`
+        return `${brand}${ctx.style.dim("/")}${ctx.style.accent.bold(props.agentName)}${tools}${mode}`
       }),
   },
 } as const satisfies Record<string, FooterWidget>

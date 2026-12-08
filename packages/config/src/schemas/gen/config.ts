@@ -60,7 +60,7 @@ __export(exports_validator, {
 module.exports = __toCommonJS(exports_validator);
 var validate = validate21;
 var validator_default = validate21;
-var schema6 = { $schema: "http://json-schema.org/draft-07/schema#", additionalProperties: false, definitions: { AcpAgentConfig: { additionalProperties: false, properties: { command: { description: "Command and arguments used to spawn the ACP stdio server.", items: { type: "string" }, type: "array" }, env: { additionalProperties: { type: "string" }, description: "Extra environment variables merged into the ACP subprocess environment.", type: "object" }, label: { description: "Short display label shown in the statusline (defaults to the agent key).", type: "string" } }, required: ["command"], type: "object" }, "AnyKey<BuiltinTool>": { anyOf: [{ $ref: "#/definitions/BuiltinTool" }, { type: "string" }] }, AnyTool: { $ref: "#/definitions/AnyKey%3CBuiltinTool%3E" }, BuiltinTool: { enum: ["agent_send", "agent_spawn", "bash", "edit", "fetch", "find", "grep", "read", "request_permission", "search", "session_search", "subagent", "task_list", "task_poll", "task_stop", "wakeup", "write"], type: "string" }, PathRules: { additionalProperties: false, properties: { allow: { items: { type: "string" }, type: "array" }, deny: { items: { type: "string" }, type: "array" } }, type: "object" }, PermissionPresetName: { enum: ["strict", "readonly", "permissive", "yolo"], type: "string" }, ReasoningEffort: { enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], type: "string" }, ResourceFilter: { additionalProperties: false, properties: { configHash: { description: "Approved revision of a project config. Managed by the resource picker.", type: "string" }, default: { description: "When no include list is set, whether to load resources that are not excluded. Defaults to true for user resources. Project resources require an include list.", type: "boolean" }, enabled: { description: "Whether the plugin is enabled. Defaults to true.", type: "boolean" }, exclude: { description: 'When set, exclude the resources, matching these paths/globs from the plugin. Add a resource type to the exclude list to disable that resource type. For example, `["skills"]` will disable all skills from the plugin. Exclude is applied after include.', items: { type: "string" }, type: "array" }, include: { description: "When set, only include the resources, matching these paths/globs from the plugin.", items: { type: "string" }, type: "array" } }, type: "object" }, SearchOptions: { additionalProperties: false, properties: { apiKey: { anyOf: [{ type: "string" }, { additionalProperties: { type: "string" }, type: "object" }] }, provider: { description: "Name of a registered search provider.", type: "string" } }, required: ["provider"], type: "object" }, ShikiSelection: { anyOf: [{ const: "auto", type: "string" }, { $ref: "#/definitions/ShikiTheme" }] }, ShikiTheme: { enum: ["andromeeda", "aurora-x", "ayu-dark", "ayu-light", "ayu-mirage", "catppuccin-frappe", "catppuccin-latte", "catppuccin-macchiato", "catppuccin-mocha", "dark-plus", "dracula", "dracula-soft", "everforest-dark", "everforest-light", "github-dark", "github-dark-default", "github-dark-dimmed", "github-dark-high-contrast", "github-light", "github-light-default", "github-light-high-contrast", "gruvbox-dark-hard", "gruvbox-dark-medium", "gruvbox-dark-soft", "gruvbox-light-hard", "gruvbox-light-medium", "gruvbox-light-soft", "horizon", "horizon-bright", "houston", "kanagawa-dragon", "kanagawa-lotus", "kanagawa-wave", "laserwave", "light-plus", "material-theme", "material-theme-darker", "material-theme-lighter", "material-theme-ocean", "material-theme-palenight", "min-dark", "min-light", "monokai", "night-owl", "night-owl-light", "nord", "one-dark-pro", "one-light", "plastic", "poimandres", "red", "rose-pine", "rose-pine-dawn", "rose-pine-moon", "slack-dark", "slack-ochin", "snazzy-light", "solarized-dark", "solarized-light", "synthwave-84", "tokyo-night", "vesper", "vitesse-black", "vitesse-dark", "vitesse-light"], type: "string" }, "Simplify<DeepPartial<FooterConfig>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { left: { items: { type: "string" }, type: "array" }, right: { items: { type: "string" }, type: "array" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-2138-3308-src_types.ts-2132-3308-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { collapsedTools: { description: "Tools whose result body should be hidden in the UI.", items: { $ref: "#/definitions/AnyTool" }, type: "array" }, copyOnSelect: { type: "boolean" }, footer: { $ref: "#/definitions/Simplify%3CDeepPartial%3CFooterConfig%3E%3E" }, images: { description: "Render images, if supported by the terminal", type: "boolean" }, listHeight: { description: "Maximum number of visible rows in selection lists, like pickers and autocomplete.", type: "number" }, mode: { description: "Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer.", enum: ["scrollback", "fullscreen"], type: "string" }, reasoning: { description: "Whether to show the reasoning trace in the UI.", type: "boolean" }, sessionTree: { description: "What messages to show in the session tree. Defaults to assistant, reasoning, and tools.", items: { enum: ["assistant", "reasoning", "tools", "system"], type: "string" }, type: "array" }, shiki: { $ref: "#/definitions/ShikiSelection", description: "Syntax highlighting: auto uses the theme's Shiki counterpart or generates from its syntax slots; a bundled name overrides it." }, theme: { description: "Theme name or path to custom theme file", type: "string" }, transparent: { description: "Make the background transparent. Defaults to false.", type: "boolean" }, treeHeight: { description: "Maximum number of visible rows in the session tree.", type: "number" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-3318-3594-src_types.ts-3308-3594-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { actionPrefix: { description: "Prefix for command actions. Defaults to `skill:`, e.g `/skill:SKILL_NAME`", type: "string" }, actions: { description: "Show skill actions. Defaults to true.", type: "boolean" }, enabled: { description: "Allow skills to be used by the agent. Defaults to true.", type: "boolean" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-3634-3893-src_types.ts-3594-3893-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-642695114889>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { actionPrefix: { description: "Prefix for command actions. Defaults to ``", type: "string" }, bash: { description: "Allow bash execution in commands. Defaults to true.", type: "boolean" }, expr: { description: "Allow js expressions in command templates. Defaults to true.", type: "boolean" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-3907-4592-src_types.ts-3893-4592-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { backgroundEnabled: { description: "Start automatic compaction without pausing the foreground agent.", type: "boolean" }, backgroundThreshold: { description: "Context ratio at which background compaction starts.", type: "number" }, enabled: { description: "Enable automatic compaction when context is full", type: "boolean" }, keepTokens: { description: "Existing messages up to this many tokens will be preserved in the context", type: "number" }, reasoning: { $ref: "#/definitions/ReasoningEffort", description: "Reasoning effort for the compaction summary" }, summaryTokens: { description: "Maximum number of tokens to use for the generated summary", type: "number" }, threshold: { description: "Context ratio at which the agent waits for compaction before continuing.", type: "number" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-4603-5343-src_types.ts-4592-5343-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { delta: { description: "How far above the target ratio to trigger a new masking pass. Defaults to 0.25 (25%).", type: "number" }, enabled: { description: "Whether to enable masking. Defaults to true.", type: "boolean" }, keepTurns: { description: "How many turns to keep in the tail of the conversation, regardless of score. Defaults to 20.", type: "number" }, minTokens: { description: `Don't mask tool-result parts whose original content is shorter than this (estimated tokens). Skips tiny "ok"-style success messages where the stub would be larger than the original. Doesn't apply to attachments (always worth masking).`, type: "number" }, target: { description: "Target ratio of used/limit tokens to reach by masking. Defaults to 0.5 (50%).", type: "number" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-5358-5528-src_types.ts-5343-5528-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { network: { $ref: "#/definitions/PathRules" }, preset: { $ref: "#/definitions/PermissionPresetName", description: 'Permissions preset to use. Defaults to "permissive".' }, read: { $ref: "#/definitions/PathRules" }, write: { $ref: "#/definitions/PathRules" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-5683-5801-src_types.ts-5675-5801-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { env: { additionalProperties: { type: "string" }, description: "Additional environment variables to set when running bash commands.", type: "object" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-5876-6073-src_types.ts-5801-6073-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-64261472311933>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { bash: { description: "Command used by the bash tool.", items: { type: "string" }, type: "array" }, git: { description: "Command used for git packs.", items: { type: "string" }, type: "array" }, npm: { description: "Package manager command used for npm packs.", items: { type: "string" }, type: "array" } }, type: "object" } }, properties: { $schema: { type: "string" }, agent: { description: `Default external ACP agent name (e.g. "agy", "opencode"), or "local" for zaly's built-in agent.`, type: "string" }, agents: { additionalProperties: { $ref: "#/definitions/AcpAgentConfig" }, description: "External ACP agent definitions selectable via `--agent <name>`.", type: "object" }, bash: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5683-5801-src_types.ts-5675-5801-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E" }, commands: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3634-3893-src_types.ts-3594-3893-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-642695114889%3E%3E" }, compaction: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3907-4592-src_types.ts-3893-4592-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E" }, editor: { description: "External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL.", type: "string" }, keymap: { additionalProperties: { anyOf: [{ type: "string" }, { items: { type: "string" }, type: "array" }] }, type: "object" }, masking: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4603-5343-src_types.ts-4592-5343-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E" }, model: { description: "Default model to use for the agent.", type: "string" }, permissions: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5358-5528-src_types.ts-5343-5528-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E" }, plugins: { items: { type: "string" }, type: "array" }, reasoning: { $ref: "#/definitions/ReasoningEffort", description: "Default reasoning effort." }, resources: { additionalProperties: { $ref: "#/definitions/ResourceFilter" }, description: "Resource configuration for zaly.", type: "object" }, search: { $ref: "#/definitions/SearchOptions", description: "Backend configuration for the web search tool." }, skills: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3318-3594-src_types.ts-3308-3594-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E" }, system: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5876-6073-src_types.ts-5801-6073-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-64261472311933%3E%3E" }, tools: { items: { type: "string" }, type: "array" }, ui: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-2138-3308-src_types.ts-2132-3308-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E" } }, type: "object" };
+var schema6 = { $schema: "http://json-schema.org/draft-07/schema#", additionalProperties: false, definitions: { AcpAgentConfig: { additionalProperties: false, properties: { command: { description: "Command and arguments used to spawn the ACP stdio server.", items: { type: "string" }, type: "array" }, env: { additionalProperties: { type: "string" }, description: "Extra environment variables merged into the ACP subprocess environment.", type: "object" }, label: { description: "Short display label shown in the statusline (defaults to the agent key).", type: "string" } }, required: ["command"], type: "object" }, "AnyKey<BuiltinTool>": { anyOf: [{ $ref: "#/definitions/BuiltinTool" }, { type: "string" }] }, AnyTool: { $ref: "#/definitions/AnyKey%3CBuiltinTool%3E" }, BuiltinTool: { enum: ["agent_send", "agent_spawn", "bash", "edit", "fetch", "find", "grep", "read", "request_permission", "search", "session_search", "subagent", "task_list", "task_poll", "task_stop", "wakeup", "write"], type: "string" }, PathRules: { additionalProperties: false, properties: { allow: { items: { type: "string" }, type: "array" }, deny: { items: { type: "string" }, type: "array" } }, type: "object" }, PermissionPresetName: { enum: ["strict", "readonly", "permissive", "yolo"], type: "string" }, ReasoningEffort: { enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], type: "string" }, ResourceFilter: { additionalProperties: false, properties: { configHash: { description: "Approved revision of a project config. Managed by the resource picker.", type: "string" }, default: { description: "When no include list is set, whether to load resources that are not excluded. Defaults to true for user resources. Project resources require an include list.", type: "boolean" }, enabled: { description: "Whether the plugin is enabled. Defaults to true.", type: "boolean" }, exclude: { description: 'When set, exclude the resources, matching these paths/globs from the plugin. Add a resource type to the exclude list to disable that resource type. For example, `["skills"]` will disable all skills from the plugin. Exclude is applied after include.', items: { type: "string" }, type: "array" }, include: { description: "When set, only include the resources, matching these paths/globs from the plugin.", items: { type: "string" }, type: "array" } }, type: "object" }, SearchOptions: { additionalProperties: false, properties: { apiKey: { anyOf: [{ type: "string" }, { additionalProperties: { type: "string" }, type: "object" }] }, provider: { description: "Name of a registered search provider.", type: "string" } }, required: ["provider"], type: "object" }, ShikiSelection: { anyOf: [{ const: "auto", type: "string" }, { $ref: "#/definitions/ShikiTheme" }] }, ShikiTheme: { enum: ["andromeeda", "aurora-x", "ayu-dark", "ayu-light", "ayu-mirage", "catppuccin-frappe", "catppuccin-latte", "catppuccin-macchiato", "catppuccin-mocha", "dark-plus", "dracula", "dracula-soft", "everforest-dark", "everforest-light", "github-dark", "github-dark-default", "github-dark-dimmed", "github-dark-high-contrast", "github-light", "github-light-default", "github-light-high-contrast", "gruvbox-dark-hard", "gruvbox-dark-medium", "gruvbox-dark-soft", "gruvbox-light-hard", "gruvbox-light-medium", "gruvbox-light-soft", "horizon", "horizon-bright", "houston", "kanagawa-dragon", "kanagawa-lotus", "kanagawa-wave", "laserwave", "light-plus", "material-theme", "material-theme-darker", "material-theme-lighter", "material-theme-ocean", "material-theme-palenight", "min-dark", "min-light", "monokai", "night-owl", "night-owl-light", "nord", "one-dark-pro", "one-light", "plastic", "poimandres", "red", "rose-pine", "rose-pine-dawn", "rose-pine-moon", "slack-dark", "slack-ochin", "snazzy-light", "solarized-dark", "solarized-light", "synthwave-84", "tokyo-night", "vesper", "vitesse-black", "vitesse-dark", "vitesse-light"], type: "string" }, "Simplify<DeepPartial<FooterConfig>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { left: { items: { type: "string" }, type: "array" }, right: { items: { type: "string" }, type: "array" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-2380-3550-src_types.ts-2374-3550-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { collapsedTools: { description: "Tools whose result body should be hidden in the UI.", items: { $ref: "#/definitions/AnyTool" }, type: "array" }, copyOnSelect: { type: "boolean" }, footer: { $ref: "#/definitions/Simplify%3CDeepPartial%3CFooterConfig%3E%3E" }, images: { description: "Render images, if supported by the terminal", type: "boolean" }, listHeight: { description: "Maximum number of visible rows in selection lists, like pickers and autocomplete.", type: "number" }, mode: { description: "Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer.", enum: ["scrollback", "fullscreen"], type: "string" }, reasoning: { description: "Whether to show the reasoning trace in the UI.", type: "boolean" }, sessionTree: { description: "What messages to show in the session tree. Defaults to assistant, reasoning, and tools.", items: { enum: ["assistant", "reasoning", "tools", "system"], type: "string" }, type: "array" }, shiki: { $ref: "#/definitions/ShikiSelection", description: "Syntax highlighting: auto uses the theme's Shiki counterpart or generates from its syntax slots; a bundled name overrides it." }, theme: { description: "Theme name or path to custom theme file", type: "string" }, transparent: { description: "Make the background transparent. Defaults to false.", type: "boolean" }, treeHeight: { description: "Maximum number of visible rows in the session tree.", type: "number" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-3560-3836-src_types.ts-3550-3836-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { actionPrefix: { description: "Prefix for command actions. Defaults to `skill:`, e.g `/skill:SKILL_NAME`", type: "string" }, actions: { description: "Show skill actions. Defaults to true.", type: "boolean" }, enabled: { description: "Allow skills to be used by the agent. Defaults to true.", type: "boolean" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-3876-4135-src_types.ts-3836-4135-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-666895114889>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { actionPrefix: { description: "Prefix for command actions. Defaults to ``", type: "string" }, bash: { description: "Allow bash execution in commands. Defaults to true.", type: "boolean" }, expr: { description: "Allow js expressions in command templates. Defaults to true.", type: "boolean" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-4149-4834-src_types.ts-4135-4834-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { backgroundEnabled: { description: "Start automatic compaction without pausing the foreground agent.", type: "boolean" }, backgroundThreshold: { description: "Context ratio at which background compaction starts.", type: "number" }, enabled: { description: "Enable automatic compaction when context is full", type: "boolean" }, keepTokens: { description: "Existing messages up to this many tokens will be preserved in the context", type: "number" }, reasoning: { $ref: "#/definitions/ReasoningEffort", description: "Reasoning effort for the compaction summary" }, summaryTokens: { description: "Maximum number of tokens to use for the generated summary", type: "number" }, threshold: { description: "Context ratio at which the agent waits for compaction before continuing.", type: "number" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-4845-5585-src_types.ts-4834-5585-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { delta: { description: "How far above the target ratio to trigger a new masking pass. Defaults to 0.25 (25%).", type: "number" }, enabled: { description: "Whether to enable masking. Defaults to true.", type: "boolean" }, keepTurns: { description: "How many turns to keep in the tail of the conversation, regardless of score. Defaults to 20.", type: "number" }, minTokens: { description: `Don't mask tool-result parts whose original content is shorter than this (estimated tokens). Skips tiny "ok"-style success messages where the stub would be larger than the original. Doesn't apply to attachments (always worth masking).`, type: "number" }, target: { description: "Target ratio of used/limit tokens to reach by masking. Defaults to 0.5 (50%).", type: "number" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-5600-5770-src_types.ts-5585-5770-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { network: { $ref: "#/definitions/PathRules" }, preset: { $ref: "#/definitions/PermissionPresetName", description: 'Permissions preset to use. Defaults to "permissive".' }, read: { $ref: "#/definitions/PathRules" }, write: { $ref: "#/definitions/PathRules" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-5925-6043-src_types.ts-5917-6043-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { env: { additionalProperties: { type: "string" }, description: "Additional environment variables to set when running bash commands.", type: "object" } }, type: "object" }, "Simplify<DeepPartial<structure-src_types.ts-6118-6315-src_types.ts-6043-6315-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-66681472311933>>": { additionalProperties: false, description: "Simplify a type by flattening its properties.", properties: { bash: { description: "Command used by the bash tool.", items: { type: "string" }, type: "array" }, git: { description: "Command used for git packs.", items: { type: "string" }, type: "array" }, npm: { description: "Package manager command used for npm packs.", items: { type: "string" }, type: "array" } }, type: "object" } }, properties: { $schema: { type: "string" }, agent: { description: `Default external ACP agent name (e.g. "agy", "opencode"), or "local" for zaly's built-in agent.`, type: "string" }, agentTools: { anyOf: [{ type: "boolean" }, { items: { type: "string" }, type: "array" }], description: "Expose selected built-in Zaly tools (default: grep, find, fetch) to ACP agents via local HTTP MCP. Set to `false` to run the ACP agent in pure standard mode without Zaly tools or prompt hints." }, agents: { additionalProperties: { $ref: "#/definitions/AcpAgentConfig" }, description: "External ACP agent definitions selectable via `--agent <name>`.", type: "object" }, bash: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5925-6043-src_types.ts-5917-6043-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E" }, commands: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3876-4135-src_types.ts-3836-4135-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-666895114889%3E%3E" }, compaction: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4149-4834-src_types.ts-4135-4834-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E" }, editor: { description: "External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL.", type: "string" }, keymap: { additionalProperties: { anyOf: [{ type: "string" }, { items: { type: "string" }, type: "array" }] }, type: "object" }, masking: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4845-5585-src_types.ts-4834-5585-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E" }, model: { description: "Default model to use for the agent.", type: "string" }, permissions: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5600-5770-src_types.ts-5585-5770-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E" }, plugins: { items: { type: "string" }, type: "array" }, reasoning: { $ref: "#/definitions/ReasoningEffort", description: "Default reasoning effort." }, resources: { additionalProperties: { $ref: "#/definitions/ResourceFilter" }, description: "Resource configuration for zaly.", type: "object" }, search: { $ref: "#/definitions/SearchOptions", description: "Backend configuration for the web search tool." }, skills: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3560-3836-src_types.ts-3550-3836-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E" }, system: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6118-6315-src_types.ts-6043-6315-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-66681472311933%3E%3E" }, tools: { items: { type: "string" }, type: "array" }, ui: { $ref: "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-2380-3550-src_types.ts-2374-3550-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E" } }, type: "object" };
 var func2 = Object.prototype.hasOwnProperty;
 function validate22(data, { instancePath = "", parentData, parentDataProperty, rootData = data } = {}) {
   let vErrors = null;
@@ -1478,21 +1478,83 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
         errors++;
       }
     }
+    if (data.agentTools !== undefined) {
+      let data2 = data.agentTools;
+      const _errs7 = errors;
+      let valid1 = false;
+      const _errs8 = errors;
+      if (typeof data2 !== "boolean") {
+        const err3 = { instancePath: instancePath + "/agentTools", schemaPath: "#/properties/agentTools/anyOf/0/type", keyword: "type", params: { type: "boolean" }, message: "must be boolean" };
+        if (vErrors === null) {
+          vErrors = [err3];
+        } else {
+          vErrors.push(err3);
+        }
+        errors++;
+      }
+      var _valid0 = _errs8 === errors;
+      valid1 = valid1 || _valid0;
+      if (!valid1) {
+        const _errs10 = errors;
+        if (Array.isArray(data2)) {
+          const len0 = data2.length;
+          for (let i0 = 0;i0 < len0; i0++) {
+            if (typeof data2[i0] !== "string") {
+              const err4 = { instancePath: instancePath + "/agentTools/" + i0, schemaPath: "#/properties/agentTools/anyOf/1/items/type", keyword: "type", params: { type: "string" }, message: "must be string" };
+              if (vErrors === null) {
+                vErrors = [err4];
+              } else {
+                vErrors.push(err4);
+              }
+              errors++;
+            }
+          }
+        } else {
+          const err5 = { instancePath: instancePath + "/agentTools", schemaPath: "#/properties/agentTools/anyOf/1/type", keyword: "type", params: { type: "array" }, message: "must be array" };
+          if (vErrors === null) {
+            vErrors = [err5];
+          } else {
+            vErrors.push(err5);
+          }
+          errors++;
+        }
+        var _valid0 = _errs10 === errors;
+        valid1 = valid1 || _valid0;
+      }
+      if (!valid1) {
+        const err6 = { instancePath: instancePath + "/agentTools", schemaPath: "#/properties/agentTools/anyOf", keyword: "anyOf", params: {}, message: "must match a schema in anyOf" };
+        if (vErrors === null) {
+          vErrors = [err6];
+        } else {
+          vErrors.push(err6);
+        }
+        errors++;
+      } else {
+        errors = _errs7;
+        if (vErrors !== null) {
+          if (_errs7) {
+            vErrors.length = _errs7;
+          } else {
+            vErrors = null;
+          }
+        }
+      }
+    }
     if (data.agents !== undefined) {
-      let data2 = data.agents;
-      if (data2 && typeof data2 == "object" && !Array.isArray(data2)) {
-        for (const key1 in data2) {
-          if (!validate22(data2[key1], { instancePath: instancePath + "/agents/" + key1.replace(/~/g, "~0").replace(/\//g, "~1"), parentData: data2, parentDataProperty: key1, rootData })) {
+      let data4 = data.agents;
+      if (data4 && typeof data4 == "object" && !Array.isArray(data4)) {
+        for (const key1 in data4) {
+          if (!validate22(data4[key1], { instancePath: instancePath + "/agents/" + key1.replace(/~/g, "~0").replace(/\//g, "~1"), parentData: data4, parentDataProperty: key1, rootData })) {
             vErrors = vErrors === null ? validate22.errors : vErrors.concat(validate22.errors);
             errors = vErrors.length;
           }
         }
       } else {
-        const err3 = { instancePath: instancePath + "/agents", schemaPath: "#/properties/agents/type", keyword: "type", params: { type: "object" }, message: "must be object" };
+        const err7 = { instancePath: instancePath + "/agents", schemaPath: "#/properties/agents/type", keyword: "type", params: { type: "object" }, message: "must be object" };
         if (vErrors === null) {
-          vErrors = [err3];
+          vErrors = [err7];
         } else {
-          vErrors.push(err3);
+          vErrors.push(err7);
         }
         errors++;
       }
@@ -1517,74 +1579,74 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
     }
     if (data.editor !== undefined) {
       if (typeof data.editor !== "string") {
-        const err4 = { instancePath: instancePath + "/editor", schemaPath: "#/properties/editor/type", keyword: "type", params: { type: "string" }, message: "must be string" };
+        const err8 = { instancePath: instancePath + "/editor", schemaPath: "#/properties/editor/type", keyword: "type", params: { type: "string" }, message: "must be string" };
         if (vErrors === null) {
-          vErrors = [err4];
+          vErrors = [err8];
         } else {
-          vErrors.push(err4);
+          vErrors.push(err8);
         }
         errors++;
       }
     }
     if (data.keymap !== undefined) {
-      let data8 = data.keymap;
-      if (data8 && typeof data8 == "object" && !Array.isArray(data8)) {
-        for (const key2 in data8) {
-          let data9 = data8[key2];
-          const _errs19 = errors;
-          let valid3 = false;
-          const _errs20 = errors;
-          if (typeof data9 !== "string") {
-            const err5 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1"), schemaPath: "#/properties/keymap/additionalProperties/anyOf/0/type", keyword: "type", params: { type: "string" }, message: "must be string" };
+      let data10 = data.keymap;
+      if (data10 && typeof data10 == "object" && !Array.isArray(data10)) {
+        for (const key2 in data10) {
+          let data11 = data10[key2];
+          const _errs27 = errors;
+          let valid6 = false;
+          const _errs28 = errors;
+          if (typeof data11 !== "string") {
+            const err9 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1"), schemaPath: "#/properties/keymap/additionalProperties/anyOf/0/type", keyword: "type", params: { type: "string" }, message: "must be string" };
             if (vErrors === null) {
-              vErrors = [err5];
+              vErrors = [err9];
             } else {
-              vErrors.push(err5);
+              vErrors.push(err9);
             }
             errors++;
           }
-          var _valid0 = _errs20 === errors;
-          valid3 = valid3 || _valid0;
-          if (!valid3) {
-            const _errs22 = errors;
-            if (Array.isArray(data9)) {
-              const len0 = data9.length;
-              for (let i0 = 0;i0 < len0; i0++) {
-                if (typeof data9[i0] !== "string") {
-                  const err6 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1") + "/" + i0, schemaPath: "#/properties/keymap/additionalProperties/anyOf/1/items/type", keyword: "type", params: { type: "string" }, message: "must be string" };
+          var _valid1 = _errs28 === errors;
+          valid6 = valid6 || _valid1;
+          if (!valid6) {
+            const _errs30 = errors;
+            if (Array.isArray(data11)) {
+              const len1 = data11.length;
+              for (let i1 = 0;i1 < len1; i1++) {
+                if (typeof data11[i1] !== "string") {
+                  const err10 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1") + "/" + i1, schemaPath: "#/properties/keymap/additionalProperties/anyOf/1/items/type", keyword: "type", params: { type: "string" }, message: "must be string" };
                   if (vErrors === null) {
-                    vErrors = [err6];
+                    vErrors = [err10];
                   } else {
-                    vErrors.push(err6);
+                    vErrors.push(err10);
                   }
                   errors++;
                 }
               }
             } else {
-              const err7 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1"), schemaPath: "#/properties/keymap/additionalProperties/anyOf/1/type", keyword: "type", params: { type: "array" }, message: "must be array" };
+              const err11 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1"), schemaPath: "#/properties/keymap/additionalProperties/anyOf/1/type", keyword: "type", params: { type: "array" }, message: "must be array" };
               if (vErrors === null) {
-                vErrors = [err7];
+                vErrors = [err11];
               } else {
-                vErrors.push(err7);
+                vErrors.push(err11);
               }
               errors++;
             }
-            var _valid0 = _errs22 === errors;
-            valid3 = valid3 || _valid0;
+            var _valid1 = _errs30 === errors;
+            valid6 = valid6 || _valid1;
           }
-          if (!valid3) {
-            const err8 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1"), schemaPath: "#/properties/keymap/additionalProperties/anyOf", keyword: "anyOf", params: {}, message: "must match a schema in anyOf" };
+          if (!valid6) {
+            const err12 = { instancePath: instancePath + "/keymap/" + key2.replace(/~/g, "~0").replace(/\//g, "~1"), schemaPath: "#/properties/keymap/additionalProperties/anyOf", keyword: "anyOf", params: {}, message: "must match a schema in anyOf" };
             if (vErrors === null) {
-              vErrors = [err8];
+              vErrors = [err12];
             } else {
-              vErrors.push(err8);
+              vErrors.push(err12);
             }
             errors++;
           } else {
-            errors = _errs19;
+            errors = _errs27;
             if (vErrors !== null) {
-              if (_errs19) {
-                vErrors.length = _errs19;
+              if (_errs27) {
+                vErrors.length = _errs27;
               } else {
                 vErrors = null;
               }
@@ -1592,11 +1654,11 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
           }
         }
       } else {
-        const err9 = { instancePath: instancePath + "/keymap", schemaPath: "#/properties/keymap/type", keyword: "type", params: { type: "object" }, message: "must be object" };
+        const err13 = { instancePath: instancePath + "/keymap", schemaPath: "#/properties/keymap/type", keyword: "type", params: { type: "object" }, message: "must be object" };
         if (vErrors === null) {
-          vErrors = [err9];
+          vErrors = [err13];
         } else {
-          vErrors.push(err9);
+          vErrors.push(err13);
         }
         errors++;
       }
@@ -1609,11 +1671,11 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
     }
     if (data.model !== undefined) {
       if (typeof data.model !== "string") {
-        const err10 = { instancePath: instancePath + "/model", schemaPath: "#/properties/model/type", keyword: "type", params: { type: "string" }, message: "must be string" };
+        const err14 = { instancePath: instancePath + "/model", schemaPath: "#/properties/model/type", keyword: "type", params: { type: "string" }, message: "must be string" };
         if (vErrors === null) {
-          vErrors = [err10];
+          vErrors = [err14];
         } else {
-          vErrors.push(err10);
+          vErrors.push(err14);
         }
         errors++;
       }
@@ -1625,26 +1687,26 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
       }
     }
     if (data.plugins !== undefined) {
-      let data14 = data.plugins;
-      if (Array.isArray(data14)) {
-        const len1 = data14.length;
-        for (let i1 = 0;i1 < len1; i1++) {
-          if (typeof data14[i1] !== "string") {
-            const err11 = { instancePath: instancePath + "/plugins/" + i1, schemaPath: "#/properties/plugins/items/type", keyword: "type", params: { type: "string" }, message: "must be string" };
+      let data16 = data.plugins;
+      if (Array.isArray(data16)) {
+        const len2 = data16.length;
+        for (let i2 = 0;i2 < len2; i2++) {
+          if (typeof data16[i2] !== "string") {
+            const err15 = { instancePath: instancePath + "/plugins/" + i2, schemaPath: "#/properties/plugins/items/type", keyword: "type", params: { type: "string" }, message: "must be string" };
             if (vErrors === null) {
-              vErrors = [err11];
+              vErrors = [err15];
             } else {
-              vErrors.push(err11);
+              vErrors.push(err15);
             }
             errors++;
           }
         }
       } else {
-        const err12 = { instancePath: instancePath + "/plugins", schemaPath: "#/properties/plugins/type", keyword: "type", params: { type: "array" }, message: "must be array" };
+        const err16 = { instancePath: instancePath + "/plugins", schemaPath: "#/properties/plugins/type", keyword: "type", params: { type: "array" }, message: "must be array" };
         if (vErrors === null) {
-          vErrors = [err12];
+          vErrors = [err16];
         } else {
-          vErrors.push(err12);
+          vErrors.push(err16);
         }
         errors++;
       }
@@ -1656,20 +1718,20 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
       }
     }
     if (data.resources !== undefined) {
-      let data17 = data.resources;
-      if (data17 && typeof data17 == "object" && !Array.isArray(data17)) {
-        for (const key3 in data17) {
-          if (!validate43(data17[key3], { instancePath: instancePath + "/resources/" + key3.replace(/~/g, "~0").replace(/\//g, "~1"), parentData: data17, parentDataProperty: key3, rootData })) {
+      let data19 = data.resources;
+      if (data19 && typeof data19 == "object" && !Array.isArray(data19)) {
+        for (const key3 in data19) {
+          if (!validate43(data19[key3], { instancePath: instancePath + "/resources/" + key3.replace(/~/g, "~0").replace(/\//g, "~1"), parentData: data19, parentDataProperty: key3, rootData })) {
             vErrors = vErrors === null ? validate43.errors : vErrors.concat(validate43.errors);
             errors = vErrors.length;
           }
         }
       } else {
-        const err13 = { instancePath: instancePath + "/resources", schemaPath: "#/properties/resources/type", keyword: "type", params: { type: "object" }, message: "must be object" };
+        const err17 = { instancePath: instancePath + "/resources", schemaPath: "#/properties/resources/type", keyword: "type", params: { type: "object" }, message: "must be object" };
         if (vErrors === null) {
-          vErrors = [err13];
+          vErrors = [err17];
         } else {
-          vErrors.push(err13);
+          vErrors.push(err17);
         }
         errors++;
       }
@@ -1693,26 +1755,26 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
       }
     }
     if (data.tools !== undefined) {
-      let data22 = data.tools;
-      if (Array.isArray(data22)) {
-        const len2 = data22.length;
-        for (let i2 = 0;i2 < len2; i2++) {
-          if (typeof data22[i2] !== "string") {
-            const err14 = { instancePath: instancePath + "/tools/" + i2, schemaPath: "#/properties/tools/items/type", keyword: "type", params: { type: "string" }, message: "must be string" };
+      let data24 = data.tools;
+      if (Array.isArray(data24)) {
+        const len3 = data24.length;
+        for (let i3 = 0;i3 < len3; i3++) {
+          if (typeof data24[i3] !== "string") {
+            const err18 = { instancePath: instancePath + "/tools/" + i3, schemaPath: "#/properties/tools/items/type", keyword: "type", params: { type: "string" }, message: "must be string" };
             if (vErrors === null) {
-              vErrors = [err14];
+              vErrors = [err18];
             } else {
-              vErrors.push(err14);
+              vErrors.push(err18);
             }
             errors++;
           }
         }
       } else {
-        const err15 = { instancePath: instancePath + "/tools", schemaPath: "#/properties/tools/type", keyword: "type", params: { type: "array" }, message: "must be array" };
+        const err19 = { instancePath: instancePath + "/tools", schemaPath: "#/properties/tools/type", keyword: "type", params: { type: "array" }, message: "must be array" };
         if (vErrors === null) {
-          vErrors = [err15];
+          vErrors = [err19];
         } else {
-          vErrors.push(err15);
+          vErrors.push(err19);
         }
         errors++;
       }
@@ -1724,11 +1786,11 @@ function validate21(data, { instancePath = "", parentData, parentDataProperty, r
       }
     }
   } else {
-    const err16 = { instancePath, schemaPath: "#/type", keyword: "type", params: { type: "object" }, message: "must be object" };
+    const err20 = { instancePath, schemaPath: "#/type", keyword: "type", params: { type: "object" }, message: "must be object" };
     if (vErrors === null) {
-      vErrors = [err16];
+      vErrors = [err20];
     } else {
-      vErrors.push(err16);
+      vErrors.push(err20);
     }
     errors++;
   }

@@ -7,6 +7,7 @@ import { dirname, join } from "pathe"
 
 export type AcpLiveState = {
   agent: string
+  agentTools?: string[]
   cwd: string
   mode?: string
   model?: string

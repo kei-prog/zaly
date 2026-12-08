@@ -140,6 +140,76 @@ export function appActions({ app }: { app: App }) {
         await sessionInfo(app)
       },
     },
+    "agent.switch": {
+      cmd: "agent",
+      desc: "Switch default agent mode between ACP (agy + tools / pure standard) and built-in non-ACP Zaly.",
+      fn: async () => {
+        const acp = app.acp
+        const curAgent = acp?.agent.id ?? "local"
+        const curTools = (acp?.bridgeTools.length ?? 0) > 0
+        const items = [
+          {
+            desc: "ACP agy with Zaly local MCP tools (grep, find, fetch)",
+            id: "agy-tools",
+            name: "agy + Zaly tools",
+            text: "agy tools mcp grep find fetch",
+          },
+          {
+            desc: "ACP agy without Zaly MCP tools or prompt hints (pure standard agy)",
+            id: "agy-pure",
+            name: "agy (pure standard)",
+            text: "agy pure standard default",
+          },
+          {
+            desc: "Built-in non-ACP Zaly agent (also available anytime via `zaly --local`)",
+            id: "local",
+            name: "local (non-ACP Zaly)",
+            text: "local non-acp builtin zaly",
+          },
+        ]
+        let active = 2
+        if (curAgent === "agy") active = curTools ? 0 : 1
+        const picked = await app.pick({
+          active,
+          items,
+          title: "Select default agent mode",
+        })
+        if (!picked) return
+        if (picked.id === "local") {
+          await app.ctx.config.update({ agent: "local" }, "user")
+          app.notify(
+            acp
+              ? "Default set to **local** (non-ACP Zaly). Restart `zaly` (or launch `zaly --local` anytime)."
+              : "Default set to **local** (non-ACP Zaly).",
+            { level: "info" }
+          )
+          return
+        }
+        const enableTools = picked.id === "agy-tools"
+        await app.ctx.config.update({ agent: "agy", agentTools: enableTools }, "user")
+        if (acp?.agent.id === "agy") {
+          const configured = app.ctx.$.agentTools
+          const target =
+            enableTools && Array.isArray(configured) && configured.length > 0
+              ? configured
+              : enableTools
+          await app.withLoading(() => acp.setBridgeTools(target))
+          app.notify(
+            enableTools
+              ? `Switched to **agy + Zaly tools** (\`${acp.bridgeTools.join(", ")}\`) and saved as default.`
+              : "Switched to **pure standard agy** (Zaly tools off) and saved as default.",
+            { level: "info" }
+          )
+          return
+        }
+        app.notify(
+          enableTools
+            ? "Default set to **agy + Zaly tools**. Restart `zaly` to connect."
+            : "Default set to **pure standard agy**. Restart `zaly` to connect.",
+          { level: "info" }
+        )
+      },
+    },
     "agent.tasks": defineAction({
       args: {
         all: {
@@ -155,6 +225,92 @@ export function appActions({ app }: { app: App }) {
         const { tasksInfo } = await import("./tasks.ts")
         const info = await tasksInfo(app, { includeDone: ctx.args?.all })
         app.ctx.info(info)
+      },
+    }),
+    "agent.tools": defineAction({
+      args: {
+        mode: {
+          desc: "on, off, or toggle",
+          positional: true,
+          type: "string",
+        },
+        save: {
+          desc: "Also save as default in user config.json",
+          short: "s",
+          type: "boolean",
+        },
+      },
+      cmd: "agent-tools",
+      desc: "Toggle Zaly local MCP tools (grep, find, fetch) ON/OFF for the active ACP agent.",
+      fn: async ({ args }) => {
+        const acp = app.acp
+        if (!acp) {
+          app.notify(
+            "`/agent-tools` is for ACP mode (e.g. `agy`). Use `/agent` to switch default mode.",
+            { level: "info" }
+          )
+          return
+        }
+        const currentlyOn = acp.bridgeTools.length > 0
+        const apply = async (enable: boolean, saveDefault: boolean) => {
+          const configured = app.ctx.$.agentTools
+          const target =
+            enable && Array.isArray(configured) && configured.length > 0 ? configured : enable
+          await app.withLoading(() => acp.setBridgeTools(target))
+          if (saveDefault) {
+            await app.ctx.config.update({ agentTools: enable }, "user")
+          }
+          const suffix = saveDefault ? " (saved as default)" : " (this session)"
+          app.notify(
+            enable
+              ? `Zaly MCP tools **ON** (\`${acp.bridgeTools.join(", ")}\`)${suffix}.`
+              : `Zaly MCP tools **OFF** — pure standard \`${acp.agent.label}\`${suffix}.`,
+            { level: "info" }
+          )
+        }
+
+        const rawMode = args?.mode?.trim().toLowerCase()
+        if (rawMode === "on" || rawMode === "off" || rawMode === "toggle") {
+          const enable = rawMode === "toggle" ? !currentlyOn : rawMode === "on"
+          await apply(enable, args?.save === true)
+          return
+        }
+
+        const items = [
+          {
+            desc: "Expose Zaly grep, find, fetch over local MCP for this session",
+            id: "on-session",
+            name: "ON (this session)",
+            text: "on session enable",
+          },
+          {
+            desc: `Run pure standard ${acp.agent.label} without Zaly tools or prompt hints`,
+            id: "off-session",
+            name: "OFF (this session — pure standard)",
+            text: "off session disable pure standard",
+          },
+          {
+            desc: "Enable now and save `agentTools: true` in ~/.config/zaly/config.json",
+            id: "on-default",
+            name: "ON (save default)",
+            text: "on save default enable",
+          },
+          {
+            desc: "Disable now and save `agentTools: false` in ~/.config/zaly/config.json",
+            id: "off-default",
+            name: "OFF (save default)",
+            text: "off save default disable pure standard",
+          },
+        ]
+        const picked = await app.pick({
+          active: currentlyOn ? 1 : 0,
+          items,
+          title: `Zaly MCP tools (${currentlyOn ? `ON: ${acp.bridgeTools.join(", ")}` : "OFF"})`,
+        })
+        if (!picked) return
+        const enable = picked.id.startsWith("on-")
+        const saveDefault = picked.id.endsWith("-default")
+        await apply(enable, saveDefault)
       },
     }),
     "app.cancel": {

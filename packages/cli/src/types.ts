@@ -33,6 +33,8 @@ export type AppState = {
   agentMode?: string
   /** Active external ACP agent label (undefined when running local zaly agent). */
   agentName?: string
+  /** Zaly tools currently bridged to the active ACP agent (empty/undefined in pure standard mode). */
+  agentTools?: readonly string[]
   footer: FooterConfig
   cwd: string
   gitBranch?: string

@@ -8,12 +8,18 @@ import { WidgetCollection } from "@zaly/plugin/widgets"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx, createStore } from "@zaly/tui"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "pathe"
 import { afterEach, expect, test, vi } from "vitest"
 import { mockMountCtx } from "../../tui/test/renderer/mock.ts"
 import { AcpBackend, acpAgentState } from "../src/acp/backend.ts"
 import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "../src/acp/mapper.ts"
+import {
+  AcpMcpServer,
+  buildAgyMcpPromptHint,
+  resolveAcpBridgeTools,
+} from "../src/acp/mcp-server.ts"
 import { resolveAcpAgent, splitCommand } from "../src/acp/presets.ts"
 import { isQuotaErrorText } from "../src/acp/state-file.ts"
 import { allowAcp } from "../src/app/permissions.ts"
@@ -504,4 +510,245 @@ test("CliContext respects config.agent default and allows --agent local override
   ctxLocal.config.$.agent = "agy"
   expect(ctxLocal.isAcp).toBe(false)
   expect(ctxLocal.effectiveAgent).toBeUndefined()
+
+  const ctxLocalFlag = new CliContext({ local: true })
+  cleanups.push(() => ctxLocalFlag.stop())
+  await ctxLocalFlag.loadConfig()
+  ctxLocalFlag.config.$.agent = "agy"
+  expect(ctxLocalFlag.isAcp).toBe(false)
+  expect(ctxLocalFlag.effectiveAgent).toBeUndefined()
+
+  const ctxToolsOff = new CliContext({ agentTools: false })
+  cleanups.push(() => ctxToolsOff.stop())
+  await ctxToolsOff.loadConfig()
+  ctxToolsOff.config.$.agentTools = true
+  expect(ctxToolsOff.effectiveAgentTools).toEqual([])
+
+  const ctxToolsOn = new CliContext({ agentTools: true })
+  cleanups.push(() => ctxToolsOn.stop())
+  await ctxToolsOn.loadConfig()
+  ctxToolsOn.config.$.agentTools = false
+  expect(ctxToolsOn.effectiveAgentTools).toEqual(["grep", "find", "fetch"])
+})
+
+test("resolveAcpBridgeTools and buildAgyMcpPromptHint keep deterministic canonical ordering", () => {
+  expect(resolveAcpBridgeTools(undefined)).toEqual([])
+  expect(resolveAcpBridgeTools(false)).toEqual([])
+  expect(resolveAcpBridgeTools(true)).toEqual(["grep", "find", "fetch"])
+  expect(resolveAcpBridgeTools(["fetch", "unknown", "grep", "fetch"])).toEqual(["grep", "fetch"])
+
+  expect(buildAgyMcpPromptHint([])).toBeUndefined()
+  const hint = buildAgyMcpPromptHint(["grep", "find", "fetch"])
+  expect(hint).toContain('ServerName="zaly"')
+  expect(hint).toContain("`grep`")
+  expect(hint).toContain("`find`")
+  expect(hint).toContain("`fetch`")
+  expect(buildAgyMcpPromptHint(["fetch"])).not.toContain("`grep`")
+})
+
+test("AcpMcpServer enforces auth and executes real grep, find, and fetch tools over HTTP", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-mcp-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+  writeFileSync(join(dir, "alpha.ts"), "export const magicToken = 'ZALY_GREP_HIT_42'\n")
+  writeFileSync(join(dir, "notes.md"), "# Notes\n")
+
+  // Local test target server for fetch (HTML->Markdown and JSON jsonpath)
+  const target = createServer((req, res) => {
+    if (req.url === "/page") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end("<html><head><title>Demo</title></head><body><h1>Hello Zaly</h1><p>Static doc</p></body></html>")
+      return
+    }
+    res.writeHead(200, { "Content-Type": "application/json" })
+    res.end(JSON.stringify({ items: [{ name: "first" }, { name: "second" }] }))
+  })
+  await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", () => resolve()))
+  cleanups.push(() => new Promise<void>((resolve) => target.close(() => resolve())))
+  const targetAddr = target.address()
+  const targetPort = typeof targetAddr === "object" && targetAddr ? targetAddr.port : 0
+
+  const mcp = new AcpMcpServer({
+    cwd: dir,
+    sessionDir: join(dir, "mcp-logs"),
+    tools: ["grep", "find", "fetch"],
+  })
+  await mcp.start()
+  cleanups.push(() => mcp.close())
+
+  const cfg = mcp.acpConfig()
+  expect(cfg.name).toBe("zaly")
+  expect(cfg.type).toBe("http")
+  expect(cfg.headers).toHaveLength(1)
+
+  // Unauthenticated request is rejected
+  const unauth = await fetch(cfg.url, {
+    body: JSON.stringify({ id: 1, jsonrpc: "2.0", method: "ping" }),
+    headers: { "Content-Type": "application/json" },
+    method: "POST",
+  })
+  expect(unauth.status).toBe(401)
+
+  const authHeaders = {
+    [cfg.headers[0].name]: cfg.headers[0].value,
+    "Content-Type": "application/json",
+  }
+  const rpc = async (id: number, method: string, params?: unknown) => {
+    const res = await fetch(cfg.url, {
+      body: JSON.stringify({ id, jsonrpc: "2.0", method, params }),
+      headers: authHeaders,
+      method: "POST",
+    })
+    expect(res.status).toBe(200)
+    return (await res.json()) as { result: Record<string, unknown> }
+  }
+
+  const discoverRes = await rpc(1, "server/discover")
+  expect(discoverRes.result).toEqual({})
+  const initRes = await rpc(2, "initialize", { protocolVersion: "2025-03-26" })
+  expect(initRes.result.serverInfo).toMatchObject({ name: "zaly" })
+
+  const listRes = await rpc(3, "tools/list")
+  const toolNames = (listRes.result.tools as { name: string }[]).map((t) => t.name)
+  expect(toolNames).toEqual(["grep", "find", "fetch"])
+
+  const grepRes = await rpc(4, "tools/call", {
+    arguments: { pattern: "ZALY_GREP_HIT_42" },
+    name: "grep",
+  })
+  expect(grepRes.result.isError).toBeUndefined()
+  expect(JSON.stringify(grepRes.result.content)).toContain("alpha.ts")
+  expect(JSON.stringify(grepRes.result.content)).toContain("ZALY_GREP_HIT_42")
+
+  const findRes = await rpc(5, "tools/call", {
+    arguments: { glob: "*.md" },
+    name: "find",
+  })
+  expect(JSON.stringify(findRes.result.content)).toContain("notes.md")
+
+  const htmlRes = await rpc(6, "tools/call", {
+    arguments: { url: `http://127.0.0.1:${targetPort}/page` },
+    name: "fetch",
+  })
+  const htmlText = (htmlRes.result.content as { text?: string }[]).map((c) => c.text ?? "").join("\n")
+  expect(htmlText).toContain("Hello Zaly")
+  expect(htmlText).toContain("Static doc")
+
+  const jsonRes = await rpc(7, "tools/call", {
+    arguments: { jsonpath: "$.items[*].name", url: `http://127.0.0.1:${targetPort}/api` },
+    name: "fetch",
+  })
+  const jsonText = (jsonRes.result.content as { text?: string }[]).map((c) => c.text ?? "").join("\n")
+  expect(jsonText).toContain('"first"')
+  expect(jsonText).toContain('"second"')
+
+  const badRes = await rpc(8, "tools/call", { arguments: {}, name: "bash" })
+  expect(badRes.result.isError).toBe(true)
+})
+
+test("AcpBackend toggles Zaly MCP tools live without replaying duplicate history and omits _meta when off", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-toggle-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const statePath = join(dir, "live.json")
+  const logPath = join(dir, "rpc-log.jsonl")
+  const fakeServer = join(dir, "toggle-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { appendFileSync } from "node:fs"
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === "session/new" || msg.method === "session/load") {
+    appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ method: msg.method, params: msg.params }) + "\\n")
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-toggle-1" } })
+  } else if (msg.method === "session/load") {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "REPLAYED_CHUNK" }
+    }}})
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  const backend = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    stateFile: statePath,
+    tools: ["grep", "find", "fetch"],
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => backend.dispose())
+
+  const state = createStore<AppState>(
+    {
+      busy: false,
+      cwd: dir,
+      footer: structuredClone(defaultSettings.ui.footer),
+      loading: false,
+      scroll: { below: 0, offset: 0, total: 0 },
+      status: "ready",
+    },
+    { equals: { usage: false } }
+  )
+  acpAgentState(backend, state)
+
+  const streamEvents: unknown[] = []
+  backend.on("stream-event", (e) => streamEvents.push(e))
+
+  const widgets = new WidgetCollection()
+  const line = footer(state, widgets)
+  line.mount(mockMountCtx("ui"))
+  cleanups.push(() => {
+    line.unmount()
+  })
+
+  await backend.start()
+  const ctx = await createCtx({ width: 120 })
+  const rowsOn = await line.render(ctx)
+  expect(stripAnsi(rowsOn.join("\n"))).toContain("zaly/agy+tools")
+  expect(JSON.parse(readFileSync(statePath, "utf8")).agentTools).toEqual(["grep", "find", "fetch"])
+
+  // Toggle OFF live -> pure standard agy, no duplicate replay
+  const changedOff = await backend.setBridgeTools(false)
+  expect(changedOff).toBe(true)
+  expect(streamEvents).toHaveLength(0)
+  expect(backend.bridgeTools).toEqual([])
+  const rowsOff = await line.render(ctx)
+  const renderedOff = stripAnsi(rowsOff.join("\n"))
+  expect(renderedOff).toContain("zaly/agy")
+  expect(renderedOff).not.toContain("+tools")
+  expect(JSON.parse(readFileSync(statePath, "utf8")).agentTools).toEqual([])
+
+  // Toggle back ON live
+  const changedOn = await backend.setBridgeTools(["fetch"])
+  expect(changedOn).toBe(true)
+  expect(backend.bridgeTools).toEqual(["fetch"])
+
+  const records = readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l) as { method: string; params: Record<string, unknown> })
+  expect(records).toHaveLength(3)
+  expect(records[0].method).toBe("session/new")
+  expect((records[0].params.mcpServers as unknown[]).length).toBe(1)
+  expect(records[0].params._meta).toBeDefined()
+
+  expect(records[1].method).toBe("session/load")
+  expect(records[1].params.mcpServers).toEqual([])
+  expect(records[1].params._meta).toBeUndefined()
+
+  expect(records[2].method).toBe("session/load")
+  expect((records[2].params.mcpServers as unknown[]).length).toBe(1)
+  expect(JSON.stringify(records[2].params._meta)).toContain("`fetch`")
+  expect(JSON.stringify(records[2].params._meta)).not.toContain("`grep`")
 })

@@ -122,6 +122,7 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
     },
     reasoning: ctx.flags.reasoning,
     sessionId: ctx.flags.new ? undefined : ctx.flags.session,
+    tools: ctx.effectiveAgentTools,
     version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
   })
 

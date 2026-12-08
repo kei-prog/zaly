@@ -194,6 +194,7 @@ export type PluginPack = ResourcePack & {
 export type ResolvedConfig = {
     agent?: string;
     agents?: Record<string, AcpAgentConfig>;
+    agentTools?: boolean | string[];
     editor?: string;
     model?: string;
     reasoning: ReasoningEffort;

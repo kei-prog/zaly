@@ -261,7 +261,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-2138-3308-src_types.ts-2132-3308-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-2380-3550-src_types.ts-2374-3550-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -330,7 +330,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-3318-3594-src_types.ts-3308-3594-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-3560-3836-src_types.ts-3550-3836-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -349,7 +349,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-3634-3893-src_types.ts-3594-3893-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-642695114889>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-3876-4135-src_types.ts-3836-4135-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-666895114889>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -368,7 +368,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-3907-4592-src_types.ts-3893-4592-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-4149-4834-src_types.ts-4135-4834-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -403,7 +403,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-4603-5343-src_types.ts-4592-5343-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-4845-5585-src_types.ts-4834-5585-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -430,7 +430,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-5358-5528-src_types.ts-5343-5528-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-5600-5770-src_types.ts-5585-5770-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -450,7 +450,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-5683-5801-src_types.ts-5675-5801-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-5925-6043-src_types.ts-5917-6043-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -464,7 +464,7 @@
       },
       "type": "object"
     },
-    "Simplify<DeepPartial<structure-src_types.ts-5876-6073-src_types.ts-5801-6073-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-64261472311933>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-6118-6315-src_types.ts-6043-6315-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-66681472311933>>": {
       "additionalProperties": false,
       "description": "Simplify a type by flattening its properties.",
       "properties": {
@@ -501,6 +501,20 @@
       "description": "Default external ACP agent name (e.g. \"agy\", \"opencode\"), or \"local\" for zaly's built-in agent.",
       "type": "string"
     },
+    "agentTools": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Expose selected built-in Zaly tools (default: grep, find, fetch) to ACP agents via local HTTP MCP. Set to `false` to run the ACP agent in pure standard mode without Zaly tools or prompt hints."
+    },
     "agents": {
       "additionalProperties": {
         "$ref": "#/definitions/AcpAgentConfig"
@@ -509,13 +523,13 @@
       "type": "object"
     },
     "bash": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5683-5801-src_types.ts-5675-5801-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5925-6043-src_types.ts-5917-6043-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
     },
     "commands": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3634-3893-src_types.ts-3594-3893-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-642695114889%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3876-4135-src_types.ts-3836-4135-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-666895114889%3E%3E"
     },
     "compaction": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3907-4592-src_types.ts-3893-4592-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4149-4834-src_types.ts-4135-4834-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
     },
     "editor": {
       "description": "External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL.",
@@ -538,14 +552,14 @@
       "type": "object"
     },
     "masking": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4603-5343-src_types.ts-4592-5343-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4845-5585-src_types.ts-4834-5585-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
     },
     "model": {
       "description": "Default model to use for the agent.",
       "type": "string"
     },
     "permissions": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5358-5528-src_types.ts-5343-5528-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5600-5770-src_types.ts-5585-5770-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
     },
     "plugins": {
       "items": {
@@ -569,10 +583,10 @@
       "description": "Backend configuration for the web search tool."
     },
     "skills": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3318-3594-src_types.ts-3308-3594-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3560-3836-src_types.ts-3550-3836-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
     },
     "system": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5876-6073-src_types.ts-5801-6073-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-64261472311933%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6118-6315-src_types.ts-6043-6315-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-66681472311933%3E%3E"
     },
     "tools": {
       "items": {
@@ -581,7 +595,7 @@
       "type": "array"
     },
     "ui": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-2138-3308-src_types.ts-2132-3308-src_types.ts-1550-6075-src_types.ts-1520-6075-src_types.ts-0-6426%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-2380-3550-src_types.ts-2374-3550-src_types.ts-1550-6317-src_types.ts-1520-6317-src_types.ts-0-6668%3E%3E"
     }
   },
   "type": "object"

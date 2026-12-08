@@ -141,6 +141,7 @@ export class EventsApi {
 export type FooterProps = {
     agentMode?: string;
     agentName?: string;
+    agentTools?: readonly string[];
     cwd: string;
     gitBranch?: string;
     busy: boolean;

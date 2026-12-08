@@ -9,6 +9,7 @@ import type { Prompt as Prompter } from "@zaly/tui/services/prompt"
 import type { ThemeCollection } from "@zaly/tui/themes"
 import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { AcpBackend } from "../acp/backend.ts"
+import type { AcpBridgeToolName } from "../acp/mcp-server.ts"
 import type { CliEvents, CliSlots, Flags } from "../types.ts"
 
 import { WidgetCollection } from "@zaly/plugin/widgets"
@@ -18,6 +19,7 @@ import { isHeadless } from "@zaly/shared/env"
 import { BaseLogger, installLogger, Logger } from "@zaly/shared/logger"
 import { dotenv, zalyPaths } from "@zaly/shared/paths"
 import { join } from "pathe"
+import { resolveAcpBridgeTools } from "../acp/mcp-server.ts"
 import { PluginManager } from "./plugins.ts"
 import { createTimings } from "./timings.ts"
 
@@ -154,6 +156,7 @@ export class CliContext extends BaseLogger {
   }
 
   get effectiveAgent(): string | undefined {
+    if (this.flags.local === true) return undefined
     const flag = this.flags.agent?.trim()
     if (flag) {
       if (["local", "none", "zaly"].includes(flag.toLowerCase())) return undefined
@@ -168,9 +171,19 @@ export class CliContext extends BaseLogger {
   }
 
   get isAcp(): boolean {
+    if (this.flags.local === true) return false
     const flag = this.flags.agent?.trim()
     if (flag && ["local", "none", "zaly"].includes(flag.toLowerCase())) return false
     return (this.flags.agentCmd?.trim().length ?? 0) > 0 || this.effectiveAgent !== undefined
+  }
+
+  get effectiveAgentTools(): AcpBridgeToolName[] {
+    if (this.flags.agentTools === false) return []
+    const configured = this.#config?.$.agentTools
+    if (this.flags.agentTools === true) {
+      return resolveAcpBridgeTools(Array.isArray(configured) && configured.length > 0 ? configured : true)
+    }
+    return resolveAcpBridgeTools(configured)
   }
 
   get acp(): AcpBackend | undefined {

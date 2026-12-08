@@ -387,6 +387,7 @@ export class App {
       reasoning: this.ctx.flags.reasoning,
       sessionId: this.ctx.flags.new ? undefined : this.ctx.flags.session,
       stateFile: true,
+      tools: this.ctx.effectiveAgentTools,
       version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
     })
 

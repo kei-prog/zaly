@@ -40,6 +40,9 @@ export type ResolvedConfig = {
   agent?: string
   /** External ACP agent definitions selectable via `--agent <name>`. */
   agents?: Record<string, AcpAgentConfig>
+  /** Expose selected built-in Zaly tools (default: grep, find, fetch) to ACP agents via local HTTP MCP.
+   *  Set to `false` to run the ACP agent in pure standard mode without Zaly tools or prompt hints. */
+  agentTools?: boolean | string[]
   /** External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL. */
   editor?: string
   /** Default model to use for the agent. */

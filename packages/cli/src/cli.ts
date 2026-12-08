@@ -100,6 +100,16 @@ export function mainCommand(cli = new Cli()) {
         description:
           "Initial execution/permission mode for an ACP agent (e.g. default, accept-edits, auto, plan)",
       },
+      "agent-tools": {
+        type: "boolean",
+        description:
+          "Expose Zaly tools (grep, find, fetch) to ACP agents over local MCP; pass --no-agent-tools for pure standard agent mode",
+      },
+      local: {
+        type: "boolean",
+        description:
+          "Use Zaly's built-in non-ACP agent even when `agent` is set in config.json (shorthand for `--agent local`)",
+      },
       model: {
         type: "string",
         alias: ["m"],

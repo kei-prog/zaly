@@ -11,9 +11,11 @@ import type { Logger } from "@zaly/shared/logger"
 import type { AgentState } from "../core/types.ts"
 import type { AcpPermissionHandler } from "./client.ts"
 import type { TrackedToolCall } from "./mapper.ts"
+import type { AcpBridgeToolName } from "./mcp-server.ts"
 import type {
   AcpAvailableCommand,
   AcpConfigOption,
+  AcpHttpMcpServer,
   AcpInitializeResult,
   AcpModeEntry,
   AcpModelEntry,
@@ -27,6 +29,7 @@ import { uuidv7 } from "@zaly/agent"
 import { Emitter, formatNumber, prettyPath, toError } from "@zaly/shared"
 import { AcpClient } from "./client.ts"
 import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "./mapper.ts"
+import { AcpMcpServer, buildAgyMcpPromptHint, resolveAcpBridgeTools } from "./mcp-server.ts"
 import { AcpStateFile, isQuotaErrorText, triggerQuotaResumeService } from "./state-file.ts"
 
 export type AcpSelectChoice = {
@@ -60,6 +63,8 @@ export type AcpBackendOptions = {
   sessionId?: string
   /** Write live PID state JSON (`true` = default path, string = custom path). */
   stateFile?: boolean | string
+  /** Built-in Zaly tools bridged to the ACP agent via local HTTP MCP (empty = pure standard agent). */
+  tools?: readonly AcpBridgeToolName[]
   /** Trigger `agy-quota-resume` service when quota-stuck inside Rex (default true when stateFile is enabled). */
   triggerQuotaResume?: boolean
   version?: string
@@ -99,7 +104,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #running?: Promise<AgentStopKind>
   #lastReplyText = ""
   #replaying = false
+  #suppressReplay = false
   #replayUserBuf = ""
+  #bridgeTools: AcpBridgeToolName[] = []
+  #mcpServer?: AcpMcpServer
   #quotaStuck = false
   #quotaError?: string
   #stateFile?: AcpStateFile
@@ -111,6 +119,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.cwd = opts.cwd
     this.#opts = opts
     this.#logger = opts.logger
+    this.#bridgeTools = resolveAcpBridgeTools(opts.tools)
     if (opts.stateFile === true) this.#stateFile = new AcpStateFile()
     else if (typeof opts.stateFile === "string") this.#stateFile = new AcpStateFile(opts.stateFile)
     this.#client = new AcpClient({
@@ -192,6 +201,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   get stateFilePath(): string | undefined {
     return this.#stateFile?.path
+  }
+
+  get bridgeTools(): readonly AcpBridgeToolName[] {
+    return this.#bridgeTools
   }
 
   get usage(): AcpTokenUsage {
@@ -358,9 +371,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#replaying = true
     void this.emit("session-reset", {})
     try {
+      await this.#ensureMcpServer()
       const state = await this.#client.loadSession({
         cwd: this.cwd,
-        mcpServers: [],
+        ...this.#sessionExtras(),
         sessionId,
       })
       this.#flushReplayUser()
@@ -385,7 +399,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#tools.clear()
     this.#usage = new AcpTokenUsage()
     this.#sessionTitle = undefined
-    const res = await this.#client.newSession({ cwd: this.cwd, mcpServers: [] })
+    await this.#ensureMcpServer()
+    const res = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
     this.#sessionId = res.sessionId
     this.#quotaStuck = false
     this.#quotaError = undefined
@@ -396,6 +411,41 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (prevId && prevId !== res.sessionId) {
       await this.#client.closeSession(prevId).catch(() => {})
     }
+  }
+
+  /**
+   * Toggle or update Zaly's local MCP bridge tools live.
+   * When supported by the ACP server (`session/load`), reloads the active
+   * session in place without replaying history so toggling between Zaly-tool
+   * mode and pure standard agent mode takes effect on the very next turn.
+   */
+  async setBridgeTools(tools: boolean | readonly string[]): Promise<boolean> {
+    await this.waitIdle()
+    const next = resolveAcpBridgeTools(tools)
+    if (
+      next.length === this.#bridgeTools.length &&
+      next.every((name, idx) => name === this.#bridgeTools[idx])
+    ) {
+      return false
+    }
+    this.#bridgeTools = next
+    await this.#ensureMcpServer()
+    if (this.#sessionId && this.supportsLoadSession) {
+      this.#suppressReplay = true
+      try {
+        const state = await this.#client.loadSession({
+          cwd: this.cwd,
+          ...this.#sessionExtras(),
+          sessionId: this.#sessionId,
+        })
+        this.#applySessionState(state)
+      } finally {
+        this.#suppressReplay = false
+      }
+    }
+    this.#persistState()
+    void this.emit("state", {})
+    return true
   }
 
   send(message: Message | Message[]): void {
@@ -446,6 +496,13 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (this.currentModelId) lines.push(`- **model:** \`${this.currentModelId}\``)
     if (this.currentReasoning) lines.push(`- **reasoning:** \`${this.currentReasoning}\``)
     if (this.currentModeId) lines.push(`- **mode:** \`${this.currentModeId}\``)
+    lines.push(
+      `- **zaly tools:** ${
+        this.#bridgeTools.length > 0
+          ? this.#bridgeTools.map((t) => `\`${t}\``).join(", ")
+          : "`off` (pure standard)"
+      }`
+    )
     if (this.#usage.contextSize > 0) {
       const limit = this.#contextLimit ? ` / ${formatNumber(this.#contextLimit)}` : ""
       lines.push(
@@ -466,10 +523,49 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         new Promise<void>((resolve) => setTimeout(resolve, 400)),
       ])
     }
+    await this.#mcpServer?.close()
+    this.#mcpServer = undefined
     await this.#client.dispose()
   }
 
+  async #ensureMcpServer(): Promise<void> {
+    if (this.#bridgeTools.length === 0) {
+      if (this.#mcpServer) {
+        await this.#mcpServer.close()
+        this.#mcpServer = undefined
+      }
+      return
+    }
+    if (!this.#mcpServer) {
+      this.#mcpServer = new AcpMcpServer({
+        cwd: this.cwd,
+        logger: this.#logger,
+        tools: this.#bridgeTools,
+        version: this.#opts.version,
+      })
+      await this.#mcpServer.start()
+      return
+    }
+    await this.#mcpServer.setTools(this.#bridgeTools)
+  }
+
+  #sessionExtras(): {
+    _meta?: Record<string, unknown>
+    mcpServers: AcpHttpMcpServer[]
+  } {
+    if (this.#bridgeTools.length === 0 || !this.#mcpServer?.url) {
+      return { mcpServers: [] }
+    }
+    const mcpServers = [this.#mcpServer.acpConfig()]
+    const hint = this.agent.id === "agy" ? buildAgyMcpPromptHint(this.#bridgeTools) : undefined
+    return {
+      ...(hint ? { _meta: { antigravity: { systemPrompt: { append: hint } } } } : {}),
+      mcpServers,
+    }
+  }
+
   async #bootstrap(opts: AcpBackendOptions): Promise<void> {
+    await this.#ensureMcpServer()
     this.#client.start()
     this.#initResult = await this.#client.initialize({
       clientCapabilities: {
@@ -492,7 +588,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       try {
         const loaded = await this.#client.loadSession({
           cwd: this.cwd,
-          mcpServers: [],
+          ...this.#sessionExtras(),
           sessionId: opts.sessionId,
         })
         this.#flushReplayUser()
@@ -501,7 +597,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         this.#replaying = false
       }
     } else {
-      const created = await this.#client.newSession({ cwd: this.cwd, mcpServers: [] })
+      const created = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
       this.#sessionId = created.sessionId
       this.#applySessionState(created)
     }
@@ -536,6 +632,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (!this.#stateFile || this.#disposed || !this.#sessionId) return
     this.#stateFile.write({
       agent: this.agent.id,
+      agentTools: [...this.#bridgeTools],
       cwd: this.cwd,
       ...(this.currentModeId ? { mode: this.currentModeId } : {}),
       ...(this.currentModelId ? { model: this.currentModelId } : {}),
@@ -652,12 +749,13 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #handleUpdate(update: AcpSessionUpdate): void {
     switch (update.sessionUpdate) {
       case "user_message_chunk": {
-        if (!this.#replaying) return
+        if (!this.#replaying || this.#suppressReplay) return
         const block = update.content
         if (block.type === "text" && block.text) this.#replayUserBuf += block.text
         return
       }
       case "agent_thought_chunk": {
+        if (this.#suppressReplay) return
         this.#flushReplayUser()
         const block = update.content
         if (block.type === "text" && block.text) {
@@ -669,6 +767,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         return
       }
       case "agent_message_chunk": {
+        if (this.#suppressReplay) return
         this.#flushReplayUser()
         const block = update.content
         if (block.type === "text" && block.text) {
@@ -684,6 +783,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       }
       case "tool_call":
       case "tool_call_update": {
+        if (this.#suppressReplay) return
         this.#flushReplayUser()
         const toolUpdate = update
         const existing = this.#tools.get(toolUpdate.toolCallId)
@@ -748,6 +848,7 @@ export function acpAgentState(backend: AcpBackend, state: AgentState): void {
   const sync = () => {
     state.agentName = backend.agent.label
     state.agentMode = backend.currentModeId
+    state.agentTools = backend.bridgeTools
     state.cwd = backend.cwd
     state.model = backend.displayModel
     state.reasoning = backend.currentReasoning

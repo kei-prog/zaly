@@ -118,37 +118,37 @@ export function allocateRow(items: readonly RowItem[], opts: AllocateOpts): numb
   } else {
     // Shrink phase — distribute the deficit weighted by `basis * shrink`.
     // Items at their `mins[i]` floor stop shrinking; the remaining
-    // deficit re-routes to the others. Iterate until stable or no
-    // shrinkable items remain.
+    // deficit re-routes to the others. Iterate against original bases
+    // until no item hits its floor, then apply the final shares once.
     for (let i = 0; i < items.length; i++) widths[i] = bases[i]
     let deficit = -slack // positive
-    const frozen: boolean[] = Array.from({ length: items.length }, () => false)
+    const frozen: boolean[] = Array.from({ length: items.length }, (_, i) => shrinks[i] === 0)
     // Cap loop at items.length+1 — each pass freezes at least one item
     // or fully resolves the deficit. Bounded, no risk of looping.
     for (let pass = 0; pass <= items.length && deficit > 0; pass++) {
       let weightSum = 0
       for (let i = 0; i < items.length; i++) {
-        if (!frozen[i]) weightSum += widths[i] * shrinks[i]
+        if (!frozen[i]) weightSum += bases[i] * shrinks[i]
       }
       if (weightSum === 0) break // nothing left can shrink
       let froze = false
       for (let i = 0; i < items.length; i++) {
         if (frozen[i]) continue
-        const share = Math.floor((deficit * widths[i] * shrinks[i]) / weightSum)
-        const next = widths[i] - share
-        if (next <= mins[i]) {
-          deficit -= widths[i] - mins[i]
+        const share = Math.floor((deficit * bases[i] * shrinks[i]) / weightSum)
+        if (bases[i] - share <= mins[i]) {
+          deficit -= bases[i] - mins[i]
           widths[i] = mins[i]
           frozen[i] = true
           froze = true
-        } else {
-          widths[i] = next
-          lastShrinkIndex = i
         }
       }
       if (!froze) {
-        // Apply remaining deficit proportionally one more time without
-        // freezing — the round above didn't hit any floor.
+        for (let i = 0; i < items.length; i++) {
+          if (frozen[i]) continue
+          const share = Math.floor((deficit * bases[i] * shrinks[i]) / weightSum)
+          widths[i] = bases[i] - share
+          lastShrinkIndex = i
+        }
         deficit = 0
       }
     }
@@ -160,18 +160,25 @@ export function allocateRow(items: readonly RowItem[], opts: AllocateOpts): numb
       })
       allocated += widths[i]
     }
-    // Soak any rounding-shaped over/underflow into the last shrinker so
-    // the row sums exactly to `available` (or to the minSum floor when
-    // mins force overflow).
-    if (lastShrinkIndex !== -1) {
-      const target = Math.max(
-        available,
-        mins.reduce((a, b) => a + b, 0)
-      )
-      if (allocated !== target) {
-        const adj = target - allocated
-        widths[lastShrinkIndex] = Math.max(mins[lastShrinkIndex], widths[lastShrinkIndex] + adj)
+    // Soak any rounding-shaped over/underflow so the row sums exactly
+    // to `available` (or to the minSum floor when mins force overflow).
+    const target = Math.max(
+      available,
+      mins.reduce((a, b) => a + b, 0)
+    )
+    if (allocated > target) {
+      let excess = allocated - target
+      for (let i = items.length - 1; i >= 0 && excess > 0; i--) {
+        if (frozen[i]) continue
+        const room = widths[i] - mins[i]
+        if (room <= 0) continue
+        const take = Math.min(room, excess)
+        widths[i] -= take
+        excess -= take
       }
+    } else if (allocated < target && lastShrinkIndex !== -1) {
+      const adj = target - allocated
+      widths[lastShrinkIndex] = Math.max(mins[lastShrinkIndex], widths[lastShrinkIndex] + adj)
     }
   }
 

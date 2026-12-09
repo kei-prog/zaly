@@ -462,6 +462,62 @@ describe("markdown — table callbacks (styled borders, no alignment)", () => {
     expect(out).toContain(`${open}a${RESET}`)
     expect(out).toContain(`${open}b${RESET}`)
   })
+
+  test("wide Japanese table fits within ctx.width without wrapping borders or leaking bg", async () => {
+    const md = [
+      "| 対象 | 現状 | 判定（基準: 固定/非一覧画面に汎用一覧スケルトンが出ない） | 理想・対応 |",
+      "| --- | --- | --- | --- |",
+      "| **新しいタブ**（`+` / `/new-tab`） | 「その他」と同じ固定ランチャーなのに丸アイコン8行の一覧スケルトンが出る（枠の二重入れ子バグ付き）。先読みもなし（`InAppTabsPanel.tsx`） | 🔴 問題 | 待機面をスケルトンなしの枠へ変更＋`+`ホバー＆アイドル先読み（中の「最近見たゴール」だけ既存スケルトン維持） |",
+      "| **個人設定・組織設定**（`/my-page`・`/settings`） | 固定の左メニュー付き2カラムなのに、`routePageLoading` 未登録のためタブ遷移で丸アイコン8行の一覧スケルトンが出る（`/my-page` はその後さらに専用スケルトンへ2回化ける）（`routePageLoading.tsx`） | 🟡 注意 | 左メニューは最初から固定表示し、中身だけ専用待機にする（2回化けを解消） |",
+    ].join("\n")
+
+    for (const width of [80, 120, 338]) {
+      const rows = await markdown(md).render(ctx(width))
+      expect(rows.every((r) => stringWidth(r) <= width)).toBe(true)
+      const plain = rows.map((r) => stripAnsi(r))
+      // Top, header separator, and bottom rules must each stay on a single line.
+      expect(plain.filter((r) => r.startsWith("┌") && r.endsWith("┐"))).toHaveLength(1)
+      expect(plain.filter((r) => r.startsWith("├") && r.endsWith("┤"))).toHaveLength(1)
+      expect(plain.filter((r) => r.startsWith("└") && r.endsWith("┘"))).toHaveLength(1)
+      // Must not misparse mdTable fg rgb(255,158,100) as SGR 100 gray background.
+      expect(rows.some((r) => r.includes("\x1b[100m"))).toBe(false)
+    }
+  })
+
+  test("table with long unbroken URLs shrinks to fit ctx.width while keeping short columns intact", async () => {
+    const md = [
+      "| Status | URL |",
+      "| --- | --- |",
+      "| OK | https://example.com/very/long/path/without/any/spaces/at/all/index.html |",
+    ].join("\n")
+    const rows = await markdown(md).render(ctx(40))
+    expect(rows.every((r) => stringWidth(r) <= 40)).toBe(true)
+    const plain = rows.map((r) => stripAnsi(r))
+    expect(plain.some((r) => r.includes("│ Status │"))).toBe(true)
+    expect(plain.filter((r) => r.startsWith("┌") && r.endsWith("┐"))).toHaveLength(1)
+    expect(plain.filter((r) => r.startsWith("└") && r.endsWith("┘"))).toHaveLength(1)
+  })
+
+  test("multi-column table with all long tokens stays within ctx.width", async () => {
+    const md = [
+      "| A | B | C | D |",
+      "| --- | --- | --- | --- |",
+      "| https://a.example.com/123456789012345 | https://b.example.com/123456789012345 | https://c.example.com/123456789012345 | https://d.example.com/123456789012345 |",
+    ].join("\n")
+    const rows = await markdown(md).render(ctx(50))
+    expect(rows.every((r) => stringWidth(r) <= 50)).toBe(true)
+    const plain = rows.map((r) => stripAnsi(r))
+    expect(plain.filter((r) => r.startsWith("┌") && r.endsWith("┐"))).toHaveLength(1)
+    expect(plain.filter((r) => r.startsWith("└") && r.endsWith("┘"))).toHaveLength(1)
+  })
+
+  test("narrow table below border chrome width does not throw or emit bogus bg", async () => {
+    const md =
+      "| あ | い | う | え |\n| --- | --- | --- | --- |\n| 日本語 | テスト | 文字列 | 確認 |"
+    const rows = await markdown(md).render(ctx(12))
+    expect(rows.length).toBeGreaterThan(0)
+    expect(rows.some((r) => r.includes("\x1b[100m"))).toBe(false)
+  })
 })
 
 describe("markdown() factory — rendered output preserves layout", () => {

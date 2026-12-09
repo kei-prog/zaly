@@ -1,7 +1,7 @@
 import { stripAnsi, stringWidth } from "@zaly/shared/ansi"
 import { describe, expect, test } from "vitest"
 import { createCtx } from "../../src/core/ctx.ts"
-import { formatLines } from "../../src/layout/text.ts"
+import { calcLayout, formatLines, formatText } from "../../src/layout/text.ts"
 
 const lines = ["a", "b", "c", "d", "e"]
 
@@ -66,5 +66,38 @@ describe("formatLines", () => {
       },
     })
     expect(formatLines(selected, { limit: -1, more: false })).toEqual(["last"])
+  })
+})
+
+describe("calcLayout", () => {
+  test("computes word minWidth for ASCII text", () => {
+    expect(calcLayout("hello world")).toEqual({ minWidth: 5, width: 11 })
+    expect(calcLayout("a superlongword b")).toEqual({ minWidth: 13, width: 17 })
+  })
+
+  test("treats CJK wide graphemes as individually breakable while preserving inline ASCII runs", () => {
+    expect(calcLayout("日本語の長い文章でスペースがない")).toEqual({ minWidth: 2, width: 32 })
+    expect(calcLayout("先読みなし（InAppTabsPanel.tsx）")).toEqual({ minWidth: 18, width: 32 })
+    expect(calcLayout("\x1b[38;2;255;158;100m日本語テスト\x1b[0m")).toEqual({
+      minWidth: 2,
+      width: 12,
+    })
+  })
+})
+
+describe("formatText wrapBg", () => {
+  test("does not paint bogus gray background when wrapping foreground truecolor rgb(_, _, 100)", () => {
+    const line = `\x1b[38;2;255;158;100m${"─".repeat(30)}\x1b[0m`
+    const rows = formatText(line, { width: 10, wrapBg: true })
+    expect(rows.length).toBeGreaterThan(1)
+    expect(rows.some((r) => r.includes("\x1b[100m"))).toBe(false)
+  })
+
+  test("extends background color on wrapped wide-char lines", () => {
+    const line = "\x1b[48;2;36;41;59mとても長い日本語の見出し\x1b[0m"
+    const rows = formatText(line, { width: 10, wrapBg: true })
+    expect(rows.length).toBeGreaterThan(1)
+    expect(rows.every((r) => stringWidth(r) === 10)).toBe(true)
+    expect(rows.every((r) => r.includes("48;2;36;41;59"))).toBe(true)
   })
 })

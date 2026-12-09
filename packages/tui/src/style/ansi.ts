@@ -1,6 +1,6 @@
 import type { AnsiColor, AnsiStyle } from "./types.ts"
 
-import { sliceAnsi } from "@zaly/shared/ansi"
+import { stringWidth } from "@zaly/shared/ansi"
 import { hasColors } from "@zaly/shared/env"
 import { hostname } from "node:os"
 import { pathToFileURL } from "node:url"
@@ -205,7 +205,7 @@ export function applyDefaultColors(text: string, fg: string, bg: string): string
 }
 
 export function stripAnsiBg(s: string): string {
-  return s.replaceAll(/\x1b\[([0-9;]*)m/g, (match, raw: string) => {
+  return s.replaceAll(/\x1b\[([0-9;:]*)m/g, (match, raw: string) => {
     const next = stripBgParams(raw)
     if (next === raw) return match
     return next === "" ? "" : `\x1b[${next}m`
@@ -214,13 +214,19 @@ export function stripAnsiBg(s: string): string {
 
 function stripBgParams(raw: string): string {
   if (raw === "") return raw
-  const params = raw.split(";").map(Number)
-  const ret: number[] = []
+  const params = raw.split(";")
+  const ret: string[] = []
   for (let i = 0; i < params.length; i++) {
-    const p = params[i]
+    const tok = params[i]
+    if (tok.includes(":")) {
+      if (tok.startsWith("48:")) continue
+      ret.push(tok)
+      continue
+    }
+    const p = Number(tok)
     if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107) || p === 49) continue
     if (p === 48) {
-      const mode = params[i + 1]
+      const mode = Number(params[i + 1])
       if (mode === 2) {
         i += 4
         continue
@@ -231,30 +237,98 @@ function stripBgParams(raw: string): string {
       }
       continue
     }
-    ret.push(p)
+    if (p === 38 || p === 58) {
+      const mode = Number(params[i + 1])
+      let count = 0
+      if (mode === 2) count = 4
+      else if (mode === 5) count = 2
+      ret.push(...params.slice(i, i + 1 + count))
+      i += count
+      continue
+    }
+    ret.push(tok)
   }
   return ret.join(";")
 }
 
-export function ansiBg(str: string, idx: number): AnsiColor | undefined {
-  const cell = sliceAnsi(str, idx, idx + 1)
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][\s\S]*?(?:\x1b\\|\x07)|_[\s\S]*?\x1b\\)/g
 
-  let bg: AnsiColor | undefined
-
-  for (const match of cell.matchAll(/\x1b\[([0-9;]*)m/g)) {
-    const params = match[1].split(";").map(Number)
-
-    for (let i = 0; i < params.length; i++) {
-      const p = params[i]
-
-      if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) {
-        bg = ANSI_BG[p]
-      } else if (p === 48 && params[i + 1] === 2) {
-        bg = toHex(params[i + 2], params[i + 3], params[i + 4])
-        i += 4
+function applyBgParams(raw: string, current: AnsiColor | undefined): AnsiColor | undefined {
+  if (raw === "") return undefined
+  let bg = current
+  const params = raw.split(";")
+  for (let i = 0; i < params.length; i++) {
+    const tok = params[i]
+    if (tok === "" || tok === "0" || tok === "49") {
+      bg = undefined
+      continue
+    }
+    if (tok.includes(":")) {
+      if (tok.startsWith("48:2:")) {
+        const sub = tok.split(":")
+        let offset = -1
+        if (sub.length >= 6) offset = 3
+        else if (sub.length === 5) offset = 2
+        if (offset !== -1) {
+          const r = Number(sub[offset])
+          const g = Number(sub[offset + 1])
+          const b = Number(sub[offset + 2])
+          if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+            bg = toHex(r, g, b)
+          }
+        }
+      } else if (tok.startsWith("48:5:")) {
+        bg = undefined
       }
+      continue
+    }
+    const p = Number(tok)
+    if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) {
+      bg = ANSI_BG[p]
+    } else if (p === 48) {
+      const mode = Number(params[i + 1])
+      if (mode === 2 && i + 4 < params.length) {
+        const r = Number(params[i + 2])
+        const g = Number(params[i + 3])
+        const b = Number(params[i + 4])
+        if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+          bg = toHex(r, g, b)
+        }
+        i += 4
+      } else if (mode === 5) {
+        bg = undefined
+        i += 2
+      }
+    } else if (p === 38 || p === 58) {
+      const mode = Number(params[i + 1])
+      if (mode === 2) i += 4
+      else if (mode === 5) i += 2
     }
   }
-
   return bg
+}
+
+export function ansiBg(str: string, idx: number): AnsiColor | undefined {
+  if (idx < 0 || !str.includes("\x1b[")) return undefined
+  let bg: AnsiColor | undefined
+  let col = 0
+  let last = 0
+  for (const match of str.matchAll(ANSI_ESCAPE_RE)) {
+    const start = match.index
+    if (start > last) {
+      const w = stringWidth(str.slice(last, start))
+      if (col + w > idx) return bg
+      col += w
+    }
+    const seq = match[0]
+    if (seq.startsWith("\x1b[") && seq.endsWith("m")) {
+      bg = applyBgParams(seq.slice(2, -1), bg)
+    }
+    last = start + seq.length
+  }
+  if (last < str.length) {
+    const w = stringWidth(str.slice(last))
+    if (col + w > idx) return bg
+  }
+  return undefined
 }

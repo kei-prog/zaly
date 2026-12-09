@@ -155,8 +155,37 @@ export function formatLines(
   return slice
 }
 
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+
 function maxContent(text: string): number {
   return text.split("\n").reduce((m, line) => Math.max(m, stringWidth(line)), 0)
+}
+
+function minWordWidth(text: string): number {
+  const plain = hasAnsi(text) ? stripAnsi(text) : text
+  // Fast path for pure ASCII: words only break on whitespace.
+  if (!/[^\x00-\x7f]/.test(plain)) {
+    return plain.split(/\s+/).reduce((m, word) => Math.max(m, word.length), 0)
+  }
+  // Wide graphemes (CJK, fullwidth punctuation, emoji) can break on either side,
+  // while narrow non-whitespace runs stay together as a single word.
+  let max = 0
+  let run = 0
+  for (const { segment } of graphemeSegmenter.segment(plain)) {
+    if (/\s/.test(segment)) {
+      run = 0
+      continue
+    }
+    const w = stringWidth(segment)
+    if (w > 1) {
+      run = 0
+      if (w > max) max = w
+    } else if (w > 0) {
+      run += w
+      if (run > max) max = run
+    }
+  }
+  return max
 }
 
 function minContent(text: string, mode: WrapMode): number | undefined {
@@ -169,7 +198,7 @@ function minContent(text: string, mode: WrapMode): number | undefined {
     } // can break anywhere → 1cell floor
     case "word": {
       // longest unbreakable run
-      return text.split(/\s+/).reduce((m, word) => Math.max(m, stringWidth(word)), 0)
+      return minWordWidth(text)
     }
     default: {
       mode satisfies never // future modes get caught at type-check time

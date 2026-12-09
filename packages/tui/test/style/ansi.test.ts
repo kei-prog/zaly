@@ -3,7 +3,13 @@ import { hostname } from "node:os"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { describe, expect, test } from "vitest"
-import { applyDefaultColors, fileUrl, hyperlink, stripAnsiBg } from "../../src/style/ansi.ts"
+import {
+  ansiBg,
+  applyDefaultColors,
+  fileUrl,
+  hyperlink,
+  stripAnsiBg,
+} from "../../src/style/ansi.ts"
 import { openStyle } from "../../src/style/style.ts"
 import { defaultTheme } from "../../src/themes/registry.ts"
 
@@ -177,6 +183,50 @@ describe("stripAnsiBg", () => {
     expect(stripAnsiBg("\x1b[1;38;2;4;5;6;48;2;1;2;3mtext\x1b[0m")).toBe(
       "\x1b[1;38;2;4;5;6mtext\x1b[0m"
     )
+  })
+
+  test("preserves extended foreground/underline RGB params that match bg SGR numbers", () => {
+    // Blue channel 100 in #ff9e64 (38;2;255;158;100) must not be stripped as SGR 100.
+    expect(stripAnsiBg("\x1b[38;2;255;158;100m│\x1b[0m")).toBe("\x1b[38;2;255;158;100m│\x1b[0m")
+    expect(stripAnsiBg("\x1b[58;2;40;100;49;48;2;1;2;3mtext\x1b[0m")).toBe(
+      "\x1b[58;2;40;100;49mtext\x1b[0m"
+    )
+    expect(stripAnsiBg("\x1b[38;5;100;48:2::1:2:3mtext\x1b[0m")).toBe("\x1b[38;5;100mtext\x1b[0m")
+  })
+})
+
+describe("ansiBg", () => {
+  test("ignores foreground truecolor / 256-color params that collide with bg SGR codes", () => {
+    // Regression: #ff9e64 is 38;2;255;158;100; trailing 100 must NOT be read as SGR 100 ("gray").
+    expect(ansiBg("\x1b[38;2;255;158;100m│\x1b[0m", 0)).toBeUndefined()
+    expect(ansiBg("\x1b[38;2;48;2;100mX\x1b[0m", 0)).toBeUndefined()
+    expect(ansiBg("\x1b[38;5;100mX\x1b[0m", 0)).toBeUndefined()
+    expect(ansiBg("\x1b[58;2;41;100;48mX\x1b[0m", 0)).toBeUndefined()
+    expect(ansiBg("\x1b[48;5;41mX\x1b[0m", 0)).toBeUndefined()
+  })
+
+  test("extracts standard, bright, truecolor, and colon-form backgrounds", () => {
+    expect(ansiBg("\x1b[41mhi\x1b[0m", 1)).toBe("red")
+    expect(ansiBg("\x1b[104mhi\x1b[0m", 0)).toBe("brightBlue")
+    expect(ansiBg("\x1b[38;2;255;158;100;48;2;65;72;104mhi\x1b[0m", 1)).toBe("#414868")
+    expect(ansiBg("\x1b[48:2::65:72:104mhi\x1b[0m", 0)).toBe("#414868")
+  })
+
+  test("honors resets before target cell while ignoring trailing reset after target cell", () => {
+    expect(ansiBg("\x1b[41ma\x1b[49mb", 0)).toBe("red")
+    expect(ansiBg("\x1b[41ma\x1b[49mb", 1)).toBeUndefined()
+    expect(ansiBg("\x1b[41m\x1b[0mplain", 0)).toBeUndefined()
+    expect(ansiBg("\x1b[41m\x1b[mplain", 0)).toBeUndefined()
+  })
+
+  test("resolves background on both cells of wide CJK characters and returns undefined out of bounds", () => {
+    const s = "\x1b[48;2;65;72;104m日本語\x1b[0m"
+    expect(ansiBg(s, 0)).toBe("#414868")
+    expect(ansiBg(s, 1)).toBe("#414868")
+    expect(ansiBg(s, 4)).toBe("#414868")
+    expect(ansiBg(s, 5)).toBe("#414868")
+    expect(ansiBg(s, -1)).toBeUndefined()
+    expect(ansiBg(s, 6)).toBeUndefined()
   })
 })
 

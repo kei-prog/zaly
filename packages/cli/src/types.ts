@@ -40,10 +40,16 @@ export type AppState = {
   gitBranch?: string
   /** Whether the agent is currently processing a request. */
   busy: boolean
+  /** Last error message reported by the agent or app. */
+  lastError?: string
+  /** Last assistant reply text for status summaries. */
+  lastReplyText?: string
   /** True if the agent is busy, or the app is doing something like OAuth login. */
   loading: boolean
   /** The currently active model. */
   model?: Model
+  /** Current session title reported by the agent, when available. */
+  sessionTitle?: string
   /** The current status of the agent and app */
   status: AgentStatus | "error" | "loading" | "ready"
   /** Snapshot of active tasks, including pending work. */

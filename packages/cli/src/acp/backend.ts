@@ -935,6 +935,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       case "session_info_update": {
         if (typeof update.title === "string") {
           this.#sessionTitle = update.title
+          void this.emit("state", {})
         }
         return
       }
@@ -956,6 +957,7 @@ export function acpAgentState(backend: AcpBackend, state: AgentState): void {
     state.cwd = backend.cwd
     state.model = backend.displayModel
     state.reasoning = backend.currentReasoning
+    state.sessionTitle = backend.sessionTitle
     state.usage = backend.usage as unknown as TokenUsage
   }
 
@@ -964,11 +966,17 @@ export function acpAgentState(backend: AcpBackend, state: AgentState): void {
     .on("step-end", sync)
     .on("status", ({ status }) => {
       const busy = status !== "idle" && status !== "paused"
+      if (busy) {
+        state.lastError = undefined
+      } else if (status === "idle") {
+        state.lastReplyText = backend.lastReplyText || undefined
+      }
       state.busy = busy
       state.status = status === "idle" ? "ready" : status
     })
     .on("stop", ({ error, kind }) => {
       if (kind !== "error") return
+      state.lastError = error?.message
       state.status = "error"
       state.busy = false
       if (error) console.error(`${error.name}: ${error.message}`)

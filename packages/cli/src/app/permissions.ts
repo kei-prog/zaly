@@ -30,7 +30,9 @@ export async function allow(req: PermissionRequest, app: App): Promise<boolean> 
       ...(req.desc ? [text(cleanText(req.desc), { style: "muted" })] : [])
     )
 
-  const ret = await app.pick<(typeof items)[number]>({ details, items, title })
+  const ret = await app.withBlocked("permission", title, () =>
+    app.pick<(typeof items)[number]>({ details, items, title })
+  )
   if (ret === undefined || ret.value === false) return false
   if (ret.value !== true) {
     const { kind, path } = ret.value.access
@@ -97,7 +99,9 @@ export async function allowAcp(
         )
     : undefined
 
-  const ret = await app.pick<(typeof items)[number]>({ details, items, title })
+  const ret = await app.withBlocked("permission", target ? `${title}: ${target}` : title, () =>
+    app.pick<(typeof items)[number]>({ details, items, title })
+  )
   if (ret === undefined) {
     return { outcome: { outcome: "cancelled" } }
   }

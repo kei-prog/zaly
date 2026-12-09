@@ -118,14 +118,16 @@ export function agentState(agent: Agent, state: AgentState): void {
     })
     .on("status", ({ status }) => {
       const busy = status !== "idle" && status !== "paused"
+      if (busy) state.lastError = undefined
       state.busy = busy
       state.status = status === "idle" ? "ready" : status
     })
     .on("stop", ({ kind }) => {
       if (kind !== "error") return
+      const err = agent.lastStop?.error
+      state.lastError = err?.message
       state.status = "error"
       state.busy = false
-      const err = agent.lastStop?.error
       if (err) console.error(`${err.name}: ${err.message}`)
     })
   agent.ctx.on("session", () => (state.usage = agent.usage))

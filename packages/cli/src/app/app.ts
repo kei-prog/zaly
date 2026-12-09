@@ -5,12 +5,14 @@ import type { AcpBackend } from "../acp/backend.ts"
 import type { CliContext } from "../core/ctx.ts"
 import type { AppState } from "../types.ts"
 import type { Composer } from "./composer.ts"
+import type { BlockedStatus, Osc7501BlockedKind } from "./program-status.ts"
 
 import { createRenderer, createStore, effect, memo, signal, toAccessor } from "@zaly/tui"
 import { Notifier } from "@zaly/tui/services/notifier"
 import { Picker } from "@zaly/tui/services/picker"
 import { Prompt } from "@zaly/tui/services/prompt"
 import { agentState, loadAgent } from "../core/agent.ts"
+import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
@@ -39,6 +41,8 @@ export class App {
   #state: SignalStore<AppState>
   #toolHistory = new ToolHistory()
   #working = signal(0)
+  #blocked = signal<BlockedStatus | undefined>(undefined)
+  #programStatus?: { dispose: () => void }
 
   private constructor(ctx: CliContext) {
     this.#ctx = ctx
@@ -121,7 +125,11 @@ export class App {
     await app.#initRenderer()
     process.on("SIGINT", () => ctx.exit(130))
     process.on("SIGTERM", () => ctx.exit(143))
-    process.once("exit", () => app.#renderer.stop())
+    ctx.events.on("exit", () => app.#programStatus?.dispose())
+    process.once("exit", () => {
+      app.#programStatus?.dispose()
+      app.#renderer.stop()
+    })
     void app.#initSessionAndAgent().catch((error) => app.#handleInitError(error))
     return app
   }
@@ -222,6 +230,11 @@ export class App {
     effect(() => this.#renderer.terminal.setProgress(this.#state.loading ? "loading" : undefined))
 
     this.#renderer.start()
+    this.#programStatus = attachProgramStatus({
+      getBlocked: () => this.#blocked.get(),
+      state: this.#state,
+      writer: this.#renderer.terminal,
+    })
 
     void import("./git.ts").then(({ watchGitBranch }) => {
       if (this.isExiting()) return
@@ -279,8 +292,27 @@ export class App {
     })() as Promise<Awaited<T>>
   }
 
+  /** Mark the session as blocked on user input (emits OSC 7501 `blocked`) until `fn` settles. */
+  async withBlocked<T>(
+    kind: Osc7501BlockedKind,
+    msg: string | undefined,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const prev = this.#blocked.get()
+    const next: BlockedStatus = { kind, msg }
+    this.#blocked.set(next)
+    try {
+      return await fn()
+    } finally {
+      if (this.#blocked.get() === next) {
+        this.#blocked.set(prev)
+      }
+    }
+  }
+
   #handleInitError(error: unknown): void {
     this.#ctx.logger.child("app").error(error)
+    this.#state.lastError = error instanceof Error ? error.message : String(error)
     this.#state.busy = false
     this.#state.status = "error"
     this.notify(error instanceof Error ? error.message : String(error), {

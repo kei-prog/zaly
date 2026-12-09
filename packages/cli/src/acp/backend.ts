@@ -714,9 +714,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
 
     if (opts.model) {
-      const match = this.listModels().find(
-        (m) => m.id === opts.model || m.name.toLowerCase() === opts.model?.toLowerCase()
-      )
+      const match = findAcpModel(this.listModels(), opts.model)
       if (match) await this.setModel(match.id)
       else this.#logger?.warn(`ACP model \`${opts.model}\` not found in available models`)
     }
@@ -1025,6 +1023,33 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 /**
  * Wire an `AcpBackend` to Zaly's reactive `AgentState` / `AppState` store.
  */
+/**
+ * Resolve a user-supplied model (`--model`) against the agent's model list.
+ * Exact id/name wins; otherwise a family alias such as `fable` matches a name
+ * word (`Fable 5.2`) or id segment (`claude-fable-5-2[1m]`), so the alias keeps
+ * working when the agent bumps versions.
+ */
+export function findAcpModel(
+  models: AcpSelectChoice[],
+  query: string
+): AcpSelectChoice | undefined {
+  const q = query.trim().toLowerCase()
+  if (!q) return undefined
+  const exact =
+    models.find((m) => m.id === query) ??
+    models.find((m) => m.id.toLowerCase() === q || m.name.toLowerCase() === q)
+  if (exact) return exact
+  const candidates = models.filter((m) => m.id !== "default")
+  return (
+    candidates.find((m) => m.id.toLowerCase().startsWith(q)) ??
+    candidates.find(
+      (m) =>
+        m.name.toLowerCase().split(/\s+/).includes(q) ||
+        m.id.toLowerCase().split(/[-/[\]:@\s]+/).includes(q)
+    )
+  )
+}
+
 export function acpAgentState(backend: AcpBackend, state: AgentState): () => void {
   const sync = () => {
     state.agentName = backend.agent.label

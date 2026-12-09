@@ -15,7 +15,7 @@ import { tmpdir } from "node:os"
 import { join } from "pathe"
 import { afterEach, expect, test, vi } from "vitest"
 import { mockMountCtx } from "../../tui/test/renderer/mock.ts"
-import { AcpBackend, acpAgentState } from "../src/acp/backend.ts"
+import { AcpBackend, acpAgentState, findAcpModel } from "../src/acp/backend.ts"
 import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "../src/acp/mapper.ts"
 import {
   AcpMcpServer,
@@ -52,6 +52,23 @@ test("splitCommand parses quoted and escaped arguments", () => {
     "--flag=a b",
   ])
   expect(() => splitCommand('agy "unterminated')).toThrow(/Unterminated quote/)
+})
+
+test("findAcpModel resolves exact ids/names and family aliases like fable", () => {
+  const models = [
+    { description: "Opus", id: "default", name: "Default (recommended)" },
+    { id: "opus", name: "Opus 5.5" },
+    { id: "claude-fable-5-2[1m]", name: "Fable 5.2" },
+    { id: "sonnet", name: "Sonnet 5.5" },
+  ]
+  expect(findAcpModel(models, "opus")?.id).toBe("opus")
+  expect(findAcpModel(models, "Fable 5.2")?.id).toBe("claude-fable-5-2[1m]")
+  expect(findAcpModel(models, "fable")?.id).toBe("claude-fable-5-2[1m]")
+  expect(findAcpModel(models, "Fable")?.id).toBe("claude-fable-5-2[1m]")
+  expect(findAcpModel(models, "claude-fable-5-2")?.id).toBe("claude-fable-5-2[1m]")
+  expect(findAcpModel(models, "default")?.id).toBe("default")
+  expect(findAcpModel(models, "recommended")).toBeUndefined()
+  expect(findAcpModel(models, "gpt")).toBeUndefined()
 })
 
 test("resolveAcpAgent resolves built-in presets, custom config, and --agent-cmd", () => {

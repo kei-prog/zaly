@@ -94,6 +94,9 @@ export type OpenToolHintsOpts = {
   onSelect?: (entry: ToolHistoryEntry) => void
 }
 
+/** Tracks the currently open hint session per App so overlays can never stack or leak. */
+const activeHintCleanup = new WeakMap<App, (restoreComposerFocus: boolean) => void>()
+
 /**
  * Open an in-place hint overlay over every tool call currently visible in the
  * stream. Pressing a hint label immediately opens that tool in the viewer.
@@ -102,6 +105,12 @@ export type OpenToolHintsOpts = {
  * caller can fall back to the full history picker.
  */
 export function openToolHints(app: App, opts: OpenToolHintsOpts = {}): boolean {
+  const existing = activeHintCleanup.get(app)
+  if (existing) {
+    existing(true)
+    return true
+  }
+
   const stream = app.renderer.stream as Partial<typeof app.renderer.stream> | undefined
   const visibleRows = stream?.rows
   const liveHeight = stream?.liveHeight ?? 0
@@ -118,6 +127,9 @@ export function openToolHints(app: App, opts: OpenToolHintsOpts = {}): boolean {
   const cleanup = (restoreComposerFocus: boolean) => {
     if (closed) return
     closed = true
+    if (activeHintCleanup.get(app) === cleanup) {
+      activeHintCleanup.delete(app)
+    }
     for (const node of overlays.splice(0)) {
       app.renderer.overlay.remove(node)
     }
@@ -125,6 +137,7 @@ export function openToolHints(app: App, opts: OpenToolHintsOpts = {}): boolean {
       app.composer.input.focus()
     }
   }
+  activeHintCleanup.set(app, cleanup)
 
   const selectEntry = (entry: ToolHistoryEntry) => {
     cleanup(false)
@@ -185,6 +198,22 @@ export function openToolHints(app: App, opts: OpenToolHintsOpts = {}): boolean {
         return `${header}${filterPart}  ${help}`
       })
     )
+
+    // Override overlay's built-in "overlay.close" action (Phase 1 in InputRouter)
+    // so Esc / Ctrl+C tears down *all* floating hint badges together with this bar.
+    node.withActions({
+      "overlay.close": {
+        desc: "Close tool hints",
+        fn: () => cleanup(true),
+        keys: ["esc", "ctrl-c"],
+      },
+    })
+
+    // Defensive lifecycle hooks: if the bar is closed, unmounted, or loses focus
+    // (e.g. another modal/permission prompt opens), never leave orphaned badges behind.
+    node.on("close", () => cleanup(true))
+    node.on("unmount", () => cleanup(false))
+    node.on("blur", () => cleanup(false))
 
     node.on("key", ({ key }) => {
       if (closed) return

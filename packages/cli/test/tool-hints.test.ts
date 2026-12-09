@@ -320,4 +320,106 @@ describe("real Renderer E2E for tool hints", () => {
       renderer.stop()
     }
   })
+
+  test("Esc and Ctrl+C through real InputRouter clean up ALL hint badges and restore composer focus", async () => {
+    const chunks: string[] = []
+    const stdout = {
+      columns: 100,
+      isTTY: true,
+      rows: 24,
+      write: (s: string) => {
+        chunks.push(s)
+        return true
+      },
+    }
+    const stdin = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      pause: () => {},
+      resume: () => {},
+      setRawMode: () => {},
+    })
+
+    const renderer = await createRenderer({
+      altScreen: true,
+      fixedFooterHeight: 3,
+      hookSignals: false,
+      stdin,
+      stdout,
+    })
+
+    try {
+      renderer.start()
+      const history = new ToolHistory()
+      const e1 = addTool(history, 1, "echo alpha", "ALPHA")
+      const e2 = addTool(history, 2, "echo beta", "BETA")
+      renderer.stream.append(() => toolCall(e1.view))
+      renderer.stream.append(() => toolCall(e2.view))
+      await renderer.render()
+
+      const focusComposer = vi.fn()
+      const app = {
+        composer: { input: { focus: focusComposer } },
+        notify: vi.fn(),
+        pick: vi.fn(),
+        renderer,
+        toolHistory: history,
+        yank: vi.fn(),
+      } as unknown as App
+
+      // 1) Press Esc via real InputRouter (Phase 1 overlay.close must clean up bar AND all badges)
+      expect(openToolHints(app)).toBe(true)
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(3)
+
+      chunks.length = 0
+      renderer.input.dispatch({
+        event: { alt: false, ctrl: false, meta: false, name: "esc", shift: false },
+        type: "key",
+      })
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(0)
+      expect(renderer.overlay.nodes).toHaveLength(0)
+      expect(focusComposer).toHaveBeenCalledTimes(1)
+
+      // 2) Press Ctrl+C via real InputRouter
+      expect(openToolHints(app)).toBe(true)
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(3)
+
+      renderer.input.dispatch({
+        event: { alt: false, ctrl: true, meta: false, name: "c", shift: false },
+        type: "key",
+      })
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(0)
+      expect(renderer.overlay.nodes).toHaveLength(0)
+      expect(focusComposer).toHaveBeenCalledTimes(2)
+
+      // 3) Blur (e.g. another overlay/permission modal steals focus) cleans up orphaned badges
+      expect(openToolHints(app)).toBe(true)
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(3)
+
+      const { overlay } = await import("@zaly/tui/widgets/overlay")
+      const { text } = await import("@zaly/tui/widgets/text")
+      const modal = renderer.overlay.open(() =>
+        overlay({ width: 20, x: 1, y: 1, zIndex: 99 }, text("Modal")).focus()
+      )
+      await renderer.render()
+      expect(renderer.overlay.active).toEqual([modal])
+      renderer.overlay.remove(modal)
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(0)
+
+      // 4) Re-invoking openToolHints while active toggles/closes instead of stacking duplicate badges
+      expect(openToolHints(app)).toBe(true)
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(3)
+      expect(openToolHints(app)).toBe(true)
+      await renderer.render()
+      expect(renderer.overlay.active).toHaveLength(0)
+    } finally {
+      renderer.stop()
+    }
+  })
 })

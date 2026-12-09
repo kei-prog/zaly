@@ -40,13 +40,21 @@ export function resolveNodeBinary(env: NodeJS.ProcessEnv = process.env): string 
   const fromPath = findOnPath("node", env.PATH)
   if (fromPath) return fromPath
   const home = env.HOME ?? homedir()
-  const fallbacks = [
-    join(home, ".local/share/mise/shims/node"),
-    join(home, ".asdf/shims/node"),
-    "/opt/homebrew/bin/node",
-    "/usr/local/bin/node",
-    "/usr/bin/node",
-  ]
+  const fallbacks =
+    process.platform === "darwin"
+      ? [
+          "/opt/homebrew/bin/node",
+          "/usr/local/bin/node",
+          join(home, ".local/share/mise/shims/node"),
+          join(home, ".asdf/shims/node"),
+          "/usr/bin/node",
+        ]
+      : [
+          join(home, ".local/share/mise/shims/node"),
+          join(home, ".asdf/shims/node"),
+          "/usr/local/bin/node",
+          "/usr/bin/node",
+        ]
   for (const candidate of fallbacks) {
     if (isExecutable(candidate)) return candidate
   }

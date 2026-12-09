@@ -6,7 +6,7 @@ import type { App } from "../src/app/app.ts"
 import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { Emitter } from "@zaly/shared"
-import { stripAnsi } from "@zaly/shared/ansi"
+import { stringWidth, stripAnsi } from "@zaly/shared/ansi"
 import { createCtx } from "@zaly/tui"
 import { afterEach, expect, test, vi } from "vitest"
 import { appActions } from "../src/app/actions.ts"
@@ -18,7 +18,11 @@ import {
   parseToolHint,
   ToolHistory,
 } from "../src/app/tool-history.ts"
-import { toolViewerOverlay } from "../src/app/widgets/tool-viewer.ts"
+import {
+  computeToolViewerBodyRows,
+  openToolViewer,
+  toolViewerOverlay,
+} from "../src/app/widgets/tool-viewer.ts"
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -264,4 +268,67 @@ test("/tool action opens overlay directly by #N hint or via picker when omitted"
   // Missing hint warns gracefully
   await inspectFn({ args: { id: "99" } } as never)
   expect(notify).toHaveBeenCalledWith(expect.stringContaining("#99"), { level: "warn" })
+})
+
+test("toolViewerOverlay scales to 94% width and ~90% terminal height while preserving margins", async () => {
+  expect(computeToolViewerBodyRows(24)).toBe(15)
+  expect(computeToolViewerBodyRows(40)).toBe(30)
+  expect(computeToolViewerBodyRows(50)).toBe(39)
+
+  const history = new ToolHistory()
+  const agent = Object.assign(new Emitter<AgentEvents>(), {
+    ctx: Object.assign(new Emitter<AgentContextEvents>(), { cwd: "/tmp" }),
+    session: new Emitter<SessionEvents>(),
+  })
+  const terminal = { cols: 200, mouse: false, rows: 50 }
+  const opened: Node[] = []
+  const app = {
+    $: { ui: { collapsedTools: ["bash"], reasoning: true } },
+    agent,
+    composer: { input: { focus: vi.fn() } },
+    ctx: { widgets: new WidgetCollection() },
+    renderer: {
+      overlay: {
+        open: (create: () => Node) => {
+          const node = create().show()
+          opened.push(node)
+          return node
+        },
+      },
+      stream: {
+        append: (create: () => Node) => create(),
+      },
+      terminal,
+    },
+    toolHistory: history,
+    yank: vi.fn(),
+  } as unknown as App
+
+  const stream = attachStream(app)
+  cleanups.push(() => stream.reset())
+
+  const call = {
+    id: "c-wide",
+    name: "bash",
+    params: { command: "seq 1 100", description: "Wide & tall output" },
+    type: "tool-call" as const,
+  }
+  await agent.emit("tool-calls", { calls: [call] })
+  await agent.emit("tool-result", {
+    call,
+    result: { content: Array.from({ length: 100 }, (_, i) => `line-${i + 1}`).join("\n") },
+  })
+
+  const viewer = openToolViewer(app, history.get(1)!)
+  const wideRows = await viewer.render(await createCtx({ width: 200 }))
+  const wideWidth = Math.max(...wideRows.map((r) => stringWidth(r)))
+  expect(wideWidth).toBe(188) // 94% of 200 cols (no 110-col cap)
+  expect(wideRows.length).toBe(45) // 39 body rows + 6 chrome rows (90% of 50 rows)
+
+  // Resizing terminal dynamically updates body height on next render
+  terminal.rows = 30
+  const resizedRows = await viewer.render(await createCtx({ width: 100 }))
+  const resizedWidth = Math.max(...resizedRows.map((r) => stringWidth(r)))
+  expect(resizedWidth).toBe(94) // 94% of 100 cols
+  expect(resizedRows.length).toBe(27) // 21 body rows + 6 chrome rows (90% of 30 rows)
 })

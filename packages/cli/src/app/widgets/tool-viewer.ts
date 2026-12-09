@@ -2,6 +2,7 @@ import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { App } from "../app.ts"
 import type { ToolHistory, ToolHistoryEntry } from "../tool-history.ts"
 
+import { truncateAnsi } from "@zaly/shared/ansi"
 import { memo, signal } from "@zaly/tui"
 import { formatText } from "@zaly/tui/text"
 import { box } from "@zaly/tui/widgets/box"
@@ -12,8 +13,21 @@ import { formatToolEntryText, toolEntryStatus } from "../tool-history.ts"
 
 export type ToolViewerOpts = {
   history?: ToolHistory
-  maxBodyRows?: number
+  maxBodyRows?: number | (() => number)
   onCopy?: (content: string) => void | Promise<void>
+}
+
+const TOOL_VIEWER_CHROME_ROWS = 6
+const TOOL_VIEWER_MIN_VERTICAL_MARGIN = 2
+
+/**
+ * Compute maximum body rows for the tool viewer overlay (~90% of terminal height
+ * while always preserving top/bottom margin so row 0 scrollback is untouched).
+ */
+export function computeToolViewerBodyRows(terminalRows: number): number {
+  const rows = terminalRows > 0 ? terminalRows : 30
+  const maxOverlayRows = Math.min(rows - TOOL_VIEWER_MIN_VERTICAL_MARGIN, Math.floor(rows * 0.9))
+  return Math.max(4, maxOverlayRows - TOOL_VIEWER_CHROME_ROWS)
 }
 
 /**
@@ -28,7 +42,11 @@ export function toolViewerOverlay(
   const offset = signal(0)
   const fullText = memo(() => formatToolEntryText(current.get()))
   const status = memo(() => toolEntryStatus(current.get()))
-  const maxBodyRows = () => Math.max(4, opts.maxBodyRows ?? 22)
+  const maxBodyRows = () => {
+    const configured =
+      typeof opts.maxBodyRows === "function" ? opts.maxBodyRows() : opts.maxBodyRows
+    return Math.max(4, configured ?? 22)
+  }
 
   let lastMaxOffset = 0
   const clamp = (value: number) => Math.max(0, Math.min(value, lastMaxOffset))
@@ -47,15 +65,19 @@ export function toolViewerOverlay(
     offset.set(0)
   }
 
-  const header = text(({ style }) => {
-    const entry = current.get()
-    const st = status()
-    let badge = style.success("[ok]")
-    if (st === "error") badge = style.error("[error]")
-    else if (st === "running") badge = style.info("[running]")
-    const desc = entry.view.desc ? ` ${style.dim(`— ${entry.view.desc}`)}` : ""
-    return `${style.primary.bold(`#${entry.hint}`)} ${style.bold(entry.view.name)} ${badge}${desc}`
-  })
+  const header = text(
+    ({ style, width }) => {
+      const entry = current.get()
+      const st = status()
+      let badge = style.success("[ok]")
+      if (st === "error") badge = style.error("[error]")
+      else if (st === "running") badge = style.info("[running]")
+      const desc = entry.view.desc ? ` ${style.dim(`— ${entry.view.desc}`)}` : ""
+      const line = `${style.primary.bold(`#${entry.hint}`)} ${style.bold(entry.view.name)} ${badge}${desc}`
+      return truncateAnsi(line, Math.max(10, width))
+    },
+    { wrap: "none" }
+  )
 
   const body = text((ctx) => {
     const contentWidth = Math.max(20, ctx.width)
@@ -68,17 +90,23 @@ export function toolViewerOverlay(
     return slice.join("\n")
   })
 
-  const footer = text((ctx) => {
-    const contentWidth = Math.max(20, ctx.width)
-    const total = formatText(fullText(), { width: contentWidth, wrap: "word" }).length
-    const rows = maxBodyRows()
-    const start = Math.min(offset.get(), Math.max(0, total - rows))
-    const end = Math.min(total, start + rows)
-    const range = total === 0 ? "0/0" : `${start + 1}-${end}/${total}`
-    const navHint = opts.history ? " · [/] prev/next" : ""
-    const hint = `j/k scroll · Ctrl-D/U page · g/G top/end${navHint} · y copy · q/Esc close`
-    return `${ctx.style.muted(`Lines ${range}`)}  ${ctx.style.dim(hint)}`
-  })
+  const footer = text(
+    (ctx) => {
+      const contentWidth = Math.max(20, ctx.width)
+      const total = formatText(fullText(), { width: contentWidth, wrap: "word" }).length
+      const rows = maxBodyRows()
+      const start = Math.min(offset.get(), Math.max(0, total - rows))
+      const end = Math.min(total, start + rows)
+      const range = total === 0 ? "0/0" : `${start + 1}-${end}/${total}`
+      const navHint = opts.history ? " · [/] prev/next" : ""
+      const hint = `j/k scroll · Ctrl-D/U page · g/G top/end${navHint} · y copy · q/Esc close`
+      return truncateAnsi(
+        `${ctx.style.muted(`Lines ${range}`)}  ${ctx.style.dim(hint)}`,
+        Math.max(10, ctx.width)
+      )
+    },
+    { wrap: "none" }
+  )
 
   const node = overlay(
     {
@@ -87,11 +115,11 @@ export function toolViewerOverlay(
       borderTitleAlign: "left",
       borderTitleStyle: "accent",
       horizontalAnchor: "center",
-      maxWidth: "92%",
+      maxWidth: "94%",
       padding: [0, 1],
       style: "overlay",
       verticalAnchor: "center",
-      width: 110,
+      width: "94%",
       x: 0.5,
       y: 0.5,
     },
@@ -168,12 +196,10 @@ export function toolViewerOverlay(
 }
 
 export function openToolViewer(app: App, entry: ToolHistoryEntry): Overlay {
-  const terminalRows = app.renderer.terminal.rows || 30
-  const maxBodyRows = Math.max(6, Math.floor(terminalRows * 0.65) - 6)
   const node = app.renderer.overlay.open(() =>
     toolViewerOverlay(entry, {
       history: app.toolHistory,
-      maxBodyRows,
+      maxBodyRows: () => computeToolViewerBodyRows(app.renderer.terminal.rows || 30),
       onCopy: (content) => app.yank(content),
     })
   )

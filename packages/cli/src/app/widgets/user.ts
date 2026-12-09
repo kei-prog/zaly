@@ -41,9 +41,11 @@ export const userMessage = widget(
       { initialValue: justText(unwrap(message).content) }
     )
 
-    return bubble(
+    const ret = bubble(
       { childrenBox: children, pending: props.pending, style: "user" },
       isMd ? markdown(formatted, { cwd: props.cwd }) : text(formatted)
     )
+    ret.state.mark = "user"
+    return ret
   }
 )

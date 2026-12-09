@@ -550,6 +550,16 @@ export function appActions({ app }: { app: App }) {
       fn: () => app.renderer.stream.scrollDown(),
       keys: ["pagedown", "ctrl-d"],
     },
+    "app.scroll-next-user": {
+      desc: "Jump to the next user input at the top of the viewport.",
+      fn: () => app.renderer.stream.scrollMark("user", "next"),
+      keys: ["alt-d"],
+    },
+    "app.scroll-prev-user": {
+      desc: "Jump to the previous user input at the top of the viewport.",
+      fn: () => app.renderer.stream.scrollMark("user", "prev"),
+      keys: ["alt-u"],
+    },
     "app.scroll-top": {
       cmd: "scroll-top",
       desc: "Scroll to the top of the message history.",

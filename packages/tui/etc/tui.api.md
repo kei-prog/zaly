@@ -32,6 +32,7 @@ export type ActionCtx<T extends ArgsOpts = ArgsOpts, N = void> = {
     readonly target?: Node;
     readonly source: "key" | "programmatic" | (string & {});
     readonly key?: RoutedKey;
+    rawArgs?: string;
     args?: ArgsResult<T>;
 } & (N extends Node ? {
     readonly node: N;
@@ -884,6 +885,7 @@ export class Stream extends Surface<StreamEvents> {
     emitScroll(): void;
     // (undocumented)
     fromScreen(point: Point): Point | undefined;
+    getMarks(mark: string): number[];
     // (undocumented)
     getRow(row: number): string | undefined;
     get liveHeight(): number;
@@ -908,6 +910,8 @@ export class Stream extends Surface<StreamEvents> {
     scrollBottom(): Promise<void>;
     // (undocumented)
     scrollDown(lines?: number): Promise<void>;
+    scrollMark(mark: string, direction: "prev" | "next"): Promise<boolean>;
+    scrollTo(row: number): Promise<void>;
     // (undocumented)
     scrollTop(): Promise<void>;
     // (undocumented)

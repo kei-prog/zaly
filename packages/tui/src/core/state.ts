@@ -15,6 +15,8 @@ import type { Reactive } from "./reactive.ts"
 interface BaseState extends FlexState, LayoutState {
   /** Sticky nodes stay at the bottom of the stream and don't scroll up with the rest of the content. */
   sticky?: boolean
+  /** Optional scroll anchor tag for jumping to this node in `Stream` (e.g. `"user"`). */
+  mark?: string
 }
 
 export type State<T extends object = object> = T & BaseState

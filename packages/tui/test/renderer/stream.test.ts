@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "vitest"
 import { createAsync, memo } from "../../src/core/reactive.ts"
 import { Renderer } from "../../src/renderer/renderer.ts"
+import { box } from "../../src/widgets/box.ts"
 import { text } from "../../src/widgets/text.ts"
 import { MockReader, MockWriter } from "./mock.ts"
 
@@ -255,5 +256,136 @@ describe("Stream — async rendering", () => {
     resolveB("B:DONE")
     await drain()
     expect(stdout.all).toContain(">B:DONE<")
+  })
+})
+
+describe("Stream.scrollMark — jumping to marked nodes", () => {
+  function marked(label: string, padTop = 0) {
+    return () => {
+      const node = padTop > 0 ? box({ padding: [padTop, 0, 0, 0] }, text(label)) : text(label)
+      node.state.mark = "user"
+      return node
+    }
+  }
+
+  test("tracks committed and uncommitted marks, skipping leading blank padding rows", async () => {
+    const { stream } = mount(30, 5)
+    stream.append(marked("USER-1", 1))
+    stream.append(() => text("a1\na2\na3\na4\na5\na6"))
+    stream.append(marked("USER-2", 1))
+    stream.append(() => text("b1\nb2\nb3\nb4\nb5\nb6"))
+    stream.append(marked("USER-3", 1))
+    stream.append(() => text("c1\nc2\nc3\nc4\nc5\nc6"))
+    await stream.render()
+
+    const marks = stream.getMarks("user")
+    expect(marks).toHaveLength(3)
+    expect(stream.getRow(marks[0])?.trim()).toBe("USER-1")
+    expect(stream.getRow(marks[1])?.trim()).toBe("USER-2")
+    expect(stream.getRow(marks[2])?.trim()).toBe("USER-3")
+  })
+
+  test("scrollMark prev/next aligns each mark at row 1 and next returns to bottom", async () => {
+    const { stream } = mount(30, 5)
+    stream.append(marked("USER-1", 1))
+    stream.append(() => text("a1\na2\na3\na4\na5\na6"))
+    stream.append(marked("USER-2", 1))
+    stream.append(() => text("b1\nb2\nb3\nb4\nb5\nb6"))
+    stream.append(marked("USER-3", 1))
+    stream.append(() => text("c1\nc2\nc3\nc4\nc5\nc6"))
+    await stream.render()
+
+    expect(await stream.scrollMark("user", "prev")).toBe(true)
+    await stream.render()
+    expect(stream.rows[0]?.trim()).toBe("USER-3")
+
+    expect(await stream.scrollMark("user", "prev")).toBe(true)
+    await stream.render()
+    expect(stream.rows[0]?.trim()).toBe("USER-2")
+
+    expect(await stream.scrollMark("user", "prev")).toBe(true)
+    await stream.render()
+    expect(stream.rows[0]?.trim()).toBe("USER-1")
+
+    // No earlier mark
+    expect(await stream.scrollMark("user", "prev")).toBe(false)
+
+    // Forward through marks, then back to live bottom
+    expect(await stream.scrollMark("user", "next")).toBe(true)
+    await stream.render()
+    expect(stream.rows[0]?.trim()).toBe("USER-2")
+
+    expect(await stream.scrollMark("user", "next")).toBe(true)
+    await stream.render()
+    expect(stream.rows[0]?.trim()).toBe("USER-3")
+
+    expect(await stream.scrollMark("user", "next")).toBe(true)
+    await stream.render()
+    expect(stream.rows.at(-1)?.trim()).toBe("c6")
+
+    // Already at live bottom
+    expect(await stream.scrollMark("user", "next")).toBe(false)
+  })
+
+  test("rapid consecutive scrollMark prev calls advance past in-flight animation target", async () => {
+    const { stream } = mount(30, 5)
+    stream.append(marked("USER-1"))
+    stream.append(() => text("a1\na2\na3\na4\na5\na6\na7\na8"))
+    stream.append(marked("USER-2"))
+    stream.append(() => text("b1\nb2\nb3\nb4\nb5\nb6\nb7\nb8"))
+    stream.append(marked("USER-3"))
+    stream.append(() => text("c1\nc2\nc3\nc4\nc5\nc6\nc7\nc8"))
+    await stream.render()
+
+    // Trigger twice without awaiting the first animation
+    const p1 = stream.scrollMark("user", "prev")
+    const p2 = stream.scrollMark("user", "prev")
+    await Promise.all([p1, p2])
+    await stream.render()
+    expect(stream.rows[0]?.trim()).toBe("USER-2")
+  })
+
+  test("keeps mark order accurate when sticky tail nodes reorder during replay", async () => {
+    const { stream } = mount(30, 5)
+    const stickyUser = text("USER-TAIL")
+    stickyUser.state.mark = "user"
+    stickyUser.state.sticky = true
+    stream.append(() => stickyUser)
+    stream.append(() => {
+      const reply = text("t1\nt2\nt3\nt4\nt5\nt6")
+      reply.state.sticky = true
+      return reply
+    })
+    await stream.render()
+
+    // Older history appended afterwards (mirroring replay.ts)
+    stream.append(marked("USER-OLD"))
+    stream.append(() => text("o1\no2\no3\no4\no5\no6"))
+    await stream.render()
+
+    stickyUser.state.sticky = false
+    await stream.render()
+
+    const marks = stream.getMarks("user")
+    expect(marks).toHaveLength(2)
+    expect(marks[0]).toBeLessThan(marks[1])
+    expect(stream.getRow(marks[0])?.trim()).toBe("USER-OLD")
+    expect(stream.getRow(marks[1])?.trim()).toBe("USER-TAIL")
+  })
+
+  test("clears and rebuilds marks properly on reset", async () => {
+    const { stream } = mount(30, 5)
+    stream.append(marked("USER-1"))
+    stream.append(() => text("a1\na2\na3\na4\na5\na6"))
+    await stream.render()
+    expect(stream.getMarks("user")).toHaveLength(1)
+
+    stream.reset({ keepNodes: true })
+    await stream.render()
+    // Committed nodes were dropped before reset, so marks reflect remaining live nodes only
+    expect(stream.getMarks("user").every((r) => stream.getRow(r)?.trim() === "USER-1")).toBe(true)
+
+    stream.reset()
+    expect(stream.getMarks("user")).toEqual([])
   })
 })

@@ -68,6 +68,7 @@ export function messageWidgets(
               ? (m.role as BubbleStyle)
               : "default",
             factory: custom,
+            mark: m.role === "user" ? "user" : undefined,
             pending,
             props,
           }),
@@ -157,10 +158,11 @@ function customWidget<T extends StreamWidget>(opts: {
   props: PropsOf<T>
   pending?: Accessor<boolean>
   defaultBubbleStyle?: BubbleStyle
+  mark?: string
 }) {
   const style = opts.factory.bubble ?? opts.defaultBubbleStyle
-  return () =>
-    bubble(
+  return () => {
+    const ret = bubble(
       {
         pending: opts.pending,
         style: memo(() => {
@@ -170,4 +172,7 @@ function customWidget<T extends StreamWidget>(opts: {
       },
       widget(opts.factory)(opts.props)
     )
+    if (opts.mark) ret.state.mark = opts.mark
+    return ret
+  }
 }

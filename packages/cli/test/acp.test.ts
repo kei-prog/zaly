@@ -1,4 +1,5 @@
 import type { Node } from "@zaly/tui"
+import type { ArgsDef } from "citty"
 import type { AcpRequestPermissionParams } from "../src/acp/types.ts"
 import type { App } from "../src/app/app.ts"
 import type { AppState } from "../src/types.ts"
@@ -7,6 +8,7 @@ import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx, createStore } from "@zaly/tui"
+import { parseArgs } from "citty"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import { tmpdir } from "node:os"
@@ -25,7 +27,9 @@ import { isQuotaErrorText } from "../src/acp/state-file.ts"
 import { allowAcp } from "../src/app/permissions.ts"
 import { attachStream } from "../src/app/stream.ts"
 import { footer } from "../src/app/widgets/footer.ts"
+import { mainCommand } from "../src/cli.ts"
 import { CliContext } from "../src/core/ctx.ts"
+import { shouldResumeLatest } from "../src/core/session.ts"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -1123,7 +1127,7 @@ rl.on("line", (line) => {
   expect(rendered).toContain("hello again")
   expect(rendered).toContain("welcome back")
 
-  // 2. resumeLatest=false (--new) starts a fresh session even when workspace sessions exist
+  // 2. resumeLatest=false (default) starts a fresh session even when workspace sessions exist
   const fresh = await AcpBackend.connect({
     agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
     cwd: dir,
@@ -1160,4 +1164,15 @@ rl.on("line", (line) => {
   expect(fallback.sessionId).toBe("sess-new-1")
   expect(fallback.sessionTitle).toBeUndefined()
   expect(resets).toBe(1)
+})
+
+test("startup session defaults to fresh and only resumes latest with --resume/-r", () => {
+  const cmd = mainCommand()
+  const argsDef = cmd.args as ArgsDef
+
+  expect(shouldResumeLatest(parseArgs([], argsDef))).toBe(false)
+  expect(shouldResumeLatest(parseArgs(["--resume"], argsDef))).toBe(true)
+  expect(shouldResumeLatest(parseArgs(["-r"], argsDef))).toBe(true)
+  expect(shouldResumeLatest(parseArgs(["--resume", "--new"], argsDef))).toBe(false)
+  expect(shouldResumeLatest(parseArgs(["--resume", "--session", "sess-1"], argsDef))).toBe(false)
 })

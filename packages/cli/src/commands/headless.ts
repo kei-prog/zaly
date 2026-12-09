@@ -5,6 +5,7 @@ import { Skills } from "@zaly/agent"
 import { justText } from "@zaly/ai"
 import { hasColors } from "@zaly/shared/env"
 import { loadAgent } from "../core/agent.ts"
+import { shouldResumeLatest } from "../core/session.ts"
 
 export async function readPrompt(
   ctx: CliContext,
@@ -48,9 +49,9 @@ export async function run(ctx: CliContext): Promise<void> {
     return
   }
 
-  if (ctx.flags.session !== undefined)
+  if (ctx.flags.session !== undefined || ctx.flags.resume === true)
     throw new Error(
-      "Non-interactive mode starts a fresh session and cannot be used with --session."
+      "Non-interactive mode starts a fresh session and cannot be used with --session or --resume."
     )
 
   await ctx.plugins.load()
@@ -132,6 +133,7 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
         : { outcome: { outcome: "cancelled" } }
     },
     reasoning: ctx.flags.reasoning,
+    resumeLatest: shouldResumeLatest(ctx.flags),
     sessionId: ctx.flags.new ? undefined : ctx.flags.session,
     tools: ctx.effectiveAgentTools,
     version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",

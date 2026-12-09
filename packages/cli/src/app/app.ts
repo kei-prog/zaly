@@ -12,6 +12,7 @@ import { Notifier } from "@zaly/tui/services/notifier"
 import { Picker } from "@zaly/tui/services/picker"
 import { Prompt } from "@zaly/tui/services/prompt"
 import { agentState, loadAgent } from "../core/agent.ts"
+import { shouldResumeLatest } from "../core/session.ts"
 import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
@@ -444,7 +445,7 @@ export class App {
       model: this.ctx.flags.model,
       onPermission: (req) => allowAcp(req, this),
       reasoning: this.ctx.flags.reasoning,
-      resumeLatest: !this.ctx.flags.new && !this.ctx.flags.session,
+      resumeLatest: shouldResumeLatest(this.ctx.flags),
       sessionId: this.ctx.flags.new ? undefined : this.ctx.flags.session,
       stateFile: true,
       tools: this.ctx.effectiveAgentTools,

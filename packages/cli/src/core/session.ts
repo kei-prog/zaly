@@ -5,10 +5,14 @@ import type { CliContext } from "./ctx.ts"
 import { loadSession, resumeSession, Session } from "@zaly/agent/session"
 import { normPath, safeStatAsync } from "@zaly/shared"
 
-export async function bootstrapSession(flags: Flags): Promise<Session> {
-  const filter = flags.session ?? normPath()
+export function shouldResumeLatest(flags: Flags): boolean {
+  return flags.resume === true && !flags.new && !flags.session
+}
 
-  if (flags.new) return await loadSession()
+export async function bootstrapSession(flags: Flags): Promise<Session> {
+  if (flags.new || (!flags.session && !flags.resume)) return await loadSession()
+
+  const filter = flags.session ?? normPath()
 
   const s = flags.session ? await safeStatAsync(flags.session) : undefined
 

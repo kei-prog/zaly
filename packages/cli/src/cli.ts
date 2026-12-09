@@ -119,7 +119,12 @@ export function mainCommand(cli = new Cli()) {
       new: {
         alias: ["n"],
         type: "boolean",
-        description: "Start a new session instead of resuming the most recent one",
+        description: "Start a new session (default; overrides `--resume` and `--session`)",
+      },
+      resume: {
+        alias: ["r"],
+        type: "boolean",
+        description: "Resume the most recent session for this workspace",
       },
       session: {
         type: "string",

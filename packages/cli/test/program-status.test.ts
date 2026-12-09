@@ -5,8 +5,10 @@ import { createStore, signal } from "@zaly/tui"
 import { describe, expect, test } from "vitest"
 import {
   attachProgramStatus,
+  formatOsc2Title,
   formatOsc7501,
   isOsc7501Enabled,
+  isPlaceholderRexWindowLabel,
   previewStatusLine,
 } from "../src/app/program-status.ts"
 
@@ -109,56 +111,106 @@ describe("attachProgramStatus", () => {
     state.status = "ready"
     expect(writes).toHaveLength(1)
 
-    // User submits a prompt -> working.
+    // User submits a prompt -> working (also emits OSC 2 terminal title for sessionTitle).
     state.sessionTitle = "Omarex Zaly Integration"
     state.status = "streaming"
     state.busy = true
     state.loading = true
-    expect(writes).toHaveLength(2)
-    const working = parseOsc7501(writes[1]!)
+    expect(writes).toHaveLength(3)
+    expect(writes[1]).toBe("\x1b]2;Omarex Zaly Integration\x1b\\")
+    const working = parseOsc7501(writes[2]!)
     expect(working.state).toBe("working")
     expect(working.app).toBe("zaly")
     expect(decodeB64(working.msg!)).toBe("Omarex Zaly Integration")
 
     // Permission dialog opens -> blocked.
     blocked.set({ kind: "permission", msg: "Run bash: ls" })
-    expect(writes).toHaveLength(3)
-    const perm = parseOsc7501(writes[2]!)
+    expect(writes).toHaveLength(4)
+    const perm = parseOsc7501(writes[3]!)
     expect(perm.state).toBe("blocked")
     expect(perm.kind).toBe("permission")
     expect(decodeB64(perm.msg!)).toBe("Run bash: ls")
 
     // Permission resolved while still running -> back to working.
     blocked.set(undefined)
-    expect(writes).toHaveLength(4)
-    expect(parseOsc7501(writes[3]!).state).toBe("working")
+    expect(writes).toHaveLength(5)
+    expect(parseOsc7501(writes[4]!).state).toBe("working")
 
     // Turn finishes -> done with first line of reply.
     state.lastReplyText = "完了しました！\n詳細は以下です。"
     state.busy = false
     state.loading = false
     state.status = "ready"
-    expect(writes).toHaveLength(5)
-    const done = parseOsc7501(writes[4]!)
+    expect(writes).toHaveLength(6)
+    const done = parseOsc7501(writes[5]!)
     expect(done.state).toBe("done")
     expect(decodeB64(done.msg!)).toBe("完了しました！")
 
     // Error state -> error with message.
     state.lastError = "Quota exceeded"
     state.status = "error"
-    expect(writes).toHaveLength(6)
-    const err = parseOsc7501(writes[5]!)
+    expect(writes).toHaveLength(7)
+    const err = parseOsc7501(writes[6]!)
     expect(err.state).toBe("error")
     expect(decodeB64(err.msg!)).toBe("Quota exceeded")
 
     // Dispose clears the status record.
     handle.dispose()
-    expect(writes).toHaveLength(7)
-    expect(writes[6]).toBe("\x1b]7501;state=clear\x1b\\")
+    expect(writes).toHaveLength(8)
+    expect(writes[7]).toBe("\x1b]7501;state=clear\x1b\\")
 
     // Idempotent dispose does not emit again.
     handle.dispose()
-    expect(writes).toHaveLength(7)
+    expect(writes).toHaveLength(8)
+  })
+
+  test("renames default Rex window automatically without clobbering manual labels", async () => {
+    expect(isPlaceholderRexWindowLabel("Window 4fd5b7bb")).toBe(true)
+    expect(isPlaceholderRexWindowLabel("")).toBe(true)
+    expect(isPlaceholderRexWindowLabel("Rex作業自動化")).toBe(false)
+    expect(formatOsc2Title("Tab\nTitle")).toBe("\x1b]2;Tab\x1b\\")
+
+    let currentLabel = "Window 4fd5b7bb"
+    const calls: string[][] = []
+    const state = makeState({ busy: false, loading: false, status: "ready" })
+
+    const handle = attachProgramStatus({
+      env: { REX_BLOCK: "block:test" },
+      getBlocked: () => undefined,
+      rexRunner: async (args) => {
+        calls.push([...args])
+        if (args[1] === "inspect") return JSON.stringify({ label: currentLabel })
+        if (args[1] === "rename") {
+          currentLabel = args[2] ?? currentLabel
+          return ""
+        }
+        return undefined
+      },
+      state,
+      writer: { write: () => {} },
+    })
+
+    // First auto title renames placeholder Window label.
+    state.sessionTitle = "Omarex Zaly Support"
+    await Bun.sleep(20)
+    expect(currentLabel).toBe("Omarex Zaly Support")
+
+    // Updated session title renames previously auto-set label.
+    state.sessionTitle = "Omarex Tab Title Sync"
+    await Bun.sleep(20)
+    expect(currentLabel).toBe("Omarex Tab Title Sync")
+
+    // Manual rename by user is respected and never overwritten.
+    currentLabel = "手動で付けたタブ"
+    state.sessionTitle = "Another Generated Title"
+    await Bun.sleep(20)
+    expect(currentLabel).toBe("手動で付けたタブ")
+    expect(calls.filter((c) => c[1] === "rename")).toEqual([
+      ["window", "rename", "Omarex Zaly Support"],
+      ["window", "rename", "Omarex Tab Title Sync"],
+    ])
+
+    handle.dispose()
   })
 
   test("does not emit anything when ZALY_OSC7501=off", () => {

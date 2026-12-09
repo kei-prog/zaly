@@ -1,4 +1,4 @@
-import type { AgentContextEvents, AgentEvents } from "@zaly/agent"
+import type { AgentContextEvents, AgentEvents, TasksEvents } from "@zaly/agent"
 import type { Session, SessionEvents } from "@zaly/agent/session"
 import type {
   EmitArgs,
@@ -29,7 +29,7 @@ type Payload<M extends EventMap, E extends EventType<M>, O> = O extends {
   ? T
   : M[E]
 
-type Source = "agent" | "context" | "session" | "custom"
+type Source = "agent" | "context" | "session" | "tasks" | "custom"
 
 type EventDefinition<P extends object> = {
   source: Source
@@ -60,19 +60,44 @@ function eventSource<M extends EventMap>(source: Source) {
 const agentEvent = eventSource<AgentEvents>("agent")
 const contextEvent = eventSource<AgentContextEvents>("context")
 const sessionEvent = eventSource<SessionEvents>("session")
+const taskEvent = eventSource<TasksEvents>("tasks")
 
 const events = {
   "agent:context": agentEvent("context", { mutable: true }),
+  "agent:cwd": contextEvent("cwd"),
+  "agent:end": agentEvent("stop"),
+  "agent:init": agentEvent("init", { event: () => ({}) }),
+  "agent:message-end": agentEvent("message-end", { mutable: true }),
+  "agent:message-start": agentEvent("message-start", {
+    event: (data: AgentEvents["message-start"]) => ({ message: structuredClone(data.message) }),
+  }),
+  "agent:message-update": agentEvent("message-update", {
+    event: (data: AgentEvents["message-update"]) => ({ message: structuredClone(data.message) }),
+  }),
+  "agent:model": contextEvent("model"),
+  "agent:reasoning": contextEvent("reasoning"),
   "agent:start": agentEvent("start", { event: () => ({}) }),
   "agent:status": agentEvent("status"),
   "agent:step-end": agentEvent("step-end"),
   "agent:step-start": agentEvent("step-start"),
-  "agent:stop": agentEvent("stop"),
+  "agent:task-end": taskEvent("task-settled", {
+    event: (data: TasksEvents["task-settled"]) => ({ task: structuredClone(data.task) }),
+  }),
+  "agent:task-start": taskEvent("task-start", {
+    event: (data: TasksEvents["task-start"]) => ({ task: structuredClone(data.task) }),
+  }),
+  "agent:task-update": taskEvent("task-progress", {
+    event: (data: TasksEvents["task-progress"]) => ({ task: structuredClone(data.task) }),
+  }),
+  "agent:tool-call": agentEvent("tool-call", {
+    abortOnError: true,
+    abortable: true,
+    desc: "Tool call",
+    mutable: true,
+  }),
+  "agent:tool-result": agentEvent("tool-result-before", { mutable: true }),
   "agent:turn-end": agentEvent("turn-end"),
   "agent:turn-start": agentEvent("turn-start"),
-  cwd: contextEvent("cwd"),
-  model: contextEvent("model"),
-  reasoning: contextEvent("reasoning"),
   session: contextEvent("session"),
   "session:compact": sessionEvent("compact"),
   "session:navigate": sessionEvent("navigate"),
@@ -84,13 +109,6 @@ const events = {
     desc: "Switch session",
     mutable: true,
   }),
-  "tool:call": agentEvent("tool-call", {
-    abortOnError: true,
-    abortable: true,
-    desc: "Tool call",
-    mutable: true,
-  }),
-  "tool:result": agentEvent("tool-result-before", { mutable: true }),
 }
 
 type CustomEvents = { custom: { name: `custom:${string}`; data: unknown } }
@@ -152,6 +170,7 @@ export class EventsApi {
     this.#plugin = plugin
     this.#emitter.onEmitError = (error) => plugin.logger.error("Error in event listener:", error)
     this.#attach(plugin.ctx.agent, "agent")
+    this.#attach(plugin.ctx.agent.tasks, "tasks")
     this.#attach(plugin.ctx, "context")
     this.#attachSession()
     this.#attach(custom, "custom")

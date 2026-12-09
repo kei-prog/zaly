@@ -25,7 +25,7 @@ type Slots = {
 
 export type AgentContextEvents = {
   model: { model?: Model; prev?: Model }
-  reasoning: { effort: ReasoningEffort; prev?: ReasoningEffort }
+  reasoning: { reasoning: ReasoningEffort; prev?: ReasoningEffort }
   "switch-session": { session: Session; prev?: Session; head?: string }
   session: { session: Session; prev?: Session }
   cwd: { cwd: string; prev?: string }
@@ -57,9 +57,9 @@ export class AgentContext extends Emitter<AgentContextEvents> {
       if (!this.#session.started) return
       if (model) await this.session.update({ modelId: model.id })
     })
-      .on("reasoning", async ({ effort }) => {
+      .on("reasoning", async ({ reasoning }) => {
         if (!this.#session.started) return
-        await this.session.update({ reasoning: effort })
+        await this.session.update({ reasoning })
       })
       .on("cwd", ({ cwd }) => {
         if (!this.#session.started) return
@@ -68,7 +68,7 @@ export class AgentContext extends Emitter<AgentContextEvents> {
       })
   }
 
-  private async start() {
+  private async init() {
     const [_masker, notifier] = await Promise.all([this.masker(), this.notifier()])
 
     if (!this.model) throw new Error("model is required to start agent session")
@@ -87,9 +87,9 @@ export class AgentContext extends Emitter<AgentContextEvents> {
   attach(agent: Agent) {
     if (this.#agent === agent) return
     if (this.#agent) throw new Error("agent already attached to context")
-    if (agent.started) throw new Error("cannot attach agent that has already started")
+    if (agent.initialized) throw new Error("cannot attach agent that has already initialized")
     this.#agent = agent
-    agent.once("start", () => this.start())
+    agent.once("init", () => this.init())
   }
 
   invalidate(key: keyof Slots): void {
@@ -138,8 +138,8 @@ export class AgentContext extends Emitter<AgentContextEvents> {
     if (r === this.#reasoning) return
     const prev = this.reasoning
     this.#reasoning = r
-    const effort = this.reasoning
-    if (effort !== prev) void this.emit("reasoning", { effort, prev })
+    const reasoning = this.reasoning
+    if (reasoning !== prev) void this.emit("reasoning", { prev, reasoning })
   }
 
   get session(): Session {
@@ -154,6 +154,7 @@ export class AgentContext extends Emitter<AgentContextEvents> {
     const prev = this.#session
     s = change.session
     if (change.head) await s.checkout(change.head)
+    if (prev !== s) await prev.close()
     this.#session = s
     const modelId = s.settings.modelId
     if (modelId && modelId !== this.model?.id) {
@@ -166,7 +167,7 @@ export class AgentContext extends Emitter<AgentContextEvents> {
     }
     this.reasoning = s.settings.reasoning ?? this.reasoning
     await this.emit("session", { prev, session: s })
-    if (this.#agent?.started)
+    if (this.#agent?.initialized)
       await s.start({
         cwd: this.cwd,
         modelId: this.model?.id,
@@ -186,7 +187,7 @@ export class AgentContext extends Emitter<AgentContextEvents> {
     this.#model = m
     void this.emit("model", { model: m, prev })
     if (this.reasoning !== reasoning)
-      void this.emit("reasoning", { effort: this.reasoning, prev: reasoning })
+      void this.emit("reasoning", { prev: reasoning, reasoning: this.reasoning })
   }
 
   async tools(): Promise<Tool[]> {

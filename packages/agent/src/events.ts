@@ -31,17 +31,28 @@ export type AgentStop = {
   error?: Error // present when kind is aborted/error
 }
 
-/** Events emitted by an `Agent` as the loop runs. Listeners fire
- *  synchronously; a throw inside a listener is caught and routed to
- *  `onEmitError` so the loop keeps running.
+/** Events emitted by an `Agent`. Initialization, run/turn/step boundaries, and
+ *  message-start/end await listeners in order. Status/stream/update notifications
+ *  do not apply backpressure. Listener errors go to `onEmitError` so the loop keeps running.
  *
  *  Conversation-shape events (new message committed, head moved, …)
  *  live on the `Session`, not here — subscribe via `agent.session.on(…)`. */
 export type AgentEvents = {
   status: { status: AgentStatus }
+  /** Once per Agent instance, before run startup. */
+  init: {}
+  /** Once per run, before the first turn. */
   start: {}
   dispose: {}
   "stream-event": { event: StreamEvent }
+  /** Awaited before processing queued messages, tool-result batches, or provider responses.
+   * Queued/tool messages are complete; generated assistant messages start with empty content. */
+  "message-start": { message: Readonly<Message>; signal?: AbortSignal }
+  /** Detached assembled provider-response snapshots; async observers finish before message-end. */
+  "message-update": { message: Readonly<Message>; signal?: AbortSignal }
+  /** Awaited, mutable same-role finalization before persistence. Queued messages and
+   * tool-result batches finalize in add; provider responses finalize inside collect. */
+  "message-end": { message: Message; signal?: AbortSignal }
   /** Awaited before persistence. Params are validated/defaulted; mutations are revalidated. */
   "tool-call": {
     readonly id: string
@@ -50,13 +61,20 @@ export type AgentEvents = {
     reason?: string
   }
   "tool-calls": { calls: ToolCallPart[] }
-  /** Awaited before the renderer notification and persistence. Not abortable. */
-  "tool-result-before": { call: ToolCallPart; result: ToolResult }
+  /** Awaited for every model-facing delivery, including polling and background completion.
+   * call identifies the originating tool; requester identifies a forwarding task_poll call. */
+  "tool-result-before": { call: ToolCallPart; requester?: ToolCallPart; result: ToolResult }
   "tool-result": { call: ToolCallPart; result: ToolResult }
   "step-start": { step: number }
   "step-end": { step: number; outcome: StepKind }
   "turn-start": { turn: number }
-  "turn-end": { turn: number; outcome: AgentStopKind; reason?: string }
+  "turn-end": {
+    turn: number
+    outcome: AgentStopKind
+    reason?: string
+    /** Live queue-based continuation decision; passive notifications do not count. */
+    readonly continue: boolean
+  }
   stop: AgentStop & {
     usage: TokenCount
     status: AgentStatus
@@ -67,6 +85,7 @@ export type AgentEvents = {
     prompt: string[]
     tools: Tool[]
     messages: Message[]
+    signal: AbortSignal
   }
   pending: { messages: Message[] }
 }

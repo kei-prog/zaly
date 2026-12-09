@@ -1,11 +1,12 @@
 import type { SandboxViolationEvent } from "@anthropic-ai/sandbox-runtime"
-import type { MetaPart, Streamable, TextPart, ToolContext, ToolResult } from "@zaly/ai"
+import type { MetaPart, TextPart, ToolContext } from "@zaly/ai"
 import type { Spawn } from "@zaly/shared/process"
 
 import { defineTool } from "@zaly/ai"
 import { normPath, randomHash } from "@zaly/shared"
-import { bash, bufferedTailStream, TextStream } from "@zaly/shared/process"
+import { bash, bufferedTailStream, ProxyStream, TextStream } from "@zaly/shared/process"
 import { cleanTextTui, countNewlines } from "@zaly/shared/text"
+import { throttle } from "@zaly/shared/throttle"
 import { tmpdir } from "node:os"
 import { join } from "pathe"
 import { Type } from "typebox"
@@ -14,6 +15,11 @@ import { truncate } from "../utils/truncate.ts"
 
 export type BashTool = typeof bashTool
 export type BashToolMeta = {
+  durationMs?: number
+  status?: "exited" | "running"
+  code?: number
+  killReason?: string
+  truncated?: { fullOutputPath: string; totalLines: number }
   possibleViolations?: boolean
   violations?: SandboxViolationEvent[]
 }
@@ -23,19 +29,10 @@ export type BashToolMeta = {
  *
  * Lifecycle is fully owned by the Tasks harness:
  *
- *  - The tool returns a `Streamable` immediately. Tasks races its `done`
- *    against a grace window. Sub-grace commands appear synchronous to the
- *    model; longer ones promote to a background task and the model gets
- *    a partial snapshot now plus a system-message completion later.
- *  - There's no blocking wait: a backgrounded command's result arrives
- *    automatically as a `task-done` system message. `task_poll` peeks at
- *    incremental output, `task_stop` aborts, and `wakeup` covers
- *    poll-cadence re-checks. (No more bash_wait / bash_kill — the generic
- *    surface covers it.)
- *  - `timeout` is now a real kill deadline. The Spawn aborts itself when
- *    it elapses; the streamable's `done` resolves with `killReason: "timeout"`
- *    in the snapshot. Defaults to 10 minutes (long enough for builds, tests,
- *    installs); pass shorter for tighter deadlines.
+ *  - `call()` resolves only after execution and log flushing finish.
+ *  - Bounded replacement snapshots go through `ctx.update`; Tasks owns
+ *    the grace window, backgrounding, polling, and completion messages.
+ *  - `timeout` is a real kill deadline (default: ten minutes).
  *
  * Output truncation — large outputs are summarised inline as head + tail
  * (split from `limit`). Only when truncation actually fires does
@@ -45,7 +42,7 @@ export type BashToolMeta = {
  * the surfaced log to inspect the full bytes.
  *
  * Cancellation — `ctx.signal` (agent abort) propagates to the spawn.
- * `task_stop(id)` calls the streamable's `abort()`, which aborts the spawn.
+ * `task_stop(id)` aborts the task's signal, which aborts the spawn.
  */
 const DEFAULT_TIMEOUT_MS = 600_000 // 10 min — real kill deadline
 const DEFAULT_MAX_BUFFER = 5 * 1024 * 1024 // 5 MB
@@ -94,14 +91,36 @@ export const bashTool = defineTool({
     ),
   }),
 
-  async call(args, ctx: ToolContext<BashToolMeta>): Promise<Streamable> {
+  async call(
+    args,
+    ctx: ToolContext
+  ): Promise<{ content: (MetaPart | TextPart)[]; meta: BashToolMeta }> {
     const cwd = normPath(ctx.cwd)
     const timeout = args.timeout
     const startedAt = Date.now()
 
     // Buffer in memory; only flip to disk if a snapshot reports the
     // output exceeded the inline cap.
-    const { stream, startTailing } = bufferedTailStream(new TextStream())
+    // The stream may receive data before spawn() resolves.
+    // oxlint-disable-next-line prefer-const
+    let proc: Spawn<string, string> | undefined
+    let live = true
+    const publish = throttle(() => {
+      if (live && proc && !proc.done)
+        ctx.update?.(
+          snapshot({
+            cursor,
+            logPath,
+            maxLines: args.limit ?? 200,
+            proc,
+            startedAt,
+            violations: sandbox.violations,
+          })
+        )
+    }, 100)
+    const { stream, startTailing } = bufferedTailStream(
+      new ProxyStream(new TextStream(), { add: () => publish() })
+    )
     const logState: { path?: string } = {}
     const logPath = (): string => {
       if (!logState.path) {
@@ -122,7 +141,8 @@ export const bashTool = defineTool({
       logger: ctx.agent?.ctx.opts.logger?.child("sandbox"),
       policy,
     })
-    const proc = await sandbox.spawn({
+    const cursor = { combined: 0 }
+    proc = await sandbox.spawn({
       bash: shell,
       cwd,
       env: ctx.env,
@@ -132,43 +152,43 @@ export const bashTool = defineTool({
       stdout: stream,
       timeout,
     })
-    let reported = false
-
-    const cursor = { combined: 0 }
-
-    return {
-      abort: () => {
-        if (!proc.done) proc.abort({ delay: 5000 })
-      },
-      done: sandbox.done,
-      // Non-consuming check used by heartbeats: is there incremental
-      // output the model hasn't seen since the last `poll()`? Lets the
-      // heartbeat flag this task with `*new*` without advancing the
-      // cursor (which would consume the bytes for any later poll).
-      hasNew: () => proc.stdout.length > cursor.combined,
-      poll: () => {
-        const result = snapshot({ cursor, logPath, maxLines: args.limit ?? 200, proc, startedAt })
-        const violations = sandbox.violations
-        if (!violations.length) return result
-        if (!reported && Array.isArray(result.content)) {
-          reported = true
-          const lines = violations.slice(0, 3).map(({ line }) => cleanTextTui(line))
-          if (violations.length > 3) lines.push(`+${violations.length - 3} more`)
-          result.content.push({
-            data: lines.join("\n"),
-            tag:
-              process.platform === "linux" ? "possible-sandbox-violations" : "sandbox-violations",
-            type: "meta",
-          })
-        }
-        return {
-          ...result,
-          meta: {
-            possibleViolations: process.platform === "linux",
-            violations: [...violations],
-          },
-        }
-      },
+    let delivered = 0
+    let deliveredViolations = 0
+    let finishedAt: number | undefined
+    ctx.onPoll?.(() => {
+      const end = proc.stdout.length
+      const result = snapshot({
+        cursor,
+        finishedAt,
+        logPath,
+        maxLines: args.limit ?? 200,
+        offset: delivered,
+        proc,
+        startedAt,
+        violations: sandbox.violations.slice(deliveredViolations),
+      })
+      delivered = end
+      deliveredViolations = sandbox.violations.length
+      return result
+    })
+    try {
+      publish()
+      await sandbox.done
+      finishedAt = Date.now()
+      live = false
+      const result = snapshot({
+        cursor,
+        finishedAt,
+        logPath,
+        maxLines: args.limit ?? 200,
+        proc,
+        startedAt,
+        violations: sandbox.violations,
+      })
+      return result
+    } finally {
+      live = false
+      await stream.close?.()
     }
   },
 })
@@ -184,38 +204,48 @@ interface SnapshotOpts {
   logPath: () => string
   cursor: { combined: number; truncated?: boolean; newlines?: number }
   maxLines: number
+  violations: readonly SandboxViolationEvent[]
+  /** Model delivery starts at the unread character offset; live snapshots omit it. */
+  offset?: number
+  finishedAt?: number
 }
 
-/** Build the current `ToolResult` snapshot for a running or exited bash
- *  command. Slices incremental output since the last poll, summarises
- *  it head+tail, and stamps a `<bash>` MetaPart with status info. */
+/** Build a bounded replacement snapshot; only newline counting advances a cursor. */
 function snapshot({
   proc,
   startedAt,
   logPath,
   cursor,
   maxLines,
-}: SnapshotOpts): ToolResult & { running: boolean } {
-  if (!cursor.truncated) {
-    const full = cleanTextTui(proc.stdout)
-    cursor.truncated = truncate(full, { maxLines, strategy: "head+tail" }).truncated
+  violations,
+  offset = 0,
+  finishedAt,
+}: SnapshotOpts): {
+  content: (MetaPart | TextPart)[]
+  meta: BashToolMeta
+} {
+  const stdout = proc.stdout
+  cursor.newlines = (cursor.newlines ?? 0) + countNewlines(stdout.slice(cursor.combined))
+  cursor.combined = stdout.length
+  const totalLines = cursor.newlines + (stdout.length > 0 && !stdout.endsWith("\n") ? 1 : 0)
+
+  // Keep formatting work bounded even when the captured log grows large.
+  const unread = stdout.slice(offset)
+  const clipped = unread.length > 100_000
+  const window = clipped
+    ? `${unread.slice(0, 50_000)}\n [ … omitted output; see full log]\n${unread.slice(-50_000)}`
+    : unread
+  const summary = truncate(cleanTextTui(window), { maxLines, strategy: "head+tail" })
+  if (clipped) {
+    summary.text = summary.text.replace(
+      / \[ … truncated \d+ lines\]/,
+      " [ … truncated output; see full log]"
+    )
   }
-  // Slice incremental combined output since the cursor and advance.
-  let text = proc.stdout.slice(cursor.combined)
-  cursor.combined += text.length // cursor is over bytes, not cleaned text
-
-  cursor.newlines = countNewlines(text) + (cursor.newlines ?? 0)
-
-  const totalLines =
-    cursor.newlines + (proc.stdout.length > 0 && !proc.stdout.endsWith("\n") ? 1 : 0)
-
-  // clean text, but keep styles. Styles are stripped in the provider
-  // content transform pipelines
-  text = cleanTextTui(text)
-
+  if (clipped || summary.truncated) cursor.truncated = true
   const status: "exited" | "running" = proc.done ? "exited" : "running"
-  const meta: Record<string, unknown> = {
-    durationMs: Date.now() - startedAt,
+  const meta: BashToolMeta = {
+    durationMs: (finishedAt ?? Date.now()) - startedAt,
     status,
   }
   if (status === "exited") {
@@ -223,7 +253,6 @@ function snapshot({
     if (proc.killReason) meta.killReason = proc.killReason
   }
 
-  const summary = truncate(text, { maxLines, strategy: "head+tail" })
   if (cursor.truncated) {
     const log = logPath()
     meta.truncated = {
@@ -234,10 +263,16 @@ function snapshot({
 
   const parts: (MetaPart | TextPart)[] = [{ data: meta, tag: "bash", type: "meta" }]
   if (summary.text !== "") parts.push({ text: summary.text, type: "text" })
-
-  return {
-    content: parts,
-    isError: false,
-    running: !proc.done,
+  if (violations.length) {
+    meta.possibleViolations = process.platform === "linux"
+    meta.violations = [...violations]
+    const lines = violations.slice(0, 3).map(({ line }) => cleanTextTui(line))
+    if (violations.length > 3) lines.push(`+${violations.length - 3} more`)
+    parts.push({
+      data: lines.join("\n"),
+      tag: meta.possibleViolations ? "possible-sandbox-violations" : "sandbox-violations",
+      type: "meta",
+    })
   }
+  return { content: parts, meta }
 }

@@ -7,6 +7,7 @@
 import { Action } from '@zaly/tui';
 import { Agent } from '@zaly/agent';
 import { AgentContext } from '@zaly/agent';
+import { AgentEvents } from '@zaly/agent';
 import { AgentStatus } from '@zaly/agent';
 import { AgentStop } from '@zaly/agent';
 import { AgentStopKind } from '@zaly/agent';
@@ -55,10 +56,9 @@ import { Session } from '@zaly/agent/session';
 import { SessionInfo } from '@zaly/agent/session';
 import { SessionListOpts } from '@zaly/agent/session';
 import { SessionNode } from '@zaly/agent/session';
-import { Static } from 'typebox/type';
-import { StaticOf } from '@zaly/ai';
 import { StepKind } from '@zaly/agent';
 import { TaskInfo } from '@zaly/agent';
+import { TasksEvents } from '@zaly/agent';
 import { Theme } from '@zaly/tui';
 import { ThemeCollection } from '@zaly/tui/themes';
 import { TObject } from 'typebox/type';
@@ -69,13 +69,57 @@ import { ToolCallPart } from '@zaly/ai';
 import { ToolCollection } from '@zaly/agent';
 import { ToolDef } from '@zaly/ai';
 import { ToolResult } from '@zaly/ai';
-import { TSchema } from 'typebox/type';
+import { ToolReturn } from '@zaly/ai';
 import { WidgetFactory } from '@zaly/tui/widgets/widget';
 
 // @public (undocumented)
 export type AbortableEventType = { [K in BuiltinEventType]: (typeof events)[K] extends {
         abortable: true;
     } ? K : never; }[BuiltinEventType];
+
+// @public (undocumented)
+export class AgentApi {
+    constructor(plugin: Plugin);
+    // (undocumented)
+    compact(): Promise<void>;
+    // (undocumented)
+    get contextSize(): number;
+    // (undocumented)
+    get cwd(): string;
+    // (undocumented)
+    get lastStop(): AgentStop | undefined;
+    // (undocumented)
+    get messages(): readonly Message[];
+    // (undocumented)
+    get model(): Model | undefined;
+    set model(model: Model | undefined);
+    // (undocumented)
+    notify(type: string, data: Content | Record<string, unknown>): void;
+    get queued(): number;
+    // (undocumented)
+    get reasoning(): ReasoningEffort;
+    set reasoning(r: ReasoningEffort);
+    // (undocumented)
+    send(content: Content | MessageInput | MessageInput[], opts?: {
+        mode?: SendMode;
+        run?: boolean;
+    }): void;
+    get signal(): AbortSignal | undefined;
+    // (undocumented)
+    get status(): AgentStatus | undefined;
+    // (undocumented)
+    stop(opts?: {
+        abort?: boolean;
+        reason?: string;
+    }): void;
+    // (undocumented)
+    get tools(): AnyTool[];
+    set tools(tools: AnyTool[]);
+    // (undocumented)
+    get usage(): TokenCount;
+    // (undocumented)
+    waitIdle(timeout?: number): Promise<AgentStatus>;
+}
 
 // @public (undocumented)
 export type ApiEvent<T extends ApiEventType = ApiEventType> = T extends ApiEventType ? {
@@ -172,7 +216,7 @@ export class ModelsApi {
     // (undocumented)
     load(opts: ModelOpts): Promise<Model>;
     // (undocumented)
-    register(provider: ModelProvider): void;
+    register(provider: ModelProvider): () => void;
 }
 
 // @public (undocumented)
@@ -183,7 +227,7 @@ export class Plugin {
     assertActive(): void;
     assertLoaded(): void;
     // (undocumented)
-    cleanup(fn: () => MaybePromise): void;
+    cleanup<T extends () => MaybePromise>(fn: T): T;
     // (undocumented)
     get config(): ConfigManager;
     // (undocumented)
@@ -234,6 +278,8 @@ export class PluginApi {
     // (undocumented)
     get state(): StateApi;
     // (undocumented)
+    get tasks(): TasksApi;
+    // (undocumented)
     get tools(): ToolsApi;
     // (undocumented)
     get ui(): UiApi;
@@ -280,6 +326,20 @@ export type PluginState = JsonObject;
 
 // @public (undocumented)
 export type PluginStateScope = "user" | "project" | "session";
+
+// @public (undocumented)
+export class PromptsApi implements Collection<AnyPrompt[], Prompt_2[], Prompt_2> {
+    constructor(plugin: Plugin);
+    // (undocumented)
+    get active(): string[];
+    set active(prompts: string[]);
+    // (undocumented)
+    list(): Prompt_2[];
+    // (undocumented)
+    register(def: Prompt_2): () => void;
+    // (undocumented)
+    render(prompts?: string[]): Promise<Prompt_2<string>[]>;
+}
 
 // @public (undocumented)
 export class SearchApi {
@@ -331,6 +391,14 @@ export type StreamWidget<T extends string = string, P extends Props = any> = Bas
     bubble?: BubbleStyle | ((props: P) => BubbleStyle | undefined);
 };
 
+// @public
+export class TasksApi {
+    constructor(plugin: Plugin);
+    abort(id: string, reason?: string): void;
+    get(id: string): Readonly<TaskInfo> | undefined;
+    list(): readonly Readonly<TaskInfo>[];
+}
+
 // @public (undocumented)
 export class ThemesApi {
     constructor(plugin: Plugin);
@@ -339,11 +407,8 @@ export class ThemesApi {
     // (undocumented)
     load(id: string): Promise<Theme>;
     // (undocumented)
-    register(theme: CustomTheme): void;
+    register(theme: CustomTheme): () => void;
 }
-
-// @public (undocumented)
-export function toLoader<T extends () => any>(value: T | Awaited<ReturnType<T>>): T;
 
 // @public (undocumented)
 export class ToolsApi {
@@ -353,7 +418,7 @@ export class ToolsApi {
     // (undocumented)
     load(tools?: AnyTool[]): Promise<Tool[]>;
     // (undocumented)
-    register<Params extends TObject, Result extends TSchema = TSchema, Meta extends object = object>(def: ToolDef<Params, Result, Meta>): Tool<Static<Params>, StaticOf<Result>, Meta>;
+    register<Params extends TObject, Result extends ToolReturn>(def: ToolDef<Params, Result>): () => void;
 }
 
 // @public (undocumented)

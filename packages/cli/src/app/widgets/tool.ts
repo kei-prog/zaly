@@ -1,4 +1,13 @@
-import type { MetaOf, ParamsOf, Tool, ToolCallPart, ToolResult } from "@zaly/ai"
+import type { TaskInfo, Tasks } from "@zaly/agent"
+import type {
+  MetaOf,
+  ParamsOf,
+  ResultOf,
+  Tool,
+  ToolCallPart,
+  ToolResult,
+  ToolReturn,
+} from "@zaly/ai"
 import type { Accessor, Reactive, Signal } from "@zaly/tui"
 import type { BubbleType } from "./bubble.ts"
 
@@ -13,11 +22,16 @@ import { widget } from "@zaly/tui/widgets/widget"
 import { bubble } from "./bubble.ts"
 import { toolRenderer } from "./tools/registry.ts"
 
+type ToolViewResult<T extends Tool> = ToolResult<ToolReturn<MetaOf<T>>> & {
+  result?: ResultOf<T>["result"]
+}
+
 export type ToolViewOpts<T extends Tool = Tool> = {
   call: ToolCallPart<T["name"], ParamsOf<T> | string>
   cwd: string
   hint?: number
-  result?: ToolResult<MetaOf<T>>
+  result?: ToolViewResult<T>
+  tasks?: Tasks
   /** Keeps the widget live/sticky; replay can hold already-completed calls. */
   pending?: Accessor<boolean>
   collapsed?: Reactive<boolean>
@@ -31,11 +45,14 @@ export class ToolView<T extends Tool = Tool> {
   readonly cwd: string
   readonly hint?: number
   #call: Signal<ToolCallPart<T["name"], ParamsOf<T> | string>>
-  #result: Signal<ToolResult<MetaOf<T>> | undefined>
+  #result: Signal<ToolViewResult<T> | undefined>
   #pending?: Accessor<boolean>
   #collapsed?: Reactive<boolean>
   #closed = signal(false)
   #stopParsing: () => void
+  #stopTask: () => void
+  #task = signal<TaskInfo | undefined>(undefined)
+  #liveResult = signal<ToolViewResult<T> | undefined>(undefined)
   #params: Signal<ToolViewParams<T>> = signal({})
   #args = memo(() => {
     const { description: desc, ...params } = this.#params.get()
@@ -50,6 +67,31 @@ export class ToolView<T extends Tool = Tool> {
     this.#result = signal(opts.result)
     this.#pending = opts.pending
     this.#collapsed = opts.collapsed
+    this.#stopTask = effect(() => {
+      const id = this.call.taskId
+      const tasks = opts.tasks
+      if (!id || !tasks) return
+      const controller = new AbortController()
+      const receive = (task?: TaskInfo) => {
+        this.#task.set(task)
+        if (task?.status === "running")
+          this.#liveResult.set(task.result as ToolViewResult<T> | undefined)
+      }
+      receive(tasks.get(id))
+      const watch = ({ task }: { task: TaskInfo }) => {
+        if (task.id === id) receive(task)
+      }
+      tasks.on("task-added", watch, { signal: controller.signal })
+      tasks.on("task-update", watch, { signal: controller.signal })
+      tasks.on(
+        "task-removed",
+        ({ task }) => {
+          if (task.id === id) receive()
+        },
+        { signal: controller.signal }
+      )
+      return () => controller.abort()
+    })
 
     const repair = throttle(() => {
       if (this.#closed.get()) return
@@ -80,11 +122,21 @@ export class ToolView<T extends Tool = Tool> {
     })
   }
 
-  /** Freeze the displayed state and ignore outstanding argument repairs. */
+  /** Finalize call/response state and ignore argument repairs; live task observation continues. */
   close(): void {
     if (this.#closed.get()) return
     this.#closed.set(true)
     this.#stopParsing()
+  }
+
+  dispose(): void {
+    this.close()
+    this.#stopTask()
+  }
+
+  /** A live task is optional; persisted task ids do not imply reattachment. */
+  get task(): TaskInfo | undefined {
+    return this.#task.get()
   }
 
   get params(): Partial<ParamsOf<T>> {
@@ -114,21 +166,38 @@ export class ToolView<T extends Tool = Tool> {
     this.#call.set(value)
   }
 
-  get result() {
-    return this.#result.get()
+  get result(): ToolViewResult<T> | undefined {
+    const response = this.#result.get()
+    const task = this.#task.get()
+    if (!task || task.status === "pending") return response
+    if (task.status === "done") {
+      // In-round final results must pass agent:tool-result before reaching the renderer.
+      if (response?.partial || (response && task.hasPoll)) return task.result as ToolViewResult<T>
+      return response ?? this.#liveResult.get()
+    }
+    return this.#liveResult.get() ?? response
   }
 
-  set result(value: ToolResult<MetaOf<T>> | undefined) {
+  set result(value: ToolViewResult<T> | undefined) {
     if (!this.#closed.get()) this.#result.set(value)
+  }
+
+  /** The original model-facing response, separate from the live display snapshot. */
+  get response(): ToolViewResult<T> | undefined {
+    return this.#result.get()
   }
 }
 
 export const toolCall = widget((view: Readonly<ToolView>) => {
-  onCleanup(() => view.close())
+  onCleanup(() => view.dispose())
   const renderer = toolRenderer(view.name)
+  const backgrounded = memo(() => view.response?.partial === true && view.task?.status !== "done")
   const status = memo((): BubbleType => {
+    if (view.result?.isError) return "error"
+    if (backgrounded()) return "warn"
     if (view.result === undefined) return "info"
-    return view.result.isError ? "error" : "success"
+    if (view.result.partial) return "info"
+    return "success"
   })
   const isError = memo(() => view.result?.isError ?? false)
   const showResult = memo(() => !view.collapsed && view.result !== undefined && !isError())
@@ -161,7 +230,18 @@ export const toolCall = widget((view: Readonly<ToolView>) => {
             }),
           when: isError,
         },
-        { children: () => renderer.result(view), when: showResult }
+        { children: () => renderer.result(view), when: showResult },
+        {
+          children: () =>
+            log({
+              content: "Continuing in the background…",
+              cwd: view.cwd,
+              level: "info",
+              style: "badge",
+              textColor: "muted",
+            }),
+          when: backgrounded,
+        }
       )
     )
   )

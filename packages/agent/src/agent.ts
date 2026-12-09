@@ -4,16 +4,16 @@ import type {
   Content,
   Context,
   Message,
-  MetaOf,
+  ResultOf,
   MetaPart,
   Model,
   ModelStreamOptions,
   ParamsOf,
+  ToolResult,
   TokenCount,
   Tool,
   ToolCallPart,
   ToolContext,
-  ToolResult,
   ToolResultPart,
 } from "@zaly/ai"
 import type { AgentContext } from "./ctx.ts"
@@ -60,11 +60,13 @@ export class Agent extends Emitter<AgentEvents> {
   readonly depth: number
   /** Cap on `depth` — see `AgentOptions.maxDepth`. */
   readonly maxDepth: number
-  #started = false
+  #initialized = false
+  #initialization?: Promise<void>
 
   #parent?: Agent
   readonly #children = new Set<Agent>()
   #disposal?: Promise<void>
+  readonly #taskDeliveries = new Set<Promise<void>>()
 
   #injectQueue: Message[] = []
   #appendQueue: Message[][] = []
@@ -118,8 +120,27 @@ export class Agent extends Emitter<AgentEvents> {
     // Post-round task completions inject a system message into the next
     // step, surfacing the result to the model. Round-internal completions
     // are folded into the round's returned parts and don't fire here.
-    this.#tasks.on("task-done", ({ task }) => {
-      this.send(taskCompletionMessage(task))
+    this.#tasks.on("task-done", async ({ task, result }) => {
+      const session = this.session
+      const pending = (async () => {
+        const forwarded = this.#tasks.getForwardedResult(task.id)
+        const call = forwarded?.call ?? this.#tasks.getCall(task.id)
+        const response = call
+          ? await this.#prepareToolResult(
+              call,
+              forwarded?.result ?? result,
+              forwarded ? this.#tasks.getCall(task.id) : undefined
+            )
+          : result
+        if (session === this.session && this.#tasks.getCall(task.id))
+          this.send(taskCompletionMessage(task, response))
+      })()
+      this.#taskDeliveries.add(pending)
+      try {
+        await pending
+      } finally {
+        this.#taskDeliveries.delete(pending)
+      }
     })
     // Heartbeats keep the agent loop alive while long-running tasks are
     // in flight. Each pulse injects a small system note listing what's
@@ -149,6 +170,7 @@ export class Agent extends Emitter<AgentEvents> {
     this.stop({ abort: true, reason: "reset" })
     await this.waitIdle()
     await this.#tasks.reset()
+    await Promise.all(this.#taskDeliveries)
     this.#cancelAllWakeups()
     this.#usage = new TokenUsage(this.messages)
     this.#stopPolicy.reset({ keepUsage: false })
@@ -218,7 +240,7 @@ export class Agent extends Emitter<AgentEvents> {
     // `child.prompt` before sending should just work.
     try {
       this.#checkChildStart(signal)
-      await ret.start()
+      await ret.init()
       this.#checkChildStart(signal)
       return ret
     } catch (error) {
@@ -328,11 +350,10 @@ export class Agent extends Emitter<AgentEvents> {
     void this.emit("pending", { messages })
   }
 
+  /** Queued messages that can continue a run. Passive notifications piggyback on other work. */
   get queued(): number {
     return (
-      this.#injectQueue.length +
-      this.#appendQueue.reduce((sum, batch) => sum + batch.length, 0) +
-      (this.#notifyQueue.length ? 1 : 0)
+      this.#injectQueue.length + this.#appendQueue.reduce((sum, batch) => sum + batch.length, 0)
     )
   }
 
@@ -359,7 +380,7 @@ export class Agent extends Emitter<AgentEvents> {
     opts: { visible?: boolean; sandbox?: false } = {}
   ): Promise<{
     call: ToolCallPart<T["name"], ParamsOf<T>>
-    result: ToolResult<MetaOf<T>>
+    result: ResultOf<T>
     messages: [Message<"system">, Message<"assistant">, Message<"tool">]
   }> {
     const tools = await this.tools()
@@ -367,12 +388,13 @@ export class Agent extends Emitter<AgentEvents> {
     if (!tool) throw new Error(`cannot inject tool use: no tool named "${name}"`)
 
     const id = uuidv7()
-    const call: ToolCallPart = { id, name, params, type: "tool-call" }
+    const call: ToolCallPart = { id, name, params, taskId: uuidv7(), type: "tool-call" }
     const ctx = await this.#toolContext()
     if (name === "bash" && opts.sandbox === false && ctx.permissions) {
       ctx.permissions.shell = async () => undefined
     }
-    const result = await runTool(tool, params, ctx, { preflight: false })
+    const returned = await runTool(tool, params, ctx, { preflight: false })
+    const result = await this.#prepareToolResult(call, returned)
     const messages: [Message<"system">, Message<"assistant">, Message<"tool">] = [
       {
         content: [
@@ -398,6 +420,9 @@ export class Agent extends Emitter<AgentEvents> {
             isError: result.isError,
             meta: result.meta,
             name,
+            partial: result.partial,
+            result: result.result,
+            taskId: call.taskId,
             type: "tool-result",
           },
         ],
@@ -408,7 +433,7 @@ export class Agent extends Emitter<AgentEvents> {
     if (opts.visible !== undefined)
       for (const m of messages) m.meta = { ...m.meta, visible: opts.visible }
 
-    return { call, messages, result: result as ToolResult<MetaOf<T>> }
+    return { call, messages, result: result as ResultOf<T> }
   }
 
   notify(type: string, data: Content | Record<string, unknown>): void {
@@ -483,7 +508,10 @@ export class Agent extends Emitter<AgentEvents> {
     if (this.#running) return this.#running
     this.#pauseRequested = undefined
     this.#abortController = undefined
-    this.#running = this.#loop()
+    const running = Promise.withResolvers<AgentStopKind>()
+    this.#running = running.promise
+    this.#setStatus("streaming")
+    void this.#loop()
       .catch((error) => {
         this.#opts.logger?.child("run").error(error)
         return this.#stop(
@@ -495,28 +523,50 @@ export class Agent extends Emitter<AgentEvents> {
         this.#abortController = undefined
         this.#running = undefined
       })
-    return this.#running
+      .then(running.resolve, running.reject)
+    return running.promise
   }
 
   async #collect() {
-    this.#abortController = new AbortController()
+    const model = this.model
+    if (!model) throw new Error("model must be loaded to collect")
+
+    // oxlint-disable-next-line no-multi-assign
+    const ac = (this.#abortController = new AbortController())
+    const signal = ac.signal
+
     const epoch = this.#contextEpoch
     this.#requestEpoch = epoch
     const usage = this.#usage
-    const session = this.session
     const context = {
       cacheKey: this.ctx.session.id,
-      messages: [...this.ctx.messages],
+      messages: structuredClone(this.ctx.messages) as Message[],
       prompt: await this.prompt(),
       sessionId: this.ctx.session.id,
+      signal,
       tools: await this.tools(),
-    } satisfies Context
+    } satisfies Context & { signal: AbortSignal }
+
     await this.emitSerial("context", context)
-    const model = this.model
-    if (!model) throw new Error("model must be loaded to collect")
+    ac.signal.throwIfAborted()
+
+    await this.emitSerial("message-start", { message: { content: "", role: "assistant" }, signal })
+    ac.signal.throwIfAborted()
+
     const message = await model.stream(context, this.#streamOpts())
-    if (this.session !== session) throw new DOMException("Request session changed", "AbortError")
-    return { epoch, message, usage }
+    ac.signal.throwIfAborted()
+
+    const event: AgentEvents["message-end"] = { message, signal }
+    await this.emitSerial("message-end", event)
+    ac.signal.throwIfAborted()
+
+    if ((event.message as Message | undefined)?.role !== "assistant")
+      throw new AiError({
+        code: "INVALID_MESSAGE",
+        message: "Message-end hooks must preserve the assistant role",
+      })
+
+    return { epoch, message: event.message as AssistantMessage, usage }
   }
 
   #maybeCompact(opts: { backgroundOnly?: boolean } = {}): Promise<void> | undefined {
@@ -557,7 +607,13 @@ export class Agent extends Emitter<AgentEvents> {
           this.#opts.logger?.child("stream").error(error)
         }
       },
-      onUpdate: this.#opts.onUpdate,
+      onUpdate: (message) => {
+        const update = this.emit("message-update", {
+          message: structuredClone(message),
+          signal: this.signal,
+        })
+        return Promise.all([update, this.#opts.onUpdate?.(message)])
+      },
       reasoning: this.#ctx.reasoning,
       signal: this.#abortController?.signal,
     }
@@ -570,6 +626,7 @@ export class Agent extends Emitter<AgentEvents> {
   }
 
   async #step(opts: { skipCompaction?: boolean } = {}): Promise<StepResult> {
+    if (this.#taskDeliveries.size) await Promise.all(this.#taskDeliveries)
     const compaction = opts.skipCompaction ? undefined : this.#maybeCompact()
     if (compaction) await compaction
     // Drain the notify queue into the inject queue as a single system message
@@ -582,7 +639,7 @@ export class Agent extends Emitter<AgentEvents> {
 
     // Drain injections from send(), notifications, wakeups, and hooks.
     // Sequential await preserves queue order in the session.
-    for (const m of this.#injectQueue.splice(0)) await this.session.add(m)
+    for (const m of this.#injectQueue.splice(0)) await this.#add(m)
 
     this.#setStatus("streaming")
 
@@ -643,6 +700,7 @@ export class Agent extends Emitter<AgentEvents> {
     const calls = message.content.filter((p): p is ToolCallPart => p.type === "tool-call")
     const tools = await this.tools()
     for (const call of calls) {
+      call.taskId ??= uuidv7()
       const tool = tools.find((t) => t.name === call.name)
       if (!tool) continue
       try {
@@ -728,6 +786,17 @@ export class Agent extends Emitter<AgentEvents> {
     }
   }
 
+  async #prepareToolResult(
+    call: ToolCallPart,
+    result: ToolResult,
+    requester?: ToolCallPart
+  ): Promise<ToolResult> {
+    const partial = result.partial
+    const event: AgentEvents["tool-result-before"] = { call, requester, result }
+    await this.emitSerial("tool-result-before", event)
+    return { ...event.result, partial }
+  }
+
   async #runTools(calls: ToolCallPart[]) {
     this.#setStatus("running-tools")
     void this.emit("tool-calls", { calls })
@@ -736,22 +805,29 @@ export class Agent extends Emitter<AgentEvents> {
     // promise so each result is notified once and fully transformed before commit.
     const results = new Map<string, Promise<void>>()
     const publish = (call: ToolCallPart, part: ToolResultPart) => {
-      if (results.has(call.id)) return
+      const key = call.taskId ?? call.id
+      if (results.has(key)) return
+      const partial = part.partial
       const pending = (async () => {
-        const event: AgentEvents["tool-result-before"] = { call, result: part }
-        await this.emitSerial("tool-result-before", event)
-        const result = event.result
+        const forwarded = part.taskId ? this.#tasks.getForwardedResult(part.taskId) : undefined
+        const result = await this.#prepareToolResult(
+          forwarded?.call ?? call,
+          forwarded?.result ?? part,
+          forwarded ? call : undefined
+        )
         Object.assign(part, {
           content: result.content,
           error: result.error,
           isError: result.isError,
           meta: result.meta,
+          partial,
+          result: result.result,
         })
-        void this.emit("tool-result", { call, result })
+        void this.emit("tool-result", { call, result: part })
       })()
-      results.set(call.id, pending)
+      results.set(key, pending)
     }
-    // The whole batch — including streamable promotion, parallel chains,
+    // The whole batch — including backgrounding, parallel chains,
     // grace timing, and ownerRound suppression — lives in Tasks.run().
     // What lands back here is a 1:1 array of result parts ready to commit.
     // The skill tool (when active) is passed via `extraTools` so dispatch
@@ -763,8 +839,7 @@ export class Agent extends Emitter<AgentEvents> {
     for (let i = 0; i < calls.length; i++) publish(calls[i], resultParts[i])
     await Promise.all(results.values())
     const message: Message<"tool"> = { content: resultParts, role: "tool" }
-    await this.session.add(message)
-    return message
+    return await this.#add(message)
   }
 
   /** Resolve when the agent is in a quiescent state — `idle` or
@@ -807,29 +882,41 @@ export class Agent extends Emitter<AgentEvents> {
     }
   }
 
-  async start() {
-    if (this.#started) return
-    this.#started = true
-    await this.emit("start")
+  init(): Promise<void> {
+    if (this.#initialization) return this.#initialization
+    const pending = Promise.withResolvers<void>()
+    this.#initialization = pending.promise
+    this.#initialized = true
+    void this.emitSerial("init").then(() => pending.resolve(), pending.reject)
+    return pending.promise
   }
 
-  get started() {
-    return this.#started
+  /** Initialization has been requested; await init() to wait for all handlers. */
+  get initialized() {
+    return this.#initialized
   }
 
   // ── Internals ────────────────────────────────────────────────────────
 
+  #interrupted(): TurnResult | undefined {
+    if (this.#abortController?.signal.aborted)
+      return { kind: "aborted", reason: this.#abortController.signal.reason }
+    if (this.#pauseRequested !== undefined) return { kind: "paused", reason: this.#pauseRequested }
+  }
+
   async #turn(): Promise<TurnResult> {
     let recovering = false
     for (let step = 1; ; step++) {
-      if (this.#abortController?.signal.aborted)
-        return { kind: "aborted", reason: this.#abortController.signal.reason }
-      if (this.#pauseRequested !== undefined)
-        return { kind: "paused", reason: this.#pauseRequested }
+      const interrupted = this.#interrupted()
+      if (interrupted) return interrupted
 
-      void this.emit("step-start", { step })
+      await this.emitSerial("step-start", { step })
+      const beforeStep = this.#interrupted()
+      if (beforeStep) return beforeStep
       const outcome = await (recovering ? this.#step({ skipCompaction: true }) : this.step())
-      void this.emit("step-end", { outcome: outcome.kind, step })
+      await this.emitSerial("step-end", { outcome: outcome.kind, step })
+      const afterStep = this.#interrupted()
+      if (afterStep) return afterStep
 
       if (outcome.kind === "error") {
         return {
@@ -871,32 +958,56 @@ export class Agent extends Emitter<AgentEvents> {
     }
   }
 
+  async #add<M extends Message>(message: M): Promise<M> {
+    await this.emitSerial("message-start", { message: structuredClone(message) })
+
+    const role = message.role
+    const event: AgentEvents["message-end"] = { message }
+    await this.emitSerial("message-end", event)
+
+    if ((event.message as Message | undefined)?.role !== role)
+      throw new AiError({
+        code: "INVALID_MESSAGE",
+        message: "Message-end hooks must preserve the role",
+      })
+
+    await this.session.add(event.message)
+    return event.message as M
+  }
+
   async #loop(): Promise<AgentStopKind> {
-    if (!this.#started) await this.start()
+    await this.init()
     // Reset per-run counters (steps, consecutive errors, call history).
     // Token totals stay sticky across resets — they're billing-style
     // displays, not per-turn caps.
     this.#stopPolicy.reset()
+    await this.emitSerial("start")
     for (let turn = 1; ; turn++) {
       // Start one append submission only after pending injections have settled.
       if (this.#injectQueue.length === 0)
-        for (const m of this.#appendQueue.shift() ?? []) await this.session.add(m)
+        for (const m of this.#appendQueue.shift() ?? []) await this.#add(m)
 
-      void this.emit("turn-start", { turn })
+      await this.emitSerial("turn-start", { turn })
       this.#turnGrants = []
       const result = await this.#turn().finally(() => {
         this.#turnGrants = undefined
       })
       const reason = result.reason ? toError(result.reason).message : undefined
-      void this.emit("turn-end", { outcome: result.kind, reason, turn })
+      const shouldContinue = () =>
+        result.kind === "natural" && !this.#interrupted() && this.queued > 0
+      const event: AgentEvents["turn-end"] = {
+        get continue() {
+          return shouldContinue()
+        },
+        outcome: result.kind,
+        reason,
+        turn,
+      }
+      await this.emitSerial("turn-end", event)
+      const interrupted = this.#interrupted()
+      if (interrupted) return this.#stop(interrupted.kind, interrupted.reason)
 
-      // If the model stopped naturally but there are still queued messages,
-      // keep the loop alive to process them.
-      if (
-        result.kind === "natural" &&
-        (this.#injectQueue.length > 0 || this.#appendQueue.length > 0)
-      )
-        continue
+      if (shouldContinue()) continue
 
       return this.#stop(result.kind, result.reason)
     }
@@ -1034,6 +1145,7 @@ export class Agent extends Emitter<AgentEvents> {
         this.#tasks.killAll(),
         ...Array.from(this.#children, (child) => child.dispose()),
       ])
+      await Promise.all(this.#taskDeliveries)
       await this.emit("dispose")
       this.clearListeners()
       if (this.#parent) this.#parent.#children.delete(this)

@@ -81,13 +81,14 @@ export class AgentApi {
   }
 
   get tools(): AnyTool[] {
-    return this.#plugin.host.tools.active
+    return this.#plugin.host.tools.resolved
   }
 
   set tools(tools: AnyTool[]) {
     this.#plugin.host.tools.active = tools
   }
 
+  /** Queued messages that can continue a run; passive batched notifications are excluded. */
   get queued(): number {
     return this.#ctx.agent.queued
   }

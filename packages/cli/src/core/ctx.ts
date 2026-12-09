@@ -12,6 +12,7 @@ import type { AcpBackend } from "../acp/backend.ts"
 import type { AcpBridgeToolName } from "../acp/mcp-server.ts"
 import type { CliEvents, CliSlots, Flags } from "../types.ts"
 
+import { defaultTools } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { Emitter, toError } from "@zaly/shared"
 import { LazyCache } from "@zaly/shared/cache"
@@ -289,24 +290,50 @@ export class CliContext extends BaseLogger {
   themes(): Promise<ThemeCollection> {
     return this.#cache.need("themes", async () => {
       const { themeCollection } = await import("@zaly/tui/themes")
+
       const ret = await themeCollection()
-      const refresh = async () => {
+      let loaded = false
+      const refresh = async (notify = false) => {
+        loaded = false
         ret.paths = await this.config.resources.themes()
-        ret.active = await ret.load(this.$.ui.theme)
+        try {
+          ret.active = await ret.load(this.$.ui.theme)
+          loaded = true
+        } catch (error) {
+          if (notify) {
+            this.notify(`Failed to load theme **${this.$.ui.theme}**:\n${toError(error).message}`, {
+              level: "error",
+              title: "Theme Load Error",
+            })
+          }
+        }
       }
+
+      ret.on("register", async ({ value: theme }) => {
+        if (theme.id === this.$.ui.theme) await refresh()
+      })
+
+      this.events.on("plugins", async () => {
+        if (!loaded) return
+        await refresh()
+      })
+
       ret.on("active:before", (event) => {
         if (this.$.ui.shiki !== "auto") event.next = { ...event.next, shiki: this.$.ui.shiki }
       })
       await refresh()
-      this.config.on("refresh", () => refresh())
+      this.config.on("refresh", () => void refresh())
       return ret
     })
   }
 
   tools() {
-    return this.#cache.need("tools", () =>
-      import("@zaly/agent").then(({ toolCollection }) => toolCollection())
-    )
+    return this.#cache.need("tools", async () => {
+      const { toolCollection } = await import("@zaly/agent")
+      const ret = await toolCollection([...defaultTools])
+      this.config.on("refresh", () => (ret.active = this.$.tools)) // Update active tools on config refresh
+      return ret
+    })
   }
 
   models() {

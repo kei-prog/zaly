@@ -405,12 +405,28 @@ describe("openai: request translation", () => {
           messages: [
             { content: "x", role: "user" },
             {
-              content: [{ params: {}, id: "c1", name: "get_weather", type: "tool-call" }],
+              content: [
+                {
+                  params: {},
+                  id: "c1",
+                  name: "get_weather",
+                  taskId: "host-task",
+                  type: "tool-call",
+                },
+              ],
               role: "assistant",
             },
             {
               content: [
-                { content: '{"temp":18}', id: "c1", name: "get_weather", type: "tool-result" },
+                {
+                  content: '{"temp":18}',
+                  id: "c1",
+                  meta: { secret: "not-model-content" },
+                  name: "get_weather",
+                  result: { temp: 18 },
+                  taskId: "host-task",
+                  type: "tool-result",
+                },
               ],
               role: "tool",
             },
@@ -421,6 +437,7 @@ describe("openai: request translation", () => {
     )
 
     const body = recorded[0].body as { messages: unknown[] }
+    expect(JSON.stringify(body)).not.toContain("host-task")
     expect(body.messages[2]).toEqual({
       content: '{"temp":18}',
       role: "tool",
@@ -489,7 +506,6 @@ describe("openai: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(
@@ -525,7 +541,6 @@ describe("openai: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(
@@ -551,7 +566,6 @@ describe("openai: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(
@@ -580,7 +594,6 @@ describe("openai: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(

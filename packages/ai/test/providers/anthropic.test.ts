@@ -570,12 +570,28 @@ describe("anthropic: request translation", () => {
           messages: [
             { content: "x", role: "user" },
             {
-              content: [{ params: {}, id: "c1", name: "get_weather", type: "tool-call" }],
+              content: [
+                {
+                  params: {},
+                  id: "c1",
+                  name: "get_weather",
+                  taskId: "host-task",
+                  type: "tool-call",
+                },
+              ],
               role: "assistant",
             },
             {
               content: [
-                { content: '{"temp":18}', id: "c1", name: "get_weather", type: "tool-result" },
+                {
+                  content: '{"temp":18}',
+                  id: "c1",
+                  meta: { secret: "not-model-content" },
+                  name: "get_weather",
+                  result: { temp: 18 },
+                  taskId: "host-task",
+                  type: "tool-result",
+                },
               ],
               role: "tool",
             },
@@ -584,6 +600,7 @@ describe("anthropic: request translation", () => {
         })
       )
     )
+    expect(JSON.stringify(recorded[0].body)).not.toContain("host-task")
     expect((recorded[0].body as { messages: unknown[] }).messages[2]).toEqual({
       content: [{ content: '{"temp":18}', tool_use_id: "c1", type: "tool_result" }],
       role: "user",
@@ -732,7 +749,6 @@ describe("anthropic: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(
@@ -763,7 +779,6 @@ describe("anthropic: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(
@@ -803,7 +818,6 @@ describe("anthropic: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     for (const c of cases) {

@@ -117,7 +117,7 @@ export const defaultSettings: {
     };
     reasoning: "medium";
     ui: {
-        collapsedTools: "read"[];
+        collapsedTools: ("bash" | "find" | "grep" | "read")[];
         copyOnSelect: true;
         footer: {
             left: string[];
@@ -170,8 +170,11 @@ export const defaultSettings: {
     search: {
         provider: string;
     };
-    tools: ["bash", "edit", "read", "write", "fetch", "find", "grep", "session_search", "task_list", "task_poll", "task_stop", "search"];
+    tools: string[];
 };
+
+// @public (undocumented)
+export const defaultTools: readonly ["bash", "edit", "read", "write", "fetch", "find", "grep", "session_search", "task_list", "task_poll", "task_stop", "search"];
 
 // @public (undocumented)
 export type FooterConfig = {

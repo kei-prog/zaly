@@ -1,4 +1,3 @@
-import type { ToolContext } from "@zaly/ai"
 import type { EditToolMeta } from "../src/tools/edit.ts"
 
 import { applyPatch } from "diff"
@@ -19,7 +18,8 @@ afterEach(() => rmSync(dir, { force: true, recursive: true }))
 
 async function edit(edits: Parameters<typeof editTool.call>[0]["edits"]) {
   const params = await editTool.validator.validateParams({ edits, path })
-  return await editTool.call(params, {})
+  const ret = await editTool.call(params, {})
+  return ret.result
 }
 
 test.each(["\n", "\r\n"])(
@@ -28,10 +28,10 @@ test.each(["\n", "\r\n"])(
     const original = Array.from({ length: 100 }, (_, i) => `line ${i}`).join(eol) + eol
     const modified = original.replace("line 50", "changed 😀")
     writeFileSync(path, original)
-    const ctx: ToolContext<EditToolMeta> = {}
-    await editTool.call({ path, edits: [{ oldText: "line 50", newText: "changed 😀" }] }, ctx)
-    const meta = ctx.meta
-    if (!meta) throw new Error("expected edit metadata")
+    const { meta } = await editTool.call(
+      { path, edits: [{ oldText: "line 50", newText: "changed 😀" }] },
+      {}
+    )
     expect(meta.original).toBe(original)
     expect(meta.content).toBeUndefined()
     expect(meta.patch).toBeTypeOf("string")
@@ -42,18 +42,22 @@ test.each(["\n", "\r\n"])(
 
 test("keeps full content when a whole-file replacement is smaller than its patch", async () => {
   writeFileSync(path, "before")
-  const ctx: ToolContext<EditToolMeta> = {}
-  await editTool.call({ path, edits: [{ oldText: "before", newText: "after" }] }, ctx)
-  expect(ctx.meta).toMatchObject({ original: "before", content: "after" })
-  expect(ctx.meta?.patch).toBeUndefined()
+  const { meta } = await editTool.call(
+    { path, edits: [{ oldText: "before", newText: "after" }] },
+    {}
+  )
+  expect(meta).toMatchObject({ original: "before", content: "after" })
+  expect(meta.patch).toBeUndefined()
 })
 
 test("patch-backed edit metadata survives JSON serialization exactly", async () => {
   const original = `${"unchanged\n".repeat(100)}last line`
   writeFileSync(path, original)
-  const ctx: ToolContext<EditToolMeta> = {}
-  await editTool.call({ path, edits: [{ oldText: "last line", newText: "last line\n" }] }, ctx)
-  const serialized = JSON.stringify(ctx.meta)
+  const result = await editTool.call(
+    { path, edits: [{ oldText: "last line", newText: "last line\n" }] },
+    {}
+  )
+  const serialized = JSON.stringify(result.meta)
   const meta = JSON.parse(serialized) as EditToolMeta
   expect(meta.patch).toBeTypeOf("string")
   expect(applyPatch(meta.original, meta.patch!, { autoConvertLineEndings: false })).toBe(

@@ -1,4 +1,4 @@
-# @zaly/ai (163)
+# @zaly/ai (164)
 
 ## Classes (5)
 
@@ -29,7 +29,6 @@
 - isContentPart
 - isContextOverflow
 - isErrorInfo
-- isStreamable
 - justText
 - loadCatalog
 - loadModel
@@ -56,6 +55,7 @@
 - toModelSpec
 - toParts
 - toPdfPart
+- toToolResult
 - toXml
 - transformMeta
 - truncateText
@@ -77,7 +77,7 @@
 - filterModel
 - filterModels
 
-## Types (101)
+## Types (102)
 
 - AnyContent
 - AnyPart
@@ -160,12 +160,11 @@
 - ResponseFormat
 - ResultOf
 - RetryOptions
+- ReturnOf
 - Role
 - SafeParamsOf
-- StaticOf
 - StreamEvent
 - StreamOptions
-- Streamable
 - TextPart
 - TokenCount
 - Tool
@@ -175,6 +174,8 @@
 - ToolDef
 - ToolResult
 - ToolResultPart
+- ToolReturn
+- ToolUpdate
 - Usage
 - VideoPart
 - WirePart

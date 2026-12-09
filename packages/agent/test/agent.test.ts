@@ -7,7 +7,7 @@ import { MemoryStore } from "../src/session/index.ts"
 import { loadAgent, mockModel, runAgent, throwingModel } from "./helpers.ts"
 
 const Add = defineTool({
-  call: ({ a, b }) => a + b,
+  call: ({ a, b }) => ({ content: [{ format: "json", text: String(a + b), type: "text" }] }),
   name: "add",
   params: Type.Object({ a: Type.Number(), b: Type.Number() }),
 })
@@ -102,8 +102,8 @@ describe("Agent — effective reasoning", () => {
     const agent = await loadAgent({ model: always, request: { reasoning: "off" } })
     expect(agent.ctx.reasoning).toBe("low")
     const changes: string[] = []
-    agent.ctx.on("reasoning", ({ effort }) => {
-      changes.push(effort)
+    agent.ctx.on("reasoning", ({ reasoning }) => {
+      changes.push(reasoning)
     })
     const toggle = new Model({
       id: base.id,

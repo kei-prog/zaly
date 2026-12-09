@@ -109,6 +109,7 @@ export function agentState(agent: Agent, state: AgentState): void {
   agent.tasks
     .on("task-added", updateTasks)
     .on("task-done", updateTasks)
+    .on("task-update", updateTasks)
     .on("task-removed", updateTasks)
   agent
     .on("step-end", () => {
@@ -132,7 +133,7 @@ export function agentState(agent: Agent, state: AgentState): void {
     })
   agent.ctx.on("session", () => (state.usage = agent.usage))
   agent.ctx.on("cwd", () => (state.cwd = agent.ctx.cwd))
-  agent.ctx.on("reasoning", ({ effort }) => (state.reasoning = effort))
+  agent.ctx.on("reasoning", ({ reasoning }) => (state.reasoning = reasoning))
   agent.ctx.on("model", () => (state.model = agent.ctx.model))
 
   // Initial state sync

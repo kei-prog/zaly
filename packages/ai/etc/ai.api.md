@@ -15,7 +15,6 @@ import { MaybePromise } from '@zaly/shared';
 import { Simplify } from '@zaly/shared';
 import { Static } from 'typebox/type';
 import { TObject } from 'typebox/type';
-import { TSchema } from 'typebox/type';
 
 // @public
 export class AiError extends Error implements ErrorInfo {
@@ -230,7 +229,7 @@ export const DEFAULT_CONTEXT_SIZE = 128000;
 export const DEFAULT_MAX_TOKENS = 16000;
 
 // @public
-export function defineTool<Params extends TObject, Result extends TSchema | undefined = undefined, Meta extends object = object>(def: ToolDef<Params, Result, Meta>): Tool<Static<Params>, StaticOf<Result>, Meta>;
+export function defineTool<Params extends TObject, Result extends ToolReturn>(def: ToolDef<Params, Result>): Tool<Static<Params>, Result>;
 
 // @public (undocumented)
 export function downloadCatalog(dir: string): Promise<ModelCatalog>;
@@ -373,9 +372,6 @@ export function isContextOverflow(check: OverflowCheck): boolean;
 export function isErrorInfo(value: unknown): value is ErrorInfo;
 
 // @public
-export function isStreamable(value: unknown): value is Streamable;
-
-// @public
 export type JsonValue = string | number | boolean | null | JsonValue[] | {
     [key: string]: JsonValue;
 };
@@ -408,7 +404,7 @@ export type MessageMeta = {
 export type MessageSource = `plugin:${string}` | `composer:${string}` | `agent:${string}` | `command:${string}`;
 
 // @public (undocumented)
-export type MetaOf<T extends Tool = Tool> = T extends Tool<unknown, unknown, infer M> ? M : object;
+export type MetaOf<T extends Tool = Tool> = NonNullable<T["_types"]>["meta"];
 
 // @public
 export type MetaPart<T extends string = string, D = unknown, C extends Content = Content> = {
@@ -756,7 +752,7 @@ export interface OverflowCheck {
 export function pairedToolIds(messages: readonly Message[]): Set<string>;
 
 // @public (undocumented)
-export type ParamsOf<T extends Tool = Tool> = unknown extends Parameters<T["call"]>[0] ? unknown : Parameters<T["call"]>[0];
+export type ParamsOf<T extends Tool = Tool> = NonNullable<T["_types"]>["params"];
 
 // @public
 export function parseJson<T = unknown>(input: string): Promise<ParseResult<T>>;
@@ -886,8 +882,8 @@ export type ResponseFormat = {
     strict?: boolean;
 };
 
-// @public (undocumented)
-export type ResultOf<T extends Tool = Tool> = unknown extends Awaited<ReturnType<T["call"]>> ? unknown : Awaited<ReturnType<T["call"]>>;
+// @public
+export type ResultOf<T extends Tool = Tool> = NormalizedResult<ReturnOf<T>, MetaOf<T>>;
 
 // @public (undocumented)
 export interface RetryOptions {
@@ -906,19 +902,17 @@ export interface RetryOptions {
     }) => boolean;
 }
 
+// @public
+export type ReturnOf<T extends Tool = Tool> = NonNullable<T["_types"]>["return"];
+
 // @public (undocumented)
 export type Role = MessageBase["role"];
 
 // @public
-export function runTool<I, O>(tool: Tool<I, O>, rawArgs: unknown, ctx: ToolContext, opts?: {
+export function runTool<T extends Tool>(tool: T, rawArgs: unknown, ctx: ToolContext, opts?: {
     preflight?: boolean;
-}): Promise<ToolResult>;
-
-// @public (undocumented)
-export function runTool<I, O>(tool: Tool<I, O>, rawArgs: unknown, ctx: ToolContext, opts: {
-    preflight?: boolean;
-    streaming: true;
-}): Promise<ToolResult | Streamable>;
+    validated?: boolean;
+}): Promise<ResultOf<T>>;
 
 // @public (undocumented)
 export type SafeParamsOf<T extends Tool = Tool> = Partial<ParamsOf<T>> | undefined;
@@ -934,23 +928,6 @@ export function sanitizeText(): <T extends ContentPart>(ct: ContentTransform<T>)
 }> & {
     text: string;
 })>;
-
-// @public (undocumented)
-export type StaticOf<T> = T extends TSchema ? Static<T> : unknown;
-
-// @public
-export interface Streamable {
-    // (undocumented)
-    abort: () => void;
-    // (undocumented)
-    done: Promise<void>;
-    // (undocumented)
-    hasNew?: () => boolean;
-    // (undocumented)
-    poll: () => ToolResult & {
-        running: boolean;
-    };
-}
 
 // @public
 export type StreamEvent = {
@@ -1047,9 +1024,10 @@ export interface TokenCount {
 export function toModelSpec(model: ModelInfo, provider: ModelProvider): ModelSpec;
 
 // @public (undocumented)
-export interface Tool<Params = unknown, Result = unknown, Meta extends object = object> {
+export interface Tool<Params = unknown, Result = unknown, Meta extends object = ReturnMeta<Result>> {
     // (undocumented)
-    call(params: Params, ctx: ToolContext<Meta>): Promise<Result>;
+    call(params: Params, ctx: ToolContext): Promise<Result>;
+    default?: boolean;
     // (undocumented)
     desc?: string;
     // (undocumented)
@@ -1058,12 +1036,14 @@ export interface Tool<Params = unknown, Result = unknown, Meta extends object = 
     // (undocumented)
     params: Params;
     // (undocumented)
-    preflight?(params: Params, ctx: ToolContext<Meta>): void | Promise<void>;
-    // (undocumented)
-    result?: unknown;
+    preflight?(params: Params, ctx: ToolContext): void | Promise<void>;
+    readonly _types?: {
+        params: Params;
+        return: Result;
+        meta: Meta;
+    };
     validator: {
         validateParams: (params: unknown) => Promise<Params>;
-        validateResult: (result: unknown) => Promise<Awaited<Result>>;
         cleanParams: (params: unknown) => Promise<unknown>;
     };
 }
@@ -1078,6 +1058,7 @@ export interface ToolCallPart<N extends string = string, A = unknown> extends Wi
     originalParams?: unknown;
     // (undocumented)
     params: A;
+    taskId?: string;
     // (undocumented)
     type: "tool-call";
 }
@@ -1088,45 +1069,83 @@ export type ToolChoice = "auto" | "required" | "none" | {
 };
 
 // @public
-export interface ToolContext<M extends object = object> {
+export interface ToolContext {
     cwd?: string;
-    meta?: M;
     name?: string;
+    onPoll?: (produce: () => ToolReturn) => void;
     signal?: AbortSignal;
+    update?: (update: ToolUpdate) => void;
 }
 
 // @public (undocumented)
-export type ToolDef<Params extends TObject = TObject, Result extends TSchema | undefined = undefined, Meta extends object = object, Args = Static<Params>, Ret = StaticOf<Result>> = {
+export type ToolDef<Params extends TObject = TObject, Result extends ToolReturn = ToolReturn, Args = Static<Params>> = {
     desc?: string;
-    call: (args: Args, ctx: ToolContext<Meta>) => MaybePromise<Ret>;
-    preflight?: (args: Args, ctx: ToolContext<Meta>) => void | Promise<void>;
+    call: (args: Args, ctx: ToolContext) => MaybePromise<Result>;
+    preflight?: (args: Args, ctx: ToolContext) => void | Promise<void>;
     name: string;
     params: Params;
     parallel?: boolean;
-    result?: Result;
+    default?: boolean;
 };
 
 // @public
-export interface ToolResult<T extends object = object> {
-    // (undocumented)
+export type ToolResult<R extends ToolReturn = ToolReturn> = [R] extends [never] ? {
     content: Content;
-    // (undocumented)
-    error?: ErrorInfo;
-    // (undocumented)
+    error: ErrorInfo;
+    meta?: object;
+    result?: never;
     isError?: boolean;
-    // (undocumented)
-    meta?: T;
-}
+    partial?: boolean;
+} : ToolReturn<ReturnedMeta<Exclude<R, Content>>> extends R ? ToolResultBase<ReturnedMeta<Exclude<R, Content>>> : R extends ToolReturn ? {
+    content: Content;
+    isError?: boolean;
+    partial?: boolean;
+} & ((R extends {
+    error: ErrorInfo | AiError;
+} ? never : ResultValue<R> & ResultMeta<R> & {
+    error?: never;
+}) | (Partial<ResultMeta<R>> & {
+    error: ErrorInfo;
+    result?: never;
+})) : never;
 
 // @public
 export type ToolResultPart<N extends string = string, M extends object = object> = {
     type: "tool-result";
+    taskId?: string;
     id: string;
     name: N;
     content: Content;
     isError?: boolean;
+    result?: JsonObject;
+    partial?: boolean;
     error?: ErrorInfo;
     meta?: M;
+};
+
+// @public
+export type ToolReturn<Meta extends object = object> = Content | ({
+    meta?: Meta;
+} & ({
+    content: Content;
+    result?: never;
+    error?: never;
+} | {
+    result: JsonObject;
+    content?: never;
+    error?: never;
+} | {
+    error: ErrorInfo | AiError;
+    content?: never;
+    result?: never;
+}));
+
+// @public
+export type ToolUpdate<Meta extends object = object> = ToolReturn<Meta> | {
+    meta: Meta;
+    content?: never;
+    result?: never;
+    error?: never;
 };
 
 // @public (undocumented)
@@ -1134,6 +1153,12 @@ export function toParts<T>(content: string | T[]): (T | TextPart)[];
 
 // @public
 export function toPdfPart(data: Uint8Array): PdfPart;
+
+// @public
+export function toToolResult<R extends ToolReturn>(raw: R): ToolResult<R>;
+
+// @public (undocumented)
+export function toToolResult(raw: ToolUpdate): ToolResult;
 
 // @public
 export function toXml(data: unknown, tag?: string, opts?: {

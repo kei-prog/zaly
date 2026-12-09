@@ -2,14 +2,14 @@ import type { Message, StreamEvent } from "@zaly/ai"
 import type { Envelope } from "@zaly/shared"
 import type { AgentEvents, AgentStopKind } from "../src/events.ts"
 
-import { defineTool } from "@zaly/ai"
+import { defineTool, justText } from "@zaly/ai"
 import { Type } from "typebox"
 import { describe, expect, test } from "vitest"
 import { Session } from "../src/session/index.ts"
 import { loadAgent, mockModel, pendingModel } from "./helpers.ts"
 
 const Add = defineTool({
-  call: ({ a, b }) => a + b,
+  call: ({ a, b }) => ({ content: [{ format: "json", text: String(a + b), type: "text" }] }),
   name: "add",
   params: Type.Object({ a: Type.Number(), b: Type.Number() }),
 })
@@ -469,6 +469,126 @@ describe("Agent — emitted events", () => {
     expect(results).toEqual(["5"])
   })
 
+  test("structured results survive result hooks and transcript persistence", async () => {
+    const tool = defineTool({
+      call: () => ({ result: { count: 1 }, meta: { path: "file" } }),
+      name: "structured",
+      params: Type.Object({}),
+    })
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: {}, id: "c1", name: "structured", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+      ]),
+      tools: [tool],
+    })
+    agent.on("tool-result-before", (event) => {
+      expect(event.result.result).toEqual({ count: 1 })
+      event.result = { content: "changed", result: { count: 2 }, meta: { path: "other" } }
+    })
+    agent.on("tool-result", ({ result }) => {
+      expect(result.result).toEqual({ count: 2 })
+    })
+    await agent.step()
+    const message = agent.messages.find((m) => m.role === "tool")
+    expect(message?.content[0]).toMatchObject({
+      content: "changed",
+      meta: { path: "other" },
+      result: { count: 2 },
+    })
+    const stored = agent.session.messages.find((m) => m.role === "tool")
+    expect(stored?.content[0]).toMatchObject({ result: { count: 2 } })
+    const assistant = agent.session.messages.find((m) => m.role === "assistant")
+    const call = Array.isArray(assistant?.content)
+      ? assistant.content.find((p) => p.type === "tool-call")
+      : undefined
+    expect(call?.taskId).toBeTypeOf("string")
+    expect(stored?.content[0].taskId).toBe(call?.taskId)
+    expect(agent.tasks.get(call!.taskId!)?.callId).toBe("c1")
+  })
+
+  test("poll freshness uses the pre-hook background snapshot", async () => {
+    const finish = Promise.withResolvers<void>()
+    const tool = defineTool({
+      name: "background",
+      params: Type.Object({}),
+      call: async (_args, ctx) => {
+        ctx.update?.("original snapshot")
+        await finish.promise
+        return "final"
+      },
+    })
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: {}, id: "c1", name: "background", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+      ]),
+      tools: [tool],
+    })
+    agent.tasks.graceMs = 1
+    agent.on("tool-result-before", (event) => {
+      event.result.content = "transformed for model"
+    })
+    try {
+      await agent.step()
+      const task = agent.tasks.running()[0]
+      expect(agent.tasks.hasNewResult(task.id)).toBe(false)
+      expect(agent.tasks.pollOutput(task.id).content).toBe("No updates.")
+    } finally {
+      finish.resolve()
+      await agent.dispose()
+    }
+  })
+
+  test("background completion messages use the poll projection rather than canonical renderer output", async () => {
+    const finish = Promise.withResolvers<void>()
+    let polls = 0
+    const tool = defineTool({
+      name: "background",
+      params: Type.Object({}),
+      call: async (_args, ctx) => {
+        ctx.onPoll?.(() => `model delivery ${++polls}`)
+        ctx.update?.("canonical live output")
+        await finish.promise
+        return "canonical full output"
+      },
+    })
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: {}, id: "c1", name: "background", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+        okStop(),
+      ]),
+      tools: [tool],
+    })
+    agent.tasks.graceMs = 1
+    try {
+      await agent.step()
+      const task = agent.tasks.running()[0]!
+      finish.resolve()
+      await agent.tasks.killAll()
+      await agent.step()
+      const message = agent.session.messages.find((entry) => entry.kind === "task")
+      expect(message).toBeDefined()
+      expect(justText(message!.content)).toBe("model delivery 2")
+      const completed = agent.tasks.get(task.id)
+      if (completed?.status !== "done") throw new Error("Expected task completion")
+      expect(completed.result.content).toBe("canonical full output")
+    } finally {
+      finish.resolve()
+      await agent.dispose()
+    }
+  })
+
   test("a result hook crossing the task grace window is awaited and emitted once", async () => {
     const entered = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
@@ -521,7 +641,7 @@ describe("Agent — emitted events", () => {
       },
       call: (args) => {
         order.push(`call:${args.limit}`)
-        return args
+        return { result: args }
       },
     })
     const agent = await loadAgent({
@@ -572,7 +692,7 @@ describe("Agent — emitted events", () => {
             ...Add,
             call: async () => {
               ran = true
-              return 5
+              return { content: [{ format: "json", text: "5", type: "text" }] }
             },
           },
         ],
@@ -692,7 +812,7 @@ describe("Agent — dynamic prompt + tools", () => {
 
   test("tools getter updates the dispatch table", async () => {
     const Sub = defineTool({
-      call: ({ a, b }) => a - b,
+      call: ({ a, b }) => ({ content: [{ format: "json", text: String(a - b), type: "text" }] }),
       name: "sub",
       params: Type.Object({ a: Type.Number(), b: Type.Number() }),
     })

@@ -8,17 +8,19 @@ import type {
   ToolContext,
   ToolResult,
   ToolResultPart,
-  Streamable as TStreamable,
+  ToolUpdate,
+  ToolReturn,
 } from "@zaly/ai"
 
-import { AiError, isStreamable, runTool, stringifyContent, toErrorResult } from "@zaly/ai"
-import { Emitter, safeStringify } from "@zaly/shared"
+import { AiError, runTool, stringifyContent, toErrorResult, toToolResult } from "@zaly/ai"
+import { Emitter, safeStringify, toError } from "@zaly/shared"
+import { isDeepStrictEqual } from "node:util"
 import { uuidv7 } from "./utils/uuid.ts"
 
 const DEFAULT_GRACE_MS = 10_000
 
 /** Status of a task. `pending` = queued behind a dependency, not yet
- *  started. `running` = work in progress (a Streamable is being polled).
+ *  started. `running` = the tool call has not settled yet.
  *  `done` = result captured, no longer mutating. */
 export type TaskStatus = "pending" | "running" | "done"
 
@@ -36,11 +38,14 @@ export type TaskStatus = "pending" | "running" | "done"
  *  without checks), and `task_list` JSON-stringifies it directly. */
 export type TaskInfo = {
   id: string
+  callId?: string
   type: string
   desc: string
   elapsedMs: number
+  /** Model deliveries use a separate producer; result remains canonical for live renderers. */
+  hasPoll?: boolean
 } & (
-  | { status: "running"; durationMs: number; hasNewOutput?: boolean }
+  | { status: "running"; durationMs: number; hasNewResult?: boolean; result?: ToolResult }
   | { status: "pending"; waitingFor: string }
   | { status: "done"; durationMs?: number; result: ToolResult }
 )
@@ -58,8 +63,22 @@ export type DoneTaskInfo = Extract<TaskInfo, { status: "done" }>
  *  the model engaged on long-running work. */
 export type TasksEvents = {
   "task-added": { task: TaskInfo }
+  /** Actual execution begins after validation and preflight; queued calls do not start yet. */
+  "task-start": { task: Readonly<Extract<TaskInfo, { status: "running" }>> }
+  /** A canonical non-final update from ctx.update, including renderer-only metadata. */
+  "task-progress": {
+    task: Readonly<Extract<TaskInfo, { status: "running" }> & { result: ToolResult }>
+  }
+  /** Execution or an already queued task settled, inside or outside a tool round. */
+  "task-settled": { task: Readonly<DoneTaskInfo> }
   "task-removed": { task: TaskInfo }
-  "task-done": { task: DoneTaskInfo }
+  "task-done": {
+    task: DoneTaskInfo
+    /** Model-facing completion; task.result remains the canonical final snapshot. */
+    result: ToolResult
+  }
+  /** Live state changes, including in-round completion; never injects agent messages. */
+  "task-update": { task: TaskInfo }
   heartbeat: { running: readonly TaskInfo[] }
 }
 
@@ -85,6 +104,10 @@ export interface TaskMeta {
  *  timestamps `TaskInfo` derives elapsed/duration from. */
 interface InternalTask {
   id: string
+  callId: string
+  call: ToolCallPart
+  /** A delivery forwarded by another call (for example task_poll). */
+  forwarded?: { call: ToolCallPart; result: ToolResult }
   type: string
   desc: string
   status: TaskStatus
@@ -93,15 +116,21 @@ interface InternalTask {
   startedAt?: number
   /** Wallclock at completion; set once status is `done`. */
   finishedAt?: number
-  /** Captured result when status is `done`. */
+  /** Latest detached renderer snapshot, including metadata-only updates. */
   result?: ToolResult
+  /** Latest snapshot eligible for model delivery. */
+  output?: ToolResult
+  /** Pre-hook snapshot last delivered to the model. */
+  delivered?: ToolResult
+  /** Optional producer for model-facing deliveries, never consulted by renderers. */
+  poll?: () => ToolReturn
+  /** Retained after final delivery releases the producer and its captured buffers. */
+  hasPoll?: boolean
   /** When set, this task is queued behind another and won't start until
    *  the named task transitions to `done`. */
   waitingFor?: string
-  /** Streamable returned by the tool, if any — held so we can `abort()`
-   *  on cancellation and call `poll()` for partial snapshots. */
-  streamable?: TStreamable
   controller?: AbortController
+  signal?: AbortSignal
   /** Resolves when the task transitions to `done`. Used by the round
    *  race in `run()`. */
   donePromise: Promise<void>
@@ -123,7 +152,7 @@ interface InternalTask {
  *
  *  - validates each call's params,
  *  - dispatches to the named tool (sync results land immediately),
- *  - races `Streamable` returns against a grace window,
+ *  - races async execution against a grace window,
  *  - chains `parallel: false` calls behind their predecessors,
  *  - returns `ToolResultPart[]` 1:1 with the assistant's calls,
  *    surfacing partial results / placeholders for anything still running
@@ -177,7 +206,7 @@ export class Tasks extends Emitter<TasksEvents> {
 
   /** Snapshot of every task in the registry — running, pending, and done. */
   info(): readonly TaskInfo[] {
-    return [...this.#map.values()].map(toTaskInfo)
+    return [...this.#map.values()].map((task) => toTaskInfo(task))
   }
 
   async tools(): Promise<readonly Tool[]> {
@@ -188,50 +217,45 @@ export class Tasks extends Emitter<TasksEvents> {
     this.#tools = tools
   }
 
-  /** Non-consuming check: does the underlying streamable have output
-   *  the model hasn't seen since the last `poll()`? Returns false for
-   *  tasks without a streamable, completed tasks, or streamables that
-   *  don't implement the optional `hasNew` hook (no signal to give).
-   *  Used by heartbeats to flag tasks worth polling. */
-  hasNewOutput(id: string): boolean {
-    const t = this.#map.get(id)
-    if (t?.status !== "running" || !t.streamable) return false
-    return t.streamable.hasNew?.() ?? false
+  /** Detached original call identity, including its stable host taskId. */
+  getCall(id: string): ToolCallPart | undefined {
+    return structuredClone(this.#map.get(id)?.call)
   }
 
-  /** Poll a task's streamable for incremental output without changing
-   *  its lifecycle state. Advances the streamable's cursor — the next
-   *  call returns only what arrived since *this* one. Returns the same
-   *  `ToolResult` shape the original tool produces (parts + meta).
-   *  Errors when the task is unknown, already done, or has no streamable
-   *  (the latter is the case for plain-Promise tools — there's no
-   *  partial state to read). */
-  pollOutput(id: string): ToolResult & { running: boolean } {
-    const t = this.#map.get(id)
-    if (!t) {
-      throw new AiError({
-        code: "NOT_FOUND",
-        data: { id },
-        message: `no task with id "${id}"`,
-      })
-    }
-    if (t.status === "done") {
+  /** Delivery provenance for a tool forwarding another task's result. */
+  getForwardedResult(id: string): { call: ToolCallPart; result: ToolResult } | undefined {
+    return structuredClone(this.#map.get(id)?.forwarded)
+  }
+
+  /** Non-consuming comparison against the last pre-hook model-delivered snapshot. */
+  hasNewResult(id: string): boolean {
+    const task = this.#map.get(id)
+    return task?.status === "running" && hasNewResult(task)
+  }
+
+  /** Return a detached replacement snapshot without altering the task lifecycle. */
+  pollOutput(id: string, opts: { requester?: string } = {}): ToolResult & { running: boolean } {
+    const task = this.#map.get(id)
+    if (!task)
+      throw new AiError({ code: "NOT_FOUND", data: { id }, message: `no task with id "${id}"` })
+    if (task.status === "done") {
       throw new AiError({
         code: "TASK_DONE",
         data: { id },
         message: `task "${id}" has already completed; its result was injected as a system message`,
       })
     }
-    if (!t.streamable) {
-      throw new AiError({
-        code: "NOT_STREAMABLE",
-        data: { id },
-        message:
-          `task "${id}" has no incremental output — it's a plain-Promise tool ` +
-          `whose result is delivered all-at-once when complete`,
-      })
+    const result = hasNewResult(task)
+      ? this.#takeResult(task)
+      : { content: "No updates.", partial: true }
+    const requester = opts.requester ? this.#map.get(opts.requester) : undefined
+    if (requester) {
+      requester.forwarded = {
+        call: structuredClone(task.call),
+        result: structuredClone({ ...result, meta: stampTaskMeta(result.meta, task) }),
+      }
     }
-    return t.streamable.poll()
+    return { ...result, running: true }
   }
 
   /** Drop a task from the registry — does not abort. Caller is
@@ -251,25 +275,43 @@ export class Tasks extends Emitter<TasksEvents> {
   done(id: string, result: ToolResult): void {
     const task = this.#map.get(id)
     if (!task || task.status === "done") return
+    let snapshot: ToolResult
+    try {
+      snapshot = structuredClone({ ...result, partial: false })
+    } catch (error) {
+      snapshot = {
+        ...toErrorResult(
+          new AiError({
+            cause: error,
+            code: "INVALID_TOOL_RESULT",
+            message: "Tool results and metadata must be structured-cloneable",
+          })
+        ),
+        partial: false,
+      }
+    }
     task.status = "done"
-    task.result = result
+    task.result = snapshot
+    task.output = snapshot
     task.finishedAt = Date.now()
     task.resolveDone()
+    void this.emit("task-update", { task: toTaskInfo(task) })
+    void this.emit("task-settled", { task: toTaskInfo(task) as DoneTaskInfo })
     if (!task.ownerRound) {
-      void this.emit("task-done", { task: toTaskInfo(task) as DoneTaskInfo })
+      const response = this.#takeResult(task)
+      void this.emit("task-done", { result: response, task: toTaskInfo(task) as DoneTaskInfo })
     }
-    this.#startReadyDependents(id, result)
+    this.#startReadyDependents(id, snapshot)
     this.#syncHeartbeat()
   }
 
-  /** Abort a running task's signal and its streamable, if present;
+  /** Abort a running task's signal;
    *  pending tasks transition straight to `done` with a cancelled
    *  result. Idempotent. */
   abort(id: string, reason = "aborted by request"): void {
     const task = this.#map.get(id)
     if (!task || task.status === "done") return
     task.controller?.abort(new DOMException(reason, "AbortError"))
-    if (task.streamable) task.streamable.abort()
     if (task.status === "pending") {
       this.done(id, toErrorResult(new AiError({ code: "TASK_ABORTED", message: reason })))
     }
@@ -286,7 +328,6 @@ export class Tasks extends Emitter<TasksEvents> {
     const active = [...this.#map.values()].filter((t) => t.status !== "done")
     for (const t of active) {
       t.controller?.abort(new DOMException("Agent disposed", "AbortError"))
-      if (t.streamable) t.streamable.abort()
       if (t.status === "pending") {
         this.done(
           t.id,
@@ -341,6 +382,15 @@ export class Tasks extends Emitter<TasksEvents> {
     ctx: ToolContext,
     opts: { onResult?: (call: ToolCallPart, result: ToolResultPart, idx: number) => void } = {}
   ): Promise<ToolResultPart[]> {
+    const ids = new Set(this.#map.keys())
+    for (const call of calls) {
+      if (call.taskId && ids.has(call.taskId))
+        throw new AiError({
+          code: "DUPLICATE_TASK",
+          message: `task "${call.taskId}" already exists`,
+        })
+      if (call.taskId) ids.add(call.taskId)
+    }
     const round = Symbol("round")
     const tasks: InternalTask[] = []
     let chainHead: string | undefined
@@ -374,19 +424,15 @@ export class Tasks extends Emitter<TasksEvents> {
         continue
       }
 
-      if (tool.preflight) {
-        // Preflight is intentionally sequential: permission prompts should
-        // appear one at a time and should not register/background a task while
-        // waiting for the user's answer.
-        // oxlint-disable-next-line no-await-in-loop
-        const preflight = await this.#preflight(tool, call, ctx)
-        if (preflight) {
-          tasks.push(this.#startSyncResult(call, preflight, round))
-          continue
-        }
+      // Validation and permission prompts finish before execution lifecycle events.
+      // oxlint-disable-next-line no-await-in-loop
+      const prepared = await this.#preflight(tool, call, ctx)
+      if ("error" in prepared) {
+        tasks.push(this.#startSyncResult(call, prepared.error, round))
+        continue
       }
 
-      const task = this.#start({ call, ctxBase: ctx, round, tool })
+      const task = this.#start({ call, ctxBase: ctx, params: prepared.params, round, tool })
       tasks.push(task)
       // If this call promoted to a long-running task and `parallel: false`,
       // subsequent serial calls chain behind it.
@@ -414,15 +460,25 @@ export class Tasks extends Emitter<TasksEvents> {
         onResult?.(calls[ti], resultPart(ti), ti)
       })
     )
-    const grace = sleep(this.graceMs)
-    const aborted = ctx.signal
-      ? new Promise<void>((resolve) => {
-          if (ctx.signal!.aborted) resolve()
-          else ctx.signal!.addEventListener("abort", () => resolve(), { once: true })
-        })
-      : new Promise<void>(() => undefined) // never resolves
-    await Promise.race([allDone, grace, aborted])
-    onResult = undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    const grace = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.graceMs).unref()
+    })
+    const aborted = new Promise<void>((resolve) => {
+      if (ctx.signal?.aborted) resolve()
+      else if (ctx.signal) {
+        onAbort = resolve
+        ctx.signal.addEventListener("abort", onAbort, { once: true })
+      }
+    })
+    try {
+      await Promise.race([allDone, grace, aborted])
+    } finally {
+      onResult = undefined
+      clearTimeout(timer)
+      if (onAbort) ctx.signal?.removeEventListener("abort", onAbort)
+    }
 
     // Release ownership on still-active tasks BEFORE building the result
     // array, so the post-round listener sees them as free-floating if
@@ -436,17 +492,28 @@ export class Tasks extends Emitter<TasksEvents> {
    *  Used for unknown-tool errors and validation failures. */
   #startSyncResult(call: ToolCallPart, result: ToolResult, round: symbol): InternalTask {
     // oxlint-disable-next-line sort-keys -- semantic field order
-    const task = this.#allocate({ id: uuidv7(), type: call.name, desc: call.name, round })
+    const task = this.#allocate({
+      id: call.taskId ?? uuidv7(),
+      call,
+      callId: call.id,
+      type: call.name,
+      desc: call.name,
+      round,
+    })
     task.status = "done"
-    task.result = result
+    task.result = structuredClone({ ...result, partial: false })
+    task.output = task.result
     task.finishedAt = task.queuedAt
     task.resolveDone()
+    void this.emit("task-update", { task: toTaskInfo(task) })
     return task
   }
 
   /** Allocate an internal task record, register it, and emit `task-added`. */
   #allocate(opts: {
     id: string
+    callId: string
+    call: ToolCallPart
     type: string
     desc: string
     waitingFor?: string
@@ -457,6 +524,8 @@ export class Tasks extends Emitter<TasksEvents> {
       resolveDone = r
     })
     const task: InternalTask = {
+      call: structuredClone({ ...opts.call, taskId: opts.id }),
+      callId: opts.callId,
       desc: opts.desc,
       donePromise,
       id: opts.id,
@@ -484,7 +553,9 @@ export class Tasks extends Emitter<TasksEvents> {
   }): InternalTask {
     // oxlint-disable-next-line sort-keys -- semantic field order
     const task = this.#allocate({
-      id: uuidv7(),
+      id: opts.call.taskId ?? uuidv7(),
+      call: opts.call,
+      callId: opts.call.id,
       type: opts.tool.name,
       desc: descOfCall(opts.call),
       waitingFor: opts.waitingFor,
@@ -495,7 +566,7 @@ export class Tasks extends Emitter<TasksEvents> {
   }
 
   /** Start a tool call. Allocates a task record, validates params,
-   *  invokes `tool.call`, detects `Streamable`, and wires completion
+   *  invokes `tool.call`, and wires completion
    *  back to `done()`. Returns the task in its post-launch state
    *  (`done` for sync failures or already-resolved sync calls,
    *  `running` for everything else). */
@@ -503,16 +574,19 @@ export class Tasks extends Emitter<TasksEvents> {
     call: ToolCallPart
     tool: Tool
     ctxBase: ToolContext
+    params: unknown
     round: symbol
   }): InternalTask {
     // oxlint-disable-next-line sort-keys -- semantic field order
     const task = this.#allocate({
-      id: uuidv7(),
+      id: opts.call.taskId ?? uuidv7(),
+      call: opts.call,
+      callId: opts.call.id,
       type: opts.tool.name,
       desc: descOfCall(opts.call),
       round: opts.round,
     })
-    this.#dispatch(task, opts.tool, opts.call, opts.ctxBase)
+    this.#dispatch(task, opts.tool, opts.ctxBase, opts.params)
     return task
   }
 
@@ -523,14 +597,15 @@ export class Tasks extends Emitter<TasksEvents> {
     tool: Tool,
     call: ToolCallPart,
     ctxBase: ToolContext
-  ): Promise<ToolResult | undefined> {
+  ): Promise<{ params: unknown } | { error: ToolResult }> {
     const ctx: ToolContext = { ...ctxBase, name: tool.name, tasks: this }
     let params: unknown
     try {
       params = await tool.validator.validateParams(call.params)
       await tool.preflight?.(params, ctx)
+      return { params }
     } catch (error) {
-      return toErrorResult(error)
+      return { error: toErrorResult(error) }
     }
   }
 
@@ -540,63 +615,86 @@ export class Tasks extends Emitter<TasksEvents> {
    *  reused so identifiers stay stable across the pending → running
    *  transition.
    *
-   *  Delegates the validate/call/error machinery to `runTool` (in
-   *  streaming mode) so there's one source of truth. The task's status
+   *  Delegates validation/call/error normalization to `runTool`. The task's status
    *  is flipped to `running` synchronously — the round loop reads it
    *  right after `#start` returns to decide chain heads, and we want
    *  that read to see the post-launch state, not the allocation default.
-   *  Async resolution either keeps it `running` (streamable returned)
-   *  or transitions to `done` (sync result or error). */
-  #dispatch(task: InternalTask, tool: Tool, call: ToolCallPart, ctxBase: ToolContext): void {
+   *  The async return or failure transitions it to `done`. */
+  #dispatch(task: InternalTask, tool: Tool, ctxBase: ToolContext, params: unknown): void {
     if (task.status === "done") return
     const controller = new AbortController()
     task.controller = controller
     const signal = ctxBase.signal
       ? AbortSignal.any([ctxBase.signal, controller.signal])
       : controller.signal
+    task.signal = signal
     const ctx: ToolContext = { ...ctxBase, signal, taskId: task.id, tasks: this }
-    task.startedAt = Date.now()
     task.status = "running"
     if (signal.aborted) {
-      this.done(
-        task.id,
-        toErrorResult(new AiError({ code: "TASK_ABORTED", message: "task cancelled" }))
-      )
+      this.done(task.id, abortedResult(signal))
       return
     }
 
-    const dispatchPromise = runTool(tool, call.params, ctx, { preflight: false, streaming: true })
-
-    void dispatchPromise.then(
-      (settled) => {
-        if (isStreamable(settled)) {
-          // Long-running — hold the streamable for partial snapshots /
-          // abort, wire its completion back through done().
-          task.streamable = settled
-          if (controller.signal.aborted) settled.abort()
-          settled.done.then(
-            () => {
-              const snap = settled.poll()
-              this.done(task.id, {
-                content: snap.content,
-                error: snap.error,
-                isError: snap.isError,
-                meta: snap.meta,
-              })
-            },
-            // `done` shouldn't reject by contract; treat as internal bug.
-            (error: unknown) => this.done(task.id, toErrorResult(error))
-          )
-          return
-        }
-        // Sync path: validation error, sync return, or thrown error —
-        // runTool has already formatted everything into a ToolResult.
-        this.done(task.id, settled)
+    task.startedAt = Date.now()
+    void this.emit("task-update", { task: toTaskInfo(task) })
+    void this.emit("task-start", {
+      task: toTaskInfo(task) as Extract<TaskInfo, { status: "running" }>,
+    })
+    ctx.update = (update) => this.#update(task, update)
+    ctx.onPoll = (produce) => {
+      if (task.status === "running" && this.#map.get(task.id) === task) {
+        task.poll = produce
+        task.hasPoll = true
+      }
+    }
+    if (ctx.signal?.aborted) {
+      this.done(task.id, abortedResult(signal))
+      return
+    }
+    void runTool(tool, params, ctx, { preflight: false, validated: true }).then(
+      (result) => {
+        if (this.#map.get(task.id) === task) this.done(task.id, result)
       },
-      // The permission gate threw (or AiError leaked from runTool).
-      // Either way, format and settle the task.
-      (error: unknown) => this.done(task.id, toErrorResult(error))
+      (error: unknown) => {
+        if (this.#map.get(task.id) === task) this.done(task.id, toErrorResult(error))
+      }
     )
+  }
+
+  #update(task: InternalTask, update: ToolUpdate): void {
+    if (task.status !== "running" || this.#map.get(task.id) !== task) return
+    const result = structuredClone({ ...toToolResult(update), partial: true })
+    task.result = result
+    if (
+      typeof update === "string" ||
+      Array.isArray(update) ||
+      update.content !== undefined ||
+      update.result !== undefined ||
+      update.error !== undefined
+    ) {
+      task.output = result
+    }
+    void this.emit("task-update", { task: toTaskInfo(task) })
+    void this.emit("task-progress", {
+      task: toTaskInfo(task) as Extract<TaskInfo, { status: "running" }> & { result: ToolResult },
+    })
+  }
+
+  /** Consume only at a model delivery boundary; compare canonical revisions, not projections. */
+  #takeResult(task: InternalTask): ToolResult {
+    try {
+      // A delivery projection must not hide an execution failure.
+      let result = task.output ?? { content: "", partial: task.status !== "done" }
+      if (task.status === "done" && task.result?.isError) result = task.result
+      else if (task.poll) result = { ...toToolResult(task.poll()), partial: task.status !== "done" }
+      const snapshot = structuredClone(result)
+      task.delivered = structuredClone(task.output)
+      return snapshot
+    } catch (error) {
+      return { ...toErrorResult(error), partial: task.status !== "done" }
+    } finally {
+      if (task.status === "done") task.poll = undefined
+    }
   }
 
   /** Walk pending tasks; start any whose `dependsOn` just completed.
@@ -605,7 +703,7 @@ export class Tasks extends Emitter<TasksEvents> {
   #startReadyDependents(completedId: string, completedResult: ToolResult): void {
     for (const t of this.#map.values()) {
       if (t.status !== "pending" || t.waitingFor !== completedId) continue
-      if (completedResult.isError) {
+      if (completedResult.isError || this.#map.get(completedId)?.signal?.aborted) {
         // Skip dependent — its predecessor failed.
         this.done(
           t.id,
@@ -626,33 +724,35 @@ export class Tasks extends Emitter<TasksEvents> {
   async #startPending(task: InternalTask): Promise<void> {
     const pending = task.pending
     if (!pending) return
-    if (pending.tool.preflight) {
-      const preflight = await this.#preflight(pending.tool, pending.call, pending.ctx)
-      if (preflight) {
-        this.done(task.id, preflight)
-        return
-      }
+    const prepared = await this.#preflight(pending.tool, pending.call, pending.ctx)
+    if ("error" in prepared) {
+      this.done(task.id, prepared.error)
+      return
     }
 
     // Starting a dependent doesn't end its round. Only run() releases
     // ownership when it returns a placeholder rather than a final result.
     task.pending = undefined
     task.waitingFor = undefined
-    this.#dispatch(task, pending.tool, pending.call, pending.ctx)
+    this.#dispatch(task, pending.tool, pending.ctx, prepared.params)
   }
 
   /** Build a `ToolResultPart` for a task at round-end. Done tasks pass
    *  through their captured result; still-running tasks get a snapshot
-   *  from the streamable (if any) plus a placeholder note for the model. */
+   *  from the latest model-eligible update plus a placeholder note. */
   #buildPart(call: ToolCallPart, task: InternalTask): ToolResultPart {
     if (task.status === "done" && task.result) {
+      const result = this.#takeResult(task)
       return {
-        content: task.result.content,
-        error: task.result.error,
+        content: result.content,
+        error: result.error,
         id: call.id,
-        isError: task.result.isError,
-        meta: stampTaskMeta(task.result.meta, task),
+        isError: result.isError,
+        meta: stampTaskMeta(result.meta, task),
         name: call.name,
+        partial: false,
+        result: result.result,
+        taskId: task.id,
         type: "tool-result",
       }
     }
@@ -667,11 +767,13 @@ export class Tasks extends Emitter<TasksEvents> {
         isError: false,
         meta: stampTaskMeta(undefined, task),
         name: call.name,
+        partial: true,
+        taskId: task.id,
         type: "tool-result",
       }
     }
 
-    // Running: capture whatever the streamable has so far (partial output)
+    // Running: capture the latest model-eligible snapshot
     // and append a `<task>` MetaPart with an explicit "still running"
     // hint. Without the hint, models tend to treat partial output as a
     // final answer and respond prematurely; with it they see the state
@@ -679,7 +781,7 @@ export class Tasks extends Emitter<TasksEvents> {
     // system message. Tagged `<task>` for symmetry with the pending /
     // task_list / heartbeat / task-done entries — same shape everywhere
     // a task surfaces.
-    const snap = task.streamable?.poll()
+    const snap = this.#takeResult(task)
     const baseContent = partialContentFrom(snap)
     const trailer: MetaPart = {
       content:
@@ -687,7 +789,7 @@ export class Tasks extends Emitter<TasksEvents> {
         "will arrive as a system message when the task completes; you " +
         "do not need to poll. Continue with other work or wait.",
       data: {
-        ...toTaskInfo(task),
+        ...toTaskInfo(task, false),
       },
       tag: "task",
       type: "meta",
@@ -703,8 +805,11 @@ export class Tasks extends Emitter<TasksEvents> {
       content: parts,
       id: call.id,
       isError: false,
-      meta: stampTaskMeta(snap?.meta, task),
+      meta: stampTaskMeta(snap.meta, task),
       name: call.name,
+      partial: true,
+      result: snap.result,
+      taskId: task.id,
       type: "tool-result",
     }
   }
@@ -734,10 +839,10 @@ function stampTaskMeta(
   }
 }
 
-/** Build the "running" placeholder content from a streamable snapshot.
+/** Build the "running" placeholder content from a detached snapshot.
  *  Empty string when there's nothing yet to show; copies the parts
  *  array so downstream mutation of the result message can't reach back
- *  into the streamable's accumulator. */
+ *  into task-owned state. */
 function partialContentFrom(
   snap: { content: ToolResult["content"] } | undefined
 ): ToolResultPart["content"] {
@@ -758,6 +863,12 @@ function descOfCall(call: ToolCallPart): string {
   return call.name
 }
 
+function abortedResult(signal: AbortSignal): ToolResult {
+  const reason = signal.reason
+  const message = reason === undefined ? "task cancelled" : toError(reason).message
+  return toErrorResult(new AiError({ cause: reason, code: "TASK_ABORTED", message }))
+}
+
 /** Synthesize the tool-result payload returned when the model calls a
  *  tool that wasn't registered for this turn. Same shape the previous
  *  `unknownToolResult` helper produced; inlined here to keep `tasks.ts`
@@ -768,13 +879,6 @@ function unknownToolResult(name: string): ToolResult {
     message: `no tool named "${name}" is registered for this turn`,
   })
   return toErrorResult(err)
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => {
-    const t = setTimeout(r, ms)
-    t.unref()
-  })
 }
 
 /** Render an array of `TaskInfo` as a `<tasks>` MetaPart for the model
@@ -795,34 +899,43 @@ function omitResult(key: string, value: unknown): unknown {
   return key === "result" ? undefined : value
 }
 
-function toTaskInfo(task: InternalTask): TaskInfo {
-  const { id, status, type, desc } = task
+function hasNewResult(task: InternalTask): boolean {
+  return task.output !== undefined && !isDeepStrictEqual(task.output, task.delivered)
+}
+
+function toTaskInfo(task: InternalTask, includeResult = true): TaskInfo {
+  const { id, callId, status, type, desc } = task
   const end = task.finishedAt ?? Date.now()
   const elapsedMs = end - task.queuedAt
   if (status === "running") {
     return {
+      callId,
       desc,
       durationMs: end - task.startedAt!,
       elapsedMs,
-      hasNewOutput: task.streamable?.hasNew?.(),
+      hasNewResult: hasNewResult(task),
+      hasPoll: task.hasPoll,
       id,
+      result: includeResult ? structuredClone(task.result) : undefined,
       status,
       type,
     }
   }
   if (status === "pending") {
-    return { desc, elapsedMs, id, status, type, waitingFor: task.waitingFor ?? "" }
+    return { callId, desc, elapsedMs, id, status, type, waitingFor: task.waitingFor ?? "" }
   }
   // status === "done" — `result` is set by `done()` before status flips,
   // so the `?? toErrorResult(...)` is just a defensive fallback for
   // a malformed record (shouldn't happen in practice).
   return {
+    callId,
     desc,
     durationMs: task.startedAt === undefined ? undefined : end - task.startedAt,
     elapsedMs,
+    hasPoll: task.hasPoll,
     id,
     result:
-      task.result ??
+      structuredClone(task.result) ??
       toErrorResult(
         new AiError({
           code: "INTERNAL",
@@ -854,8 +967,8 @@ function toTaskInfo(task: InternalTask): TaskInfo {
  *  the result degrades to a `[image]` placeholder via
  *  `stringifyContent` — best-effort, model still sees *something* was
  *  there. */
-function formatTaskCompletion(task: DoneTaskInfo): (TextPart | MetaPart)[] {
-  const { result, ...header } = task
+function formatTaskCompletion(task: DoneTaskInfo, result: ToolResult): (TextPart | MetaPart)[] {
+  const { result: _canonical, ...header } = task
   const parts: (TextPart | MetaPart)[] = [{ data: header, tag: "task", type: "meta" }]
   const bodyText = stringifyContent(result.content)
   if (bodyText !== "") parts.push({ text: bodyText, type: "text" })
@@ -863,9 +976,12 @@ function formatTaskCompletion(task: DoneTaskInfo): (TextPart | MetaPart)[] {
 }
 
 /** Build an `inject`-ready system message for a finished task. */
-export function taskCompletionMessage(task: DoneTaskInfo): Message<"system"> {
+export function taskCompletionMessage(
+  task: DoneTaskInfo,
+  result: ToolResult = task.result
+): Message<"system"> {
   return {
-    content: formatTaskCompletion(task),
+    content: formatTaskCompletion(task, result),
     kind: "task",
     meta: { taskId: task.id },
     role: "system",

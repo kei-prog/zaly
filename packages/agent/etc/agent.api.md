@@ -18,22 +18,25 @@ import { CollectOptions } from '@zaly/ai';
 import { Content } from '@zaly/ai';
 import { Emitter } from '@zaly/shared';
 import { Envelope } from '@zaly/shared';
+import { ErrorInfo } from '@zaly/ai';
 import { FinishReason } from '@zaly/ai';
+import { JsonObject } from '@zaly/shared/json';
 import { Logger } from '@zaly/shared/logger';
 import { MaybeGetter } from '@zaly/shared';
 import { MaybePromise } from '@zaly/shared';
 import { Message } from '@zaly/ai';
-import { MetaOf } from '@zaly/ai';
 import { MetaPart } from '@zaly/ai';
 import { Model } from '@zaly/ai';
 import { ModelSpec } from '@zaly/ai';
 import { ParamsOf } from '@zaly/ai';
 import { ReasoningEffort } from '@zaly/ai';
 import { Registry } from '@zaly/shared/registry';
+import { ResultOf } from '@zaly/ai';
 import { Role } from '@zaly/ai';
 import { SandboxViolationEvent } from '@anthropic-ai/sandbox-runtime';
 import { StreamEvent } from '@zaly/ai';
 import { StreamOptions } from '@zaly/ai';
+import { TextPart } from '@zaly/ai';
 import { TokenCount as TokenCount_2 } from '@zaly/ai';
 import { Tool } from '@zaly/ai';
 import { ToolCallPart } from '@zaly/ai';
@@ -60,6 +63,9 @@ export class Agent extends Emitter<AgentEvents> {
     readonly depth: number;
     dispose(): Promise<void>;
     // (undocumented)
+    init(): Promise<void>;
+    get initialized(): boolean;
+    // (undocumented)
     get lastStop(): AgentStop | undefined;
     readonly maxDepth: number;
     get messages(): readonly Message[];
@@ -73,7 +79,6 @@ export class Agent extends Emitter<AgentEvents> {
     get pressure(): ContextPressure;
     // (undocumented)
     prompt(): Promise<string[]>;
-    // (undocumented)
     get queued(): number;
     // (undocumented)
     reset(): Promise<void>;
@@ -90,10 +95,6 @@ export class Agent extends Emitter<AgentEvents> {
     get session(): Session;
     // (undocumented)
     get signal(): AbortSignal | undefined;
-    // (undocumented)
-    start(): Promise<void>;
-    // (undocumented)
-    get started(): boolean;
     // (undocumented)
     get status(): AgentStatus;
     step(): Promise<StepResult>;
@@ -113,7 +114,7 @@ export class Agent extends Emitter<AgentEvents> {
         sandbox?: false;
     }): Promise<{
         call: ToolCallPart<T["name"], ParamsOf<T>>;
-        result: ToolResult<MetaOf<T>>;
+        result: ResultOf<T>;
         messages: [Message<"system">, Message<"assistant">, Message<"tool">];
     }>;
     waitIdle(timeout?: number): Promise<AgentStatus>;
@@ -172,7 +173,7 @@ export type AgentContextEvents = {
         prev?: Model;
     };
     reasoning: {
-        effort: ReasoningEffort;
+        reasoning: ReasoningEffort;
         prev?: ReasoningEffort;
     };
     "switch-session": {
@@ -198,10 +199,23 @@ export type AgentEvents = {
     status: {
         status: AgentStatus;
     };
+    init: {};
     start: {};
     dispose: {};
     "stream-event": {
         event: StreamEvent;
+    };
+    "message-start": {
+        message: Readonly<Message>;
+        signal?: AbortSignal;
+    };
+    "message-update": {
+        message: Readonly<Message>;
+        signal?: AbortSignal;
+    };
+    "message-end": {
+        message: Message;
+        signal?: AbortSignal;
     };
     "tool-call": {
         readonly id: string;
@@ -214,6 +228,7 @@ export type AgentEvents = {
     };
     "tool-result-before": {
         call: ToolCallPart;
+        requester?: ToolCallPart;
         result: ToolResult;
     };
     "tool-result": {
@@ -234,6 +249,7 @@ export type AgentEvents = {
         turn: number;
         outcome: AgentStopKind;
         reason?: string;
+        readonly continue: boolean;
     };
     stop: AgentStop & {
         usage: TokenCount_2;
@@ -245,6 +261,7 @@ export type AgentEvents = {
         prompt: string[];
         tools: Tool[];
         messages: Message[];
+        signal: AbortSignal;
     };
     pending: {
         messages: Message[];
@@ -594,6 +611,7 @@ export interface PermissionRequest {
 export type Prompt<T extends string | PromptLoader = string | PromptLoader> = {
     name: string;
     text: T;
+    default?: boolean;
 };
 
 // @public (undocumented)
@@ -601,9 +619,13 @@ export class PromptCollection extends BaseCollection<AnyPrompt[], Prompt[], Prom
     // (undocumented)
     list(): Prompt[];
     // (undocumented)
+    missing(prompts?: string[]): string[];
+    // (undocumented)
     render(ctx: PromptCtx & {
         prompts?: string[];
     }): Promise<Prompt<string>[]>;
+    // (undocumented)
+    resolve(prompts?: string[]): Prompt[];
 }
 
 // @public (undocumented)
@@ -778,18 +800,35 @@ export class Skills {
         call: ToolCallPart<string, {
         name: string;
         }>;
-        result: ToolResult<SkillMeta>;
+        result: {
+            content: Content;
+            isError?: boolean;
+            partial?: boolean;
+        } & ((Partial<Pick<{
+            content: (MetaPart | TextPart)[];
+            meta: SkillMeta;
+        }, "meta">> & {
+            error: ErrorInfo;
+            result?: never;
+        }) | ({
+            result?: never;
+        } & Pick<{
+            content: (MetaPart | TextPart)[];
+            meta: SkillMeta;
+        }, "meta"> & {
+            error?: never;
+        }));
         messages: [Message<"system">, Message<"assistant">, Message<"tool">];
     } | undefined>;
     // (undocumented)
     readonly catalog: Map<string, SkillEntry>;
     get dirs(): readonly string[];
     // (undocumented)
-    isActivated(skill: SkillEntry, ctx: ToolContext<SkillMeta>): Promise<boolean>;
+    isActivated(skill: SkillEntry, ctx: ToolContext): Promise<boolean>;
     // (undocumented)
     static load(opts?: SkillsOptions): Promise<Skills>;
     reload(): Promise<this>;
-    tool(): Promise<Tool | undefined>;
+    tool(): Promise<SkillTool | undefined>;
 }
 
 // @public (undocumented)
@@ -800,7 +839,10 @@ export interface SkillsOptions {
 // @public (undocumented)
 export type SkillTool = Tool<{
     name: string;
-}, unknown, SkillMeta>;
+}, {
+    content: (MetaPart | TextPart)[];
+    meta: SkillMeta;
+}>;
 
 // @public
 export type StepKind = "natural" | "tool-calls" | "context-overflow" | "error";
@@ -849,18 +891,21 @@ export type Suggestion = {
 };
 
 // @public
-export function taskCompletionMessage(task: DoneTaskInfo): Message<"system">;
+export function taskCompletionMessage(task: DoneTaskInfo, result?: ToolResult): Message<"system">;
 
 // @public
 export type TaskInfo = {
     id: string;
+    callId?: string;
     type: string;
     desc: string;
     elapsedMs: number;
+    hasPoll?: boolean;
 } & ({
     status: "running";
     durationMs: number;
-    hasNewOutput?: boolean;
+    hasNewResult?: boolean;
+    result?: ToolResult;
 } | {
     status: "pending";
     waitingFor: string;
@@ -905,15 +950,22 @@ export class Tasks extends Emitter<TasksEvents> {
     done(id: string, result: ToolResult): void;
     finished(): readonly DoneTaskInfo[];
     get(id: string): TaskInfo | undefined;
+    getCall(id: string): ToolCallPart | undefined;
+    getForwardedResult(id: string): {
+        call: ToolCallPart;
+        result: ToolResult;
+    } | undefined;
     // (undocumented)
     graceMs: number;
-    hasNewOutput(id: string): boolean;
+    hasNewResult(id: string): boolean;
     // (undocumented)
     get heartbeatMs(): number | undefined;
     set heartbeatMs(value: number | undefined);
     info(): readonly TaskInfo[];
     killAll(): Promise<void>;
-    pollOutput(id: string): ToolResult & {
+    pollOutput(id: string, opts?: {
+        requester?: string;
+    }): ToolResult & {
         running: boolean;
     };
     remove(id: string): boolean;
@@ -931,11 +983,30 @@ export type TasksEvents = {
     "task-added": {
         task: TaskInfo;
     };
+    "task-start": {
+        task: Readonly<Extract<TaskInfo, {
+            status: "running";
+        }>>;
+    };
+    "task-progress": {
+        task: Readonly<Extract<TaskInfo, {
+            status: "running";
+        }> & {
+            result: ToolResult;
+        }>;
+    };
+    "task-settled": {
+        task: Readonly<DoneTaskInfo>;
+    };
     "task-removed": {
         task: TaskInfo;
     };
     "task-done": {
         task: DoneTaskInfo;
+        result: ToolResult;
+    };
+    "task-update": {
+        task: TaskInfo;
     };
     heartbeat: {
         running: readonly TaskInfo[];
@@ -1008,14 +1079,23 @@ export class TokenUsage implements Usage {
 
 // @public (undocumented)
 export class ToolCollection extends BaseCollection<AnyTool[], AnyTool[], Tool> {
+    constructor(defaults: string[]);
+    // (undocumented)
+    get defaults(): readonly AnyTool[];
     // (undocumented)
     list(): AnyTool[];
     // (undocumented)
     load(tools?: AnyTool[]): Promise<Tool[]>;
+    // (undocumented)
+    missing(tools?: string[]): AnyTool[];
+    // (undocumented)
+    resolve(tools?: string[]): AnyTool[];
+    // (undocumented)
+    get resolved(): AnyTool[];
 }
 
 // @public (undocumented)
-export function toolCollection(): Promise<ToolCollection>;
+export function toolCollection(defaults: string[]): Promise<ToolCollection>;
 
 // @public
 export interface ToolInit {

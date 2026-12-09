@@ -726,17 +726,16 @@ export function appActions({ app }: { app: App }) {
     "tool.inspect": defineAction({
       args: {
         id: {
-          desc: "Tool hint number (e.g. 3 or #3); omit to pick from recent tools",
+          desc: "Tool hint number (e.g. 3 or #3); omit for on-screen hints",
           positional: true,
           type: "string",
         },
       },
       cmd: "tool",
-      desc: "Inspect full command and output of a collapsed #N tool call in an overlay.",
+      desc: "Show on-screen hint labels over visible tools (or inspect #N directly) to view full output.",
       fn: async ({ args }) => {
-        const { formatToolEntryDesc, formatToolEntryLabel, parseToolHint } =
-          await import("./tool-history.ts")
-        const { openToolViewer } = await import("./widgets/tool-viewer.ts")
+        const [{ formatToolEntryDesc, formatToolEntryLabel, parseToolHint }, { openToolViewer }] =
+          await Promise.all([import("./tool-history.ts"), import("./widgets/tool-viewer.ts")])
         const history = app.toolHistory
         if (history.size === 0) {
           app.notify("No tool calls recorded in this session yet.", { level: "info" })
@@ -761,17 +760,26 @@ export function appActions({ app }: { app: App }) {
           return
         }
 
-        const entries = history.list()
-        const picked = await app.pick({
-          items: entries.map((entry) => ({
-            desc: formatToolEntryDesc(entry),
-            entry,
-            name: formatToolEntryLabel(entry),
-            text: `${entry.hint} ${entry.view.name} ${formatToolEntryLabel(entry)} ${entry.view.desc}`,
-          })),
-          title: `Inspect tool output (${entries.length})`,
-        })
-        if (picked) openToolViewer(app, picked.entry)
+        const openPicker = async () => {
+          const entries = history.list()
+          const picked = await app.pick({
+            items: entries.map((entry) => ({
+              desc: formatToolEntryDesc(entry),
+              entry,
+              name: formatToolEntryLabel(entry),
+              text: `${entry.hint} ${entry.view.name} ${formatToolEntryLabel(entry)} ${entry.view.desc}`,
+            })),
+            title: `Inspect tool output (${entries.length})`,
+          })
+          if (picked) openToolViewer(app, picked.entry)
+        }
+
+        const { openToolHints } = await import("./widgets/tool-hints.ts")
+        if (openToolHints(app, { onFallbackList: openPicker })) {
+          return
+        }
+
+        await openPicker()
       },
       keys: ["ctrl-o"],
     }),

@@ -1,6 +1,6 @@
 import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { App } from "../app.ts"
-import type { ToolHistoryEntry } from "../tool-history.ts"
+import type { ToolHistory, ToolHistoryEntry } from "../tool-history.ts"
 
 import { memo, signal } from "@zaly/tui"
 import { formatText } from "@zaly/tui/text"
@@ -11,6 +11,7 @@ import { text } from "@zaly/tui/widgets/text"
 import { formatToolEntryText, toolEntryStatus } from "../tool-history.ts"
 
 export type ToolViewerOpts = {
+  history?: ToolHistory
   maxBodyRows?: number
   onCopy?: (content: string) => void | Promise<void>
 }
@@ -19,17 +20,35 @@ export type ToolViewerOpts = {
  * Scrollable overlay that displays the full command/arguments and untruncated
  * output of a recorded `#N` tool call.
  */
-export function toolViewerOverlay(entry: ToolHistoryEntry, opts: ToolViewerOpts = {}): Overlay {
+export function toolViewerOverlay(
+  initialEntry: ToolHistoryEntry,
+  opts: ToolViewerOpts = {}
+): Overlay {
+  const current = signal<ToolHistoryEntry>(initialEntry)
   const offset = signal(0)
-  const fullText = memo(() => formatToolEntryText(entry))
-  const status = memo(() => toolEntryStatus(entry))
+  const fullText = memo(() => formatToolEntryText(current.get()))
+  const status = memo(() => toolEntryStatus(current.get()))
   const maxBodyRows = () => Math.max(4, opts.maxBodyRows ?? 22)
 
   let lastMaxOffset = 0
   const clamp = (value: number) => Math.max(0, Math.min(value, lastMaxOffset))
   const scrollBy = (delta: number) => offset.set((prev) => clamp(prev + delta))
 
+  const stepEntry = (delta: -1 | 1) => {
+    const history = opts.history
+    if (!history) return
+    // Chronological order (oldest -> newest) so `[` goes older and `]` goes newer.
+    const entries = history.list().toReversed()
+    const idx = entries.findIndex((e) => e.hint === current.get().hint)
+    if (idx === -1) return
+    const nextIdx = idx + delta
+    if (nextIdx < 0 || nextIdx >= entries.length) return
+    current.set(entries[nextIdx]!)
+    offset.set(0)
+  }
+
   const header = text(({ style }) => {
+    const entry = current.get()
     const st = status()
     let badge = style.success("[ok]")
     if (st === "error") badge = style.error("[error]")
@@ -56,14 +75,15 @@ export function toolViewerOverlay(entry: ToolHistoryEntry, opts: ToolViewerOpts 
     const start = Math.min(offset.get(), Math.max(0, total - rows))
     const end = Math.min(total, start + rows)
     const range = total === 0 ? "0/0" : `${start + 1}-${end}/${total}`
-    const hint = "j/k scroll · Ctrl-D/U page · g/G top/end · y copy · q/Esc close"
+    const navHint = opts.history ? " · [/] prev/next" : ""
+    const hint = `j/k scroll · Ctrl-D/U page · g/G top/end${navHint} · y copy · q/Esc close`
     return `${ctx.style.muted(`Lines ${range}`)}  ${ctx.style.dim(hint)}`
   })
 
   const node = overlay(
     {
       border: "rounded",
-      borderTitle: `#${entry.hint} ${entry.view.name}`,
+      borderTitle: memo(() => `#${current.get().hint} ${current.get().view.name}`),
       borderTitleAlign: "left",
       borderTitleStyle: "accent",
       horizontalAnchor: "center",
@@ -113,6 +133,11 @@ export function toolViewerOverlay(entry: ToolHistoryEntry, opts: ToolViewerOpts 
         fn: () => scrollBy(1),
         keys: ["j", "down"],
       },
+      "tool-viewer.next": {
+        desc: "Inspect next tool",
+        fn: () => stepEntry(1),
+        keys: ["]"],
+      },
       "tool-viewer.page-down": {
         desc: "Page down",
         fn: () => scrollBy(Math.max(1, Math.floor(maxBodyRows() / 2))),
@@ -122,6 +147,11 @@ export function toolViewerOverlay(entry: ToolHistoryEntry, opts: ToolViewerOpts 
         desc: "Page up",
         fn: () => scrollBy(-Math.max(1, Math.floor(maxBodyRows() / 2))),
         keys: ["ctrl-u", "pageup"],
+      },
+      "tool-viewer.prev": {
+        desc: "Inspect previous tool",
+        fn: () => stepEntry(-1),
+        keys: ["["],
       },
       "tool-viewer.top": {
         desc: "Jump to top",
@@ -142,6 +172,7 @@ export function openToolViewer(app: App, entry: ToolHistoryEntry): Overlay {
   const maxBodyRows = Math.max(6, Math.floor(terminalRows * 0.65) - 6)
   const node = app.renderer.overlay.open(() =>
     toolViewerOverlay(entry, {
+      history: app.toolHistory,
       maxBodyRows,
       onCopy: (content) => app.yank(content),
     })

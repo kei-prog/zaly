@@ -223,6 +223,9 @@ export type AcpToolCallUpdate = {
 
 export type AcpAvailableCommand = {
   description?: string
+  input?: {
+    hint?: string
+  }
   name: string
 }
 

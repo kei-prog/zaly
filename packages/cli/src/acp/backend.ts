@@ -39,6 +39,7 @@ export type AcpSelectChoice = {
 }
 
 export type AcpBackendEvents = {
+  commands: { commands: readonly AcpAvailableCommand[] }
   message: { message: Message }
   pending: { messages: Message[] }
   "pending-discard": { messages: Message[] }
@@ -998,6 +999,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       case "available_commands_update": {
         if (Array.isArray(update.availableCommands)) {
           this.#availableCommands = update.availableCommands
+          void this.emit("commands", { commands: this.#availableCommands })
+          void this.emit("state", {})
         }
         return
       }

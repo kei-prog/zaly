@@ -15,7 +15,7 @@ import { codeToAnsi, shikiTheme } from "@zaly/tui"
 import { text } from "@zaly/tui/widgets/text"
 import { defineCommand, renderUsage } from "citty"
 
-const actionRe = () => /^(\/)([a-zA-Z_:-]+)(?:\s+(.*))?$/
+const actionRe = () => /^(\/)([a-zA-Z0-9_:-]+)(?:\s+([\s\S]*))?$/
 
 export class ActionsComposer implements ComposerPlugin {
   name = "actions"
@@ -56,7 +56,7 @@ export class ActionsComposer implements ComposerPlugin {
       ctx.app.notify(`Unknown action: \`${name}\`.`, { level: "error" })
       return
     }
-    const actionCtx: ActionCtx = { id: action.id, source: "input" }
+    const actionCtx: ActionCtx = { id: action.id, rawArgs: args, source: "input" }
     if (action.args) {
       const { argsParse } = await import("@zaly/shared/args")
       const def: ArgsOpts = { help: { short: "h", type: "boolean" }, ...action.args }

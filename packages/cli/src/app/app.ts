@@ -410,13 +410,19 @@ export class App {
   }
 
   async initAcp(): Promise<void> {
-    const [{ AcpBackend, acpAgentState }, { resolveAcpAgent }, { attachStream }, { allowAcp }] =
-      await Promise.all([
-        import("../acp/backend.ts"),
-        import("../acp/presets.ts"),
-        import("./stream.ts"),
-        import("./permissions.ts"),
-      ])
+    const [
+      { AcpBackend, acpAgentState },
+      { resolveAcpAgent },
+      { attachStream },
+      { allowAcp },
+      { attachAcpCommands },
+    ] = await Promise.all([
+      import("../acp/backend.ts"),
+      import("../acp/presets.ts"),
+      import("./stream.ts"),
+      import("./permissions.ts"),
+      import("./acp-commands.ts"),
+    ])
 
     const agent = resolveAcpAgent({
       agent: this.ctx.effectiveAgent,
@@ -454,6 +460,8 @@ export class App {
 
     this.#ctx.acp = backend
     acpAgentState(backend, this.#state)
+    const detachAcpCommands = attachAcpCommands(this, backend)
+    this.ctx.events.on("exit", detachAcpCommands)
     backend.on("stop", ({ error, kind }) => {
       if (kind === "error" && error) this.notify(error.message, { level: "error" })
     })
@@ -462,6 +470,7 @@ export class App {
     try {
       await backend.start()
     } catch (error) {
+      detachAcpCommands()
       this.#ctx.acp = undefined
       await backend.dispose()
       throw error

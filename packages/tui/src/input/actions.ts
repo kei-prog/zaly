@@ -25,6 +25,8 @@ export type ActionCtx<T extends ArgsOpts = ArgsOpts, N = void> = {
   readonly source: "key" | "programmatic" | (string & {})
   /** When `source === "key"`, the originating routed key event. */
   readonly key?: RoutedKey
+  /** Raw unparsed argument text after `/cmd ` when dispatched from the slash composer. */
+  rawArgs?: string
   args?: ArgsResult<T>
 } & (N extends Node
   ? {

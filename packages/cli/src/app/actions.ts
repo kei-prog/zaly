@@ -343,10 +343,12 @@ export function appActions({ app }: { app: App }) {
     "app.compact": {
       cmd: "compact",
       desc: "Summarize older history while preserving recent messages.",
-      fn: () => {
+      fn: ({ rawArgs }) => {
         if (app.acp) {
           if (app.acp.hasCommand("compact")) {
-            app.acp.send({ content: "/compact", role: "user" })
+            const trimmed = rawArgs?.trim()
+            const content = trimmed ? `/compact ${trimmed}` : "/compact"
+            app.acp.send({ content, role: "user" })
             void app.acp.waitIdle()
             return
           }

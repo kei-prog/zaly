@@ -43,6 +43,7 @@ export function resolveNodeBinary(env: NodeJS.ProcessEnv = process.env): string 
   const fallbacks = [
     join(home, ".local/share/mise/shims/node"),
     join(home, ".asdf/shims/node"),
+    "/opt/homebrew/bin/node",
     "/usr/local/bin/node",
     "/usr/bin/node",
   ]

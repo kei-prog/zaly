@@ -89,7 +89,7 @@ export function mainCommand(cli = new Cli()) {
       agent: {
         type: "string",
         description:
-          "External ACP agent to run instead of zaly's built-in agent (e.g. agy, opencode, or a key from `agents` in config.json)",
+          "External ACP agent to run instead of zaly's built-in agent (e.g. agy, claude, opencode, or a key from `agents` in config.json)",
       },
       "agent-cmd": {
         type: "string",

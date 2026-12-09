@@ -44,6 +44,8 @@ export class App {
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
   #programStatus?: { dispose: () => void }
+  #acpCleanup?: () => void
+  #acpStream?: { attach: () => unknown; reset: () => void }
 
   private constructor(ctx: CliContext) {
     this.#ctx = ctx
@@ -428,6 +430,7 @@ export class App {
       agent: this.ctx.effectiveAgent,
       agentCmd: this.ctx.flags.agentCmd,
       configured: this.$.agents,
+      env: this.ctx.systemEnv,
     })
     if (!agent) throw new Error("ACP agent configuration could not be resolved")
 
@@ -458,19 +461,30 @@ export class App {
       version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
     })
 
-    this.#ctx.acp = backend
-    acpAgentState(backend, this.#state)
-    const detachAcpCommands = attachAcpCommands(this, backend)
-    this.ctx.events.on("exit", detachAcpCommands)
-    backend.on("stop", ({ error, kind }) => {
-      if (kind === "error" && error) this.notify(error.message, { level: "error" })
+    this.ctx.events.on("exit", () => {
+      this.#acpCleanup?.()
+      this.#acpCleanup = undefined
     })
-    attachStream(this)
+
+    this.#ctx.acp = backend
+    const detachState = acpAgentState(backend, this.#state)
+    const detachCommands = attachAcpCommands(this, backend)
+    const onStop = ({ error, kind }: { error?: Error; kind: string }) => {
+      if (kind === "error" && error) this.notify(error.message, { level: "error" })
+    }
+    backend.on("stop", onStop)
+    this.#acpCleanup = () => {
+      backend.off("stop", onStop)
+      detachCommands()
+      detachState()
+    }
+    this.#acpStream = attachStream(this)
 
     try {
       await backend.start()
     } catch (error) {
-      detachAcpCommands()
+      this.#acpCleanup()
+      this.#acpCleanup = undefined
       this.#ctx.acp = undefined
       await backend.dispose()
       throw error
@@ -479,6 +493,112 @@ export class App {
     if (this.isExiting()) {
       await backend.dispose()
     }
+  }
+
+  /**
+   * Live-switch the active ACP backend to another configured/built-in agent
+   * without restarting Zaly. Keeps the previous session untouched if the new
+   * agent fails to initialize.
+   */
+  async switchAcpAgent(
+    agentId: string,
+    opts?: { agentTools?: boolean | readonly string[] }
+  ): Promise<AcpBackend> {
+    const [
+      { AcpBackend, acpAgentState },
+      { resolveAcpAgent },
+      { resolveAcpBridgeTools },
+      { attachStream },
+      { allowAcp },
+      { attachAcpCommands },
+    ] = await Promise.all([
+      import("../acp/backend.ts"),
+      import("../acp/presets.ts"),
+      import("../acp/mcp-server.ts"),
+      import("./stream.ts"),
+      import("./permissions.ts"),
+      import("./acp-commands.ts"),
+    ])
+
+    const agent = resolveAcpAgent({
+      agent: agentId,
+      configured: this.$.agents,
+      env: this.ctx.systemEnv,
+    })
+    if (!agent) throw new Error(`ACP agent \`${agentId}\` could not be resolved`)
+
+    const prev = this.#ctx.acp
+    if (prev) {
+      prev.stop()
+      await prev.waitIdle()
+    }
+
+    const extraMcpServers =
+      this.ctx.flags.mcp === false
+        ? []
+        : await this.ctx.mcp.resolveAcpForwardServers({
+            forwardAll: this.ctx.flags.forwardMcp === true,
+          })
+
+    const tools =
+      opts?.agentTools !== undefined
+        ? resolveAcpBridgeTools(opts.agentTools)
+        : this.ctx.effectiveAgentTools
+
+    const next = new AcpBackend({
+      agent,
+      cwd: this.config.paths.cwd,
+      env: {
+        ...this.ctx.systemEnv,
+        ...agent.env,
+      },
+      extraMcpServers,
+      logger: this.ctx.logger.child("acp"),
+      onPermission: (req) => allowAcp(req, this),
+      resumeLatest: false,
+      stateFile: true,
+      tools,
+      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+    })
+
+    try {
+      await next.start()
+    } catch (error) {
+      await next.dispose()
+      throw error
+    }
+
+    if (this.isExiting()) {
+      await next.dispose()
+      return next
+    }
+
+    this.#acpCleanup?.()
+    this.#acpCleanup = undefined
+    this.#acpStream?.reset()
+    this.#toolHistory.clear()
+    this.#renderer.stream.reset()
+
+    this.#ctx.acp = next
+    const detachState = acpAgentState(next, this.#state)
+    const detachCommands = attachAcpCommands(this, next)
+    const onStop = ({ error, kind }: { error?: Error; kind: string }) => {
+      if (kind === "error" && error) this.notify(error.message, { level: "error" })
+    }
+    next.on("stop", onStop)
+    this.#acpCleanup = () => {
+      next.off("stop", onStop)
+      detachCommands()
+      detachState()
+    }
+    if (this.#acpStream) this.#acpStream.attach()
+    else this.#acpStream = attachStream(this)
+
+    if (prev && prev !== next) {
+      await prev.dispose()
+    }
+
+    return next
   }
 
   async reload(): Promise<void> {

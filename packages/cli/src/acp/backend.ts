@@ -259,8 +259,12 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     return this.#findConfigOption("model")?.currentValue ?? this.#currentModelId
   }
 
+  get currentReasoningId(): string | undefined {
+    return this.#findConfigOption("thought_level")?.currentValue
+  }
+
   get currentReasoning(): ReasoningEffort | undefined {
-    const val = this.#findConfigOption("thought_level")?.currentValue
+    const val = this.currentReasoningId
     return isReasoningEffort(val) ? val : undefined
   }
 
@@ -1021,7 +1025,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 /**
  * Wire an `AcpBackend` to Zaly's reactive `AgentState` / `AppState` store.
  */
-export function acpAgentState(backend: AcpBackend, state: AgentState): void {
+export function acpAgentState(backend: AcpBackend, state: AgentState): () => void {
   const sync = () => {
     state.agentName = backend.agent.label
     state.agentMode = backend.currentModeId
@@ -1033,26 +1037,30 @@ export function acpAgentState(backend: AcpBackend, state: AgentState): void {
     state.usage = backend.usage as unknown as TokenUsage
   }
 
-  backend
-    .on("state", sync)
-    .on("step-end", sync)
-    .on("status", ({ status }) => {
-      const busy = status !== "idle" && status !== "paused"
-      if (busy) {
-        state.lastError = undefined
-      } else if (status === "idle") {
-        state.lastReplyText = backend.lastReplyText || undefined
-      }
-      state.busy = busy
-      state.status = status === "idle" ? "ready" : status
-    })
-    .on("stop", ({ error, kind }) => {
-      if (kind !== "error") return
-      state.lastError = error?.message
-      state.status = "error"
-      state.busy = false
-      if (error) console.error(`${error.name}: ${error.message}`)
-    })
+  const onStatus = ({ status }: { status: AgentStatus }) => {
+    const busy = status !== "idle" && status !== "paused"
+    if (busy) {
+      state.lastError = undefined
+    } else if (status === "idle") {
+      state.lastReplyText = backend.lastReplyText || undefined
+    }
+    state.busy = busy
+    state.status = status === "idle" ? "ready" : status
+  }
+
+  const onStop = ({ error, kind }: AgentStop & { status: AgentStatus }) => {
+    if (kind !== "error") return
+    state.lastError = error?.message
+    state.status = "error"
+    state.busy = false
+    if (error) console.error(`${error.name}: ${error.message}`)
+  }
+
+  backend.on("state", sync).on("step-end", sync).on("status", onStatus).on("stop", onStop)
 
   sync()
+
+  return () => {
+    backend.off("state", sync).off("step-end", sync).off("status", onStatus).off("stop", onStop)
+  }
 }

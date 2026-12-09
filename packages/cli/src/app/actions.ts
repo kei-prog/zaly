@@ -39,9 +39,12 @@ export function appActions({ app }: { app: App }) {
       fn: async () => {
         const acp = app.acp
         if (!acp) {
-          app.notify("`/mode` is available when connected to an ACP agent (e.g. `--agent agy`).", {
-            level: "info",
-          })
+          app.notify(
+            "`/mode` is available when connected to an ACP agent (e.g. `--agent agy` or `--agent claude`).",
+            {
+              level: "info",
+            }
+          )
           return
         }
         const modes = acp.listModes()
@@ -105,7 +108,8 @@ export function appActions({ app }: { app: App }) {
             name: l.name,
             text: l.id,
           }))
-          const active = items.findIndex((i) => i.id === acp.currentReasoning)
+          const activeId = acp.currentReasoningId ?? acp.currentReasoning
+          const active = items.findIndex((i) => i.id === activeId)
           const effort = await app.pick({
             active: active !== -1 ? active : undefined,
             items,
@@ -140,42 +144,119 @@ export function appActions({ app }: { app: App }) {
         await sessionInfo(app)
       },
     },
-    "agent.switch": {
+    "agent.switch": defineAction({
+      args: {
+        target: {
+          desc: "Agent id to switch to (e.g. agy, agy-pure, claude, opencode, local)",
+          positional: true,
+          type: "string",
+        },
+      },
       cmd: "agent",
-      desc: "Switch default agent mode between ACP (agy + tools / pure standard) and built-in non-ACP Zaly.",
-      fn: async () => {
+      desc: "Switch agent between ACP agents (agy, claude, opencode, custom) and built-in non-ACP Zaly.",
+      fn: async ({ args }) => {
+        const { listAvailableAcpAgents } = await import("../acp/presets.ts")
         const acp = app.acp
         const curAgent = acp?.agent.id ?? "local"
         const curTools = (acp?.bridgeTools.length ?? 0) > 0
-        const items = [
-          {
-            desc: "ACP agy with Zaly local MCP tools (grep, find, fetch)",
-            id: "agy-tools",
-            name: "agy + Zaly tools",
-            text: "agy tools mcp grep find fetch",
-          },
-          {
-            desc: "ACP agy without Zaly MCP tools or prompt hints (pure standard agy)",
-            id: "agy-pure",
-            name: "agy (pure standard)",
-            text: "agy pure standard default",
-          },
-          {
-            desc: "Built-in non-ACP Zaly agent (also available anytime via `zaly --local`)",
-            id: "local",
-            name: "local (non-ACP Zaly)",
-            text: "local non-acp builtin zaly",
-          },
-        ]
-        let active = 2
-        if (curAgent === "agy") active = curTools ? 0 : 1
-        const picked = await app.pick({
-          active,
-          items,
-          title: "Select default agent mode",
+        const available = listAvailableAcpAgents(app.ctx.$.agents)
+
+        type AgentChoice = {
+          agentId: string
+          agentTools?: boolean
+          desc: string
+          id: string
+          name: string
+          text: string
+        }
+
+        const items: AgentChoice[] = []
+        for (const entry of available) {
+          if (entry.id === "agy") {
+            items.push(
+              {
+                agentId: "agy",
+                agentTools: true,
+                desc: "ACP agy with Zaly local MCP tools (grep, find, fetch)",
+                id: "agy-tools",
+                name: "agy + Zaly tools",
+                text: "agy tools mcp grep find fetch",
+              },
+              {
+                agentId: "agy",
+                agentTools: false,
+                desc: "ACP agy without Zaly MCP tools or prompt hints (pure standard agy)",
+                id: "agy-pure",
+                name: "agy (pure standard)",
+                text: "agy pure standard default",
+              }
+            )
+            continue
+          }
+          if (entry.id === "claude") {
+            items.push({
+              agentId: "claude",
+              desc: "Claude Code subscription via Claude Agent SDK ACP (@agentclientprotocol/claude-agent-acp)",
+              id: "claude",
+              name: "claude (Claude Code)",
+              text: "claude anthropic code agent sdk acp",
+            })
+            continue
+          }
+          if (entry.id === "opencode") {
+            items.push({
+              agentId: "opencode",
+              desc: "OpenCode ACP server (`opencode acp`)",
+              id: "opencode",
+              name: "opencode",
+              text: "opencode acp",
+            })
+            continue
+          }
+          items.push({
+            agentId: entry.id,
+            desc: `Custom ACP agent (\`${entry.config.command.join(" ")}\`)`,
+            id: entry.id,
+            name: entry.label,
+            text: `${entry.id} ${entry.label} acp custom`,
+          })
+        }
+        items.push({
+          agentId: "local",
+          desc: "Built-in non-ACP Zaly agent (also available anytime via `zaly --local`)",
+          id: "local",
+          name: "local (non-ACP Zaly)",
+          text: "local non-acp builtin zaly",
         })
+
+        let picked: AgentChoice | undefined
+        const requested = args?.target?.trim().toLowerCase()
+        if (requested) {
+          picked =
+            requested === "agy"
+              ? items.find((i) => i.id === (curTools ? "agy-tools" : "agy-pure"))
+              : items.find(
+                  (i) => i.id.toLowerCase() === requested || i.agentId.toLowerCase() === requested
+                )
+          if (!picked) {
+            const valid = items.map((i) => `\`${i.id}\``).join(", ")
+            app.notify(`Unknown agent \`${requested}\`. Available: ${valid}.`, { level: "warn" })
+            return
+          }
+        } else {
+          let active = items.findIndex((i) => i.agentId === curAgent)
+          if (curAgent === "agy") {
+            active = items.findIndex((i) => i.id === (curTools ? "agy-tools" : "agy-pure"))
+          }
+          picked = await app.pick({
+            active: active !== -1 ? active : undefined,
+            items,
+            title: "Select agent",
+          })
+        }
         if (!picked) return
-        if (picked.id === "local") {
+
+        if (picked.agentId === "local") {
           await app.ctx.config.update({ agent: "local" }, "user")
           app.notify(
             acp
@@ -185,31 +266,68 @@ export function appActions({ app }: { app: App }) {
           )
           return
         }
-        const enableTools = picked.id === "agy-tools"
-        await app.ctx.config.update({ agent: "agy", agentTools: enableTools }, "user")
-        if (acp?.agent.id === "agy") {
+
+        const configPatch =
+          picked.agentTools !== undefined
+            ? { agent: picked.agentId, agentTools: picked.agentTools }
+            : { agent: picked.agentId }
+
+        if (acp) {
+          if (acp.agent.id === picked.agentId) {
+            await app.ctx.config.update(configPatch, "user")
+            if (picked.agentTools !== undefined) {
+              const configured = app.ctx.$.agentTools
+              const target =
+                picked.agentTools && Array.isArray(configured) && configured.length > 0
+                  ? configured
+                  : picked.agentTools
+              await app.withLoading(() => acp.setBridgeTools(target))
+              app.notify(
+                picked.agentTools
+                  ? `Switched to **${picked.name}** (\`${acp.bridgeTools.join(", ")}\`) and saved as default.`
+                  : `Switched to **${picked.name}** (Zaly tools off) and saved as default.`,
+                { level: "info" }
+              )
+              return
+            }
+            app.notify(`Already connected to **${picked.name}** and saved as default.`, {
+              level: "info",
+            })
+            return
+          }
+
           const configured = app.ctx.$.agentTools
-          const target =
-            enableTools && Array.isArray(configured) && configured.length > 0
-              ? configured
-              : enableTools
-          await app.withLoading(() => acp.setBridgeTools(target))
-          app.notify(
-            enableTools
-              ? `Switched to **agy + Zaly tools** (\`${acp.bridgeTools.join(", ")}\`) and saved as default.`
-              : "Switched to **pure standard agy** (Zaly tools off) and saved as default.",
-            { level: "info" }
-          )
+          let targetTools: boolean | readonly string[] | undefined
+          if (picked.agentTools !== undefined) {
+            targetTools =
+              picked.agentTools && Array.isArray(configured) && configured.length > 0
+                ? configured
+                : picked.agentTools
+          }
+
+          try {
+            const next = await app.withLoading(() =>
+              app.switchAcpAgent(picked.agentId, { agentTools: targetTools })
+            )
+            await app.ctx.config.update(configPatch, "user")
+            const modelSuffix = next.currentModelId ? ` (\`${next.currentModelId}\`)` : ""
+            app.notify(`Switched to **${picked.name}**${modelSuffix} and saved as default.`, {
+              level: "info",
+            })
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            app.notify(`Failed to switch to **${picked.name}**:\n${msg}`, { level: "error" })
+          }
           return
         }
+
+        await app.ctx.config.update(configPatch, "user")
         app.notify(
-          enableTools
-            ? "Default set to **agy + Zaly tools**. Restart `zaly` to connect."
-            : "Default set to **pure standard agy**. Restart `zaly` to connect.",
+          `Default set to **${picked.name}**. Restart \`zaly\` (or launch \`zaly --agent ${picked.agentId}\`).`,
           { level: "info" }
         )
       },
-    },
+    }),
     "agent.tasks": defineAction({
       args: {
         all: {
@@ -246,7 +364,7 @@ export function appActions({ app }: { app: App }) {
         const acp = app.acp
         if (!acp) {
           app.notify(
-            "`/agent-tools` is for ACP mode (e.g. `agy`). Use `/agent` to switch default mode.",
+            "`/agent-tools` is for ACP mode (e.g. `agy`, `claude`). Use `/agent` to switch default mode.",
             { level: "info" }
           )
           return

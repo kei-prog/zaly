@@ -9,9 +9,16 @@ import type {
 
 import { toParts } from "@zaly/ai"
 
+export type TrackedToolDiff = {
+  newText: string
+  oldText?: string | null
+  path: string
+}
+
 export type TrackedToolCall = {
   call: ToolCallPart
   completed: boolean
+  diff?: TrackedToolDiff
   id: string
   kind?: string
   rawName?: string
@@ -124,6 +131,14 @@ function extractCommand(update: AcpToolCallUpdate, input?: Record<string, unknow
   return update.title ?? ""
 }
 
+function stripSingleCodeFence(raw: string): string {
+  const match = raw.match(/^```[^\n]*\r?\n([\s\S]*?)\r?\n```\s*$/)
+  if (!match) return raw
+  const inner = match[1]
+  if (inner.includes("```")) return raw
+  return inner
+}
+
 function buildToolParams(name: string, update: AcpToolCallUpdate): Record<string, unknown> {
   const input = asRecord(update.rawInput) ?? asRecord(update.args)
   const desc = firstString(input, ["toolSummary", "description", "summary"])
@@ -132,14 +147,14 @@ function buildToolParams(name: string, update: AcpToolCallUpdate): Record<string
     const path = extractPath(update, input)
     return {
       ...(desc ? { description: desc } : {}),
-      path,
+      ...(path ? { path } : {}),
     }
   }
 
   if (name === "bash") {
     const command = extractCommand(update, input)
     return {
-      command,
+      ...(command ? { command } : {}),
       ...(desc && desc !== command ? { description: desc } : {}),
     }
   }
@@ -158,7 +173,7 @@ function buildToolParams(name: string, update: AcpToolCallUpdate): Record<string
       ...(desc ? { description: desc } : {}),
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
-      path,
+      ...(path ? { path } : {}),
     }
   }
 
@@ -168,8 +183,14 @@ function buildToolParams(name: string, update: AcpToolCallUpdate): Record<string
   return update.title ? { target: update.title } : {}
 }
 
-function buildToolResult(name: string, update: AcpToolCallUpdate, call: ToolCallPart): ToolResult {
-  const text = extractToolText(update.content) || extractRawOutputText(update.rawOutput)
+function buildToolResult(
+  name: string,
+  update: AcpToolCallUpdate,
+  call: ToolCallPart,
+  trackedDiff?: TrackedToolDiff
+): ToolResult {
+  const rawText = extractToolText(update.content) || extractRawOutputText(update.rawOutput)
+  const text = name === "bash" || name === "read" ? stripSingleCodeFence(rawText) : rawText
   const rawOut = asRecord(update.rawOutput)
   const exitCode = firstNumber(rawOut, ["exit_code", "exitCode"])
   const isError = update.status === "failed" || (exitCode !== undefined && exitCode !== 0)
@@ -187,7 +208,7 @@ function buildToolResult(name: string, update: AcpToolCallUpdate, call: ToolCall
     }
   }
 
-  const diff = findDiffContent(update.content)
+  const diff = findDiffContent(update.content) ?? trackedDiff
   if (name === "edit" && diff) {
     return {
       content: text || "Edited",
@@ -233,7 +254,12 @@ export function mapToolCallUpdate(
   const name = existing?.call.name ?? resolveToolName(update)
   const prevParams = asRecord(existing?.call.params) ?? {}
   const nextParams = buildToolParams(name, update)
-  const mergedParams = { ...prevParams, ...nextParams }
+  const mergedParams: Record<string, unknown> = { ...prevParams, ...nextParams }
+  if ((name === "edit" || name === "read") && mergedParams.path === undefined) {
+    mergedParams.path = ""
+  } else if (name === "bash" && mergedParams.command === undefined) {
+    mergedParams.command = ""
+  }
 
   const call: ToolCallPart = {
     id: update.toolCallId,
@@ -242,17 +268,27 @@ export function mapToolCallUpdate(
     type: "tool-call",
   }
 
+  const diffFromUpdate = findDiffContent(update.content)
+  const diff: TrackedToolDiff | undefined = diffFromUpdate
+    ? {
+        newText: diffFromUpdate.newText,
+        oldText: diffFromUpdate.oldText,
+        path: diffFromUpdate.path,
+      }
+    : existing?.diff
+
   const completed = update.status === "completed" || update.status === "failed"
   const tracked: TrackedToolCall = {
     call,
     completed: Boolean(existing?.completed) || completed,
+    ...(diff ? { diff } : {}),
     id: update.toolCallId,
     kind: update.kind ?? existing?.kind,
     rawName: update.name ?? existing?.rawName,
     title: update.title ?? existing?.title,
   }
 
-  const result = completed ? buildToolResult(name, update, call) : undefined
+  const result = completed ? buildToolResult(name, update, call, diff) : undefined
   return { result, tracked }
 }
 

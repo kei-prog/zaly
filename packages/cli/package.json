@@ -57,6 +57,7 @@
     "test": "z test"
   },
   "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "^0.115.1",
     "@zaly/agent": "workspace:*",
     "@zaly/ai": "workspace:*",
     "@zaly/config": "workspace:*",

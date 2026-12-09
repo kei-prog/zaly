@@ -193,7 +193,7 @@ export type AcpToolCallContent =
     }
   | {
       newText: string
-      oldText?: string
+      oldText?: string | null
       path: string
       type: "diff"
     }
@@ -225,7 +225,7 @@ export type AcpAvailableCommand = {
   description?: string
   input?: {
     hint?: string
-  }
+  } | null
   name: string
 }
 

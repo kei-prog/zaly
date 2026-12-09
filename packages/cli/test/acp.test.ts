@@ -22,8 +22,14 @@ import {
   buildAgyMcpPromptHint,
   resolveAcpBridgeTools,
 } from "../src/acp/mcp-server.ts"
-import { resolveAcpAgent, splitCommand } from "../src/acp/presets.ts"
+import {
+  listAvailableAcpAgents,
+  resolveAcpAgent,
+  resolveClaudeAcpCommand,
+  splitCommand,
+} from "../src/acp/presets.ts"
 import { isQuotaErrorText } from "../src/acp/state-file.ts"
+import { appActions } from "../src/app/actions.ts"
 import { allowAcp } from "../src/app/permissions.ts"
 import { attachStream } from "../src/app/stream.ts"
 import { footer } from "../src/app/widgets/footer.ts"
@@ -1175,4 +1181,168 @@ test("startup session defaults to fresh and only resumes latest with --resume/-r
   expect(shouldResumeLatest(parseArgs(["-r"], argsDef))).toBe(true)
   expect(shouldResumeLatest(parseArgs(["--resume", "--new"], argsDef))).toBe(false)
   expect(shouldResumeLatest(parseArgs(["--resume", "--session", "sess-1"], argsDef))).toBe(false)
+})
+
+test("resolveAcpAgent includes built-in claude preset backed by bundled claude-agent-acp", () => {
+  const claudeCmd = resolveClaudeAcpCommand()
+  expect(claudeCmd.length).toBeGreaterThanOrEqual(2)
+  expect(claudeCmd.at(-1)).toMatch(/claude-agent-acp[/\\]dist[/\\]index\.js$/)
+
+  const resolved = resolveAcpAgent({ agent: "claude", env: { CLAUDE_CONFIG_DIR: "/tmp/c" } })
+  expect(resolved?.id).toBe("claude")
+  expect(resolved?.label).toBe("claude")
+  expect(resolved?.command.at(-1)).toMatch(/claude-agent-acp[/\\]dist[/\\]index\.js$/)
+
+  const agents = listAvailableAcpAgents({
+    codex: { command: ["codex-acp"], label: "codex" },
+  })
+  expect(agents.map((a) => a.id)).toEqual(["agy", "claude", "opencode", "codex"])
+})
+
+test("mapToolCallUpdate preserves incremental params, caches prior diffs, and strips single fences for claude-agent-acp", () => {
+  // 1) Bash: incremental args followed by empty completion update + console fence
+  const bash1 = mapToolCallUpdate({
+    kind: "execute",
+    name: "Bash",
+    rawInput: {},
+    sessionUpdate: "tool_call",
+    status: "pending",
+    title: "Terminal",
+    toolCallId: "b1",
+  })
+  const bash2 = mapToolCallUpdate(
+    {
+      rawInput: { command: "echo hi", description: "Say hi" },
+      sessionUpdate: "tool_call_update",
+      title: "echo hi",
+      toolCallId: "b1",
+    },
+    bash1.tracked
+  )
+  const bash3 = mapToolCallUpdate(
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "b1",
+    },
+    bash2.tracked
+  )
+  const bashDone = mapToolCallUpdate(
+    {
+      content: [{ content: { text: "```console\nhi\n```", type: "text" }, type: "content" }],
+      rawOutput: "hi",
+      sessionUpdate: "tool_call_update",
+      status: "completed",
+      toolCallId: "b1",
+    },
+    bash3.tracked
+  )
+  expect(bashDone.tracked.call.params).toEqual({ command: "echo hi", description: "Say hi" })
+  expect(bashDone.result).toEqual({ content: "hi" })
+
+  // 2) Write/Edit: diff arrives before completion; completion omits content & rawInput
+  const write1 = mapToolCallUpdate({
+    kind: "edit",
+    name: "Write",
+    rawInput: {},
+    sessionUpdate: "tool_call",
+    status: "pending",
+    title: "Preparing file…",
+    toolCallId: "w1",
+  })
+  const write2 = mapToolCallUpdate(
+    {
+      // oxlint-disable-next-line unicorn/no-null -- claude-agent-acp emits null oldText for new files
+      content: [{ newText: "hello", oldText: null, path: "/tmp/demo.txt", type: "diff" }],
+      locations: [{ path: "/tmp/demo.txt" }],
+      rawInput: { content: "hello", file_path: "/tmp/demo.txt" },
+      sessionUpdate: "tool_call_update",
+      toolCallId: "w1",
+    },
+    write1.tracked
+  )
+  const writeDone = mapToolCallUpdate(
+    {
+      rawOutput: "File created",
+      sessionUpdate: "tool_call_update",
+      status: "completed",
+      toolCallId: "w1",
+    },
+    write2.tracked
+  )
+  expect(writeDone.tracked.call.params).toEqual({ path: "/tmp/demo.txt" })
+  expect(writeDone.result).toEqual({
+    content: "File created",
+    meta: { content: "hello", original: "", path: "/tmp/demo.txt" },
+  })
+
+  // 3) Read: path preserved across empty completion update & code fence unwrapped
+  const read1 = mapToolCallUpdate({
+    kind: "read",
+    name: "Read",
+    rawInput: { file_path: "/tmp/a.ts", limit: 5 },
+    sessionUpdate: "tool_call",
+    status: "pending",
+    toolCallId: "r1",
+  })
+  const readDone = mapToolCallUpdate(
+    {
+      content: [{ content: { text: "```\n1\tconst x = 1\n```", type: "text" }, type: "content" }],
+      sessionUpdate: "tool_call_update",
+      status: "completed",
+      toolCallId: "r1",
+    },
+    read1.tracked
+  )
+  expect(readDone.tracked.call.params).toEqual({ limit: 5, path: "/tmp/a.ts" })
+  expect(readDone.result).toEqual({
+    content: "1\tconst x = 1",
+    meta: { full: false, kind: "read", limit: 5, path: "/tmp/a.ts" },
+  })
+})
+
+test("/agent live-switches ACP backends (e.g. agy -> claude) and preserves config on failure", async () => {
+  const update = vi.fn(async () => {})
+  const notify = vi.fn()
+  const switchAcpAgent = vi.fn(async () => ({ currentModelId: "fable" }))
+  const app = {
+    acp: {
+      agent: { command: ["agy", "acp", "--stdio"], id: "agy", label: "agy" },
+      bridgeTools: ["grep", "find", "fetch"],
+      setBridgeTools: vi.fn(async () => true),
+    },
+    ctx: {
+      $: { agentTools: true, agents: undefined },
+      config: { update },
+    },
+    notify,
+    pick: vi.fn(),
+    renderer: { terminal: { mouse: false } },
+    switchAcpAgent,
+    withLoading: async <T>(fn: () => Promise<T>) => fn(),
+  } as unknown as App
+
+  const actions = appActions({ app })
+  const switchAction = actions["agent.switch"]
+  if (typeof switchAction === "function" || !switchAction.fn) {
+    throw new Error("expected agent.switch action")
+  }
+
+  await switchAction.fn({ args: { target: "claude" } } as never)
+  expect(switchAcpAgent).toHaveBeenCalledWith("claude", { agentTools: undefined })
+  expect(update).toHaveBeenCalledWith({ agent: "claude" }, "user")
+  expect(notify).toHaveBeenCalledWith(
+    expect.stringContaining("claude (Claude Code)"),
+    expect.objectContaining({ level: "info" })
+  )
+
+  // Failure must not overwrite user config
+  update.mockClear()
+  notify.mockClear()
+  switchAcpAgent.mockRejectedValueOnce(new Error("spawn failed"))
+  await switchAction.fn({ args: { target: "opencode" } } as never)
+  expect(update).not.toHaveBeenCalled()
+  expect(notify).toHaveBeenCalledWith(
+    expect.stringContaining("spawn failed"),
+    expect.objectContaining({ level: "error" })
+  )
 })

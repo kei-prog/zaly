@@ -104,6 +104,7 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
     agent: ctx.effectiveAgent,
     agentCmd: ctx.flags.agentCmd,
     configured: ctx.$.agents,
+    env: ctx.systemEnv,
   })
   if (!agent) throw new Error("ACP agent configuration could not be resolved")
 

@@ -773,6 +773,7 @@ export function appActions({ app }: { app: App }) {
         })
         if (picked) openToolViewer(app, picked.entry)
       },
+      keys: ["ctrl-o"],
     }),
   } as const satisfies Record<string, ActionDef>
 }

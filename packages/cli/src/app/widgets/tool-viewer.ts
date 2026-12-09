@@ -99,7 +99,7 @@ export function toolViewerOverlay(entry: ToolHistoryEntry, opts: ToolViewerOpts 
       "tool-viewer.close": {
         desc: "Close tool viewer",
         fn: close,
-        keys: ["q", "esc", "ctrl-c"],
+        keys: ["q", "esc", "ctrl-c", "ctrl-o"],
       },
       "tool-viewer.copy": {
         desc: "Copy tool output",

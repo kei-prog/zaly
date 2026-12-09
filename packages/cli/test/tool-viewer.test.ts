@@ -247,6 +247,7 @@ test("/tool action opens overlay directly by #N hint or via picker when omitted"
   await agent.emit("tool-result", { call, result: { content: "hi\n" } })
 
   const actions = appActions({ app })
+  expect(actions["tool.inspect"].keys).toEqual(["ctrl-o"])
   const inspectFn = actions["tool.inspect"].fn
   if (!inspectFn) throw new Error("Missing tool.inspect handler")
 

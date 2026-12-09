@@ -10,6 +10,10 @@ import { spinner } from "@zaly/tui/widgets/spinner"
 import { text } from "@zaly/tui/widgets/text"
 import { dirname, isAbsolute, relative } from "pathe"
 
+function withPermissionBlocked<T>(app: App, title: string, fn: () => Promise<T>): Promise<T> {
+  return typeof app.withBlocked === "function" ? app.withBlocked("permission", title, fn) : fn()
+}
+
 export async function allow(req: PermissionRequest, app: App): Promise<boolean> {
   const items: (Option & { value: boolean | Suggestion })[] = []
   items.push({ text: "Deny", value: false })
@@ -30,7 +34,7 @@ export async function allow(req: PermissionRequest, app: App): Promise<boolean> 
       ...(req.desc ? [text(cleanText(req.desc), { style: "muted" })] : [])
     )
 
-  const ret = await app.withBlocked("permission", title, () =>
+  const ret = await withPermissionBlocked(app, title, () =>
     app.pick<(typeof items)[number]>({ details, items, title })
   )
   if (ret === undefined || ret.value === false) return false
@@ -99,7 +103,7 @@ export async function allowAcp(
         )
     : undefined
 
-  const ret = await app.withBlocked("permission", target ? `${title}: ${target}` : title, () =>
+  const ret = await withPermissionBlocked(app, target ? `${title}: ${target}` : title, () =>
     app.pick<(typeof items)[number]>({ details, items, title })
   )
   if (ret === undefined) {

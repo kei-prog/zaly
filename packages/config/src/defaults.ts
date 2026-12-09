@@ -12,7 +12,7 @@ export const defaultSettings = {
   },
   reasoning: "medium",
   ui: {
-    collapsedTools: ["read"],
+    collapsedTools: ["bash", "read", "grep", "find"],
     copyOnSelect: true,
     footer: {
       left: ["spinner zaly", "status", "scroll", "tasks", "cwd branch", "context", "usage", "*"],

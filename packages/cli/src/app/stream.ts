@@ -5,6 +5,7 @@ import type { App } from "./app.ts"
 
 import { signal, toAccessor } from "@zaly/tui"
 import { messageWidgets, sessionNodeWidgets } from "./message.ts"
+import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { compactionMarker } from "./widgets/compaction.ts"
 import { reasoningMessage } from "./widgets/reasoning.ts"
@@ -95,14 +96,18 @@ class AgentStream {
       type: "tool-call",
     }
     const cwd = this.#cwd()
+    const history = getToolHistory(this.app)
+    const hint = history?.reserve()
     this.app.renderer.stream.append(() => {
       const view: ToolView = new ToolView({
         call: initial,
         collapsed: toAccessor(() => this.app.$.ui.collapsedTools.includes(name) || view.pending),
         cwd,
+        hint,
         pending: toAccessor(() => this.#toolsPending.get() && view.result === undefined),
       })
       entry.view = view
+      if (hint !== undefined) history?.attach(hint, view)
       return toolCall(view)
     })
   }
@@ -237,6 +242,7 @@ class AgentStream {
           this.flush()
           for (const pending of this.#pending.values()) pending.setPending(false)
           this.#pending.clear()
+          getToolHistory(this.app)?.clear()
           this.app.renderer.stream.reset()
         },
         opts
@@ -271,7 +277,14 @@ class AgentStream {
     }
 
     const { agent } = this.app
-    agent.ctx.on("session", () => this.attach(), opts)
+    agent.ctx.on(
+      "session",
+      () => {
+        getToolHistory(this.app)?.clear()
+        this.attach()
+      },
+      opts
+    )
     agent.session.on(
       "node",
       ({ node }) => {

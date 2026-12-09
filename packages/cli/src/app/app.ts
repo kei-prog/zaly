@@ -11,6 +11,7 @@ import { Notifier } from "@zaly/tui/services/notifier"
 import { Picker } from "@zaly/tui/services/picker"
 import { Prompt } from "@zaly/tui/services/prompt"
 import { agentState, loadAgent } from "../core/agent.ts"
+import { ToolHistory } from "./tool-history.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
 /**
@@ -36,6 +37,7 @@ export class App {
   // so that the user can see them (will be at the bottom of the stream)
   #stickyLogs: Node[] = []
   #state: SignalStore<AppState>
+  #toolHistory = new ToolHistory()
   #working = signal(0)
 
   private constructor(ctx: CliContext) {
@@ -103,6 +105,10 @@ export class App {
 
   get ctx(): CliContext {
     return this.#ctx
+  }
+
+  get toolHistory(): ToolHistory {
+    return this.#toolHistory
   }
 
   /** True if bootstrapping is complete and the app is interactive. */
@@ -356,10 +362,9 @@ export class App {
       const summaries = await this.ctx.mcp.connectAll()
       for (const s of summaries) {
         if (s.state === "auth_required") {
-          this.notify(
-            `Remote MCP **${s.name}** requires login. Run \`/mcp login ${s.name}\`.`,
-            { level: "warn" }
-          )
+          this.notify(`Remote MCP **${s.name}** requires login. Run \`/mcp login ${s.name}\`.`, {
+            level: "warn",
+          })
         } else if (s.state === "error" && s.error) {
           this.notify(`Remote MCP **${s.name}** failed: ${s.error}`, { level: "warn" })
         }

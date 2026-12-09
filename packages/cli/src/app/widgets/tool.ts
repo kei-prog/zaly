@@ -16,6 +16,7 @@ import { toolRenderer } from "./tools/registry.ts"
 export type ToolViewOpts<T extends Tool = Tool> = {
   call: ToolCallPart<T["name"], ParamsOf<T> | string>
   cwd: string
+  hint?: number
   result?: ToolResult<MetaOf<T>>
   /** Keeps the widget live/sticky; replay can hold already-completed calls. */
   pending?: Accessor<boolean>
@@ -28,6 +29,7 @@ export type ToolViewParams<T extends Tool = Tool> = { description?: string } & P
 export class ToolView<T extends Tool = Tool> {
   readonly name: T["name"]
   readonly cwd: string
+  readonly hint?: number
   #call: Signal<ToolCallPart<T["name"], ParamsOf<T> | string>>
   #result: Signal<ToolResult<MetaOf<T>> | undefined>
   #pending?: Accessor<boolean>
@@ -43,6 +45,7 @@ export class ToolView<T extends Tool = Tool> {
   constructor(opts: ToolViewOpts<T>) {
     this.name = opts.call.name
     this.cwd = opts.cwd
+    this.hint = opts.hint
     this.#call = signal(opts.call)
     this.#result = signal(opts.result)
     this.#pending = opts.pending
@@ -130,11 +133,20 @@ export const toolCall = widget((view: Readonly<ToolView>) => {
   const isError = memo(() => view.result?.isError ?? false)
   const showResult = memo(() => !view.collapsed && view.result !== undefined && !isError())
 
+  const header =
+    view.hint !== undefined
+      ? box(
+          { flexDirection: "row", gap: 1 },
+          renderer.call(view),
+          text(({ style }) => style.muted(`#${view.hint}`))
+        )
+      : renderer.call(view)
+
   return bubble(
     { pending: memo(() => view.pending), style: status },
     box(
       { flexDirection: "column" },
-      renderer.call(view),
+      header,
       show(
         {
           children: () => text(({ style }) => style.dim(view.desc)),

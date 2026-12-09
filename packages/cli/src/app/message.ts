@@ -9,6 +9,7 @@ import { uuidv7 } from "@zaly/agent"
 import { toParts } from "@zaly/ai"
 import { memo, signal } from "@zaly/tui"
 import { widget } from "@zaly/tui/widgets/widget"
+import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { bubble } from "./widgets/bubble.ts"
 import { reasoningMessage } from "./widgets/reasoning.ts"
@@ -98,16 +99,20 @@ export function messageWidgets(
           else if (part.type === "reasoning" && part.text !== "" && reasoning)
             return () => reasoningMessage({ content: part.text, cwd, pending })
           else if (part.type === "tool-call") {
-            return () =>
-              toolCall(
-                new ToolView({
-                  call: part,
-                  collapsed: collapsed.has(part.name),
-                  cwd: cwd ?? process.cwd(),
-                  pending,
-                  result: results.get(part.id),
-                })
-              )
+            const history = getToolHistory(app)
+            const hint = history?.reserve()
+            return () => {
+              const view = new ToolView({
+                call: part,
+                collapsed: collapsed.has(part.name),
+                cwd: cwd ?? process.cwd(),
+                hint,
+                pending,
+                result: results.get(part.id),
+              })
+              if (hint !== undefined) history?.attach(hint, view)
+              return toolCall(view)
+            }
           }
         })
         .filter((w) => w !== undefined)

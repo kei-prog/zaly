@@ -444,6 +444,7 @@ export class App {
       model: this.ctx.flags.model,
       onPermission: (req) => allowAcp(req, this),
       reasoning: this.ctx.flags.reasoning,
+      resumeLatest: !this.ctx.flags.new && !this.ctx.flags.session,
       sessionId: this.ctx.flags.new ? undefined : this.ctx.flags.session,
       stateFile: true,
       tools: this.ctx.effectiveAgentTools,

@@ -26,7 +26,7 @@ import type {
 } from "./types.ts"
 
 import { uuidv7 } from "@zaly/agent"
-import { Emitter, formatNumber, prettyPath, toError } from "@zaly/shared"
+import { Emitter, formatNumber, normPath, prettyPath, toError } from "@zaly/shared"
 import { AcpClient } from "./client.ts"
 import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "./mapper.ts"
 import { AcpMcpServer, buildAgyMcpPromptHint, resolveAcpBridgeTools } from "./mcp-server.ts"
@@ -63,6 +63,8 @@ export type AcpBackendOptions = {
   model?: string
   onPermission?: AcpPermissionHandler
   reasoning?: string
+  /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
+  resumeLatest?: boolean
   sessionId?: string
   /** Write live PID state JSON (`true` = default path, string = custom path). */
   stateFile?: boolean | string
@@ -77,6 +79,11 @@ const VALID_REASONING = new Set<string>(["off", "minimal", "low", "medium", "hig
 
 function isReasoningEffort(value?: string): value is ReasoningEffort {
   return value !== undefined && VALID_REASONING.has(value)
+}
+
+function normalizeTitle(title?: string): string | undefined {
+  const trimmed = title?.trim()
+  return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined
 }
 
 /**
@@ -360,11 +367,37 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   }
 
   async listSessions(): Promise<AcpSessionSummary[]> {
-    const res = await this.#client.listSessions({ cwd: this.cwd })
-    return res.sessions
+    const collected: AcpSessionSummary[] = []
+    const seen = new Set<string>()
+    let cursor: string | undefined
+    for (let page = 0; page < 10; page += 1) {
+      // oxlint-disable-next-line no-await-in-loop
+      const res = await this.#client.listSessions(
+        cursor ? { cursor, cwd: this.cwd } : { cwd: this.cwd }
+      )
+      for (const s of res.sessions) {
+        if (seen.has(s.sessionId)) continue
+        seen.add(s.sessionId)
+        collected.push(s)
+      }
+      if (!res.nextCursor || res.nextCursor === cursor) break
+      cursor = res.nextCursor
+    }
+
+    const targetCwd = normPath(this.cwd)
+    const filtered = collected.filter((s) => s.cwd === undefined || normPath(s.cwd) === targetCwd)
+    return filtered.toSorted((a, b) => {
+      const ta = a.updatedAt ? Date.parse(a.updatedAt) : Number.NaN
+      const tb = b.updatedAt ? Date.parse(b.updatedAt) : Number.NaN
+      const va = Number.isFinite(ta)
+      const vb = Number.isFinite(tb)
+      if (va && vb) return tb - ta
+      if (va !== vb) return vb ? 1 : -1
+      return 0
+    })
   }
 
-  async loadSession(sessionId: string): Promise<void> {
+  async loadSession(sessionId: string, opts?: { title?: string }): Promise<void> {
     if (!this.supportsLoadSession) {
       throw new Error(`Agent \`${this.agent.label}\` does not support resuming sessions via ACP`)
     }
@@ -373,7 +406,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     const prevId = this.#sessionId
     this.#tools.clear()
     this.#usage = new AcpTokenUsage()
-    this.#sessionTitle = undefined
+    this.#sessionTitle = normalizeTitle(opts?.title)
     this.#sessionId = sessionId
     this.#replayUserBuf = ""
     this.#replaying = true
@@ -601,6 +634,25 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
   }
 
+  async #loadBootstrapSession(sessionId: string, title?: string): Promise<void> {
+    this.#sessionTitle = normalizeTitle(title)
+    this.#sessionId = sessionId
+    this.#replayUserBuf = ""
+    this.#replaying = true
+    try {
+      const loaded = await this.#client.loadSession({
+        cwd: this.cwd,
+        ...this.#sessionExtras(),
+        sessionId,
+      })
+      this.#flushReplayUser()
+      this.#applySessionState(loaded)
+      void this.emit("step-end", {})
+    } finally {
+      this.#replaying = false
+    }
+  }
+
   async #bootstrap(opts: AcpBackendOptions): Promise<void> {
     await this.#ensureMcpServer()
     this.#client.start()
@@ -616,24 +668,41 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       protocolVersion: 1,
     })
 
+    let resumed = false
     if (opts.sessionId) {
       if (!this.supportsLoadSession) {
         throw new Error(`Agent \`${this.agent.label}\` does not support \`--session\` resume`)
       }
-      this.#sessionId = opts.sessionId
-      this.#replaying = true
-      try {
-        const loaded = await this.#client.loadSession({
-          cwd: this.cwd,
-          ...this.#sessionExtras(),
-          sessionId: opts.sessionId,
+      await this.#loadBootstrapSession(opts.sessionId)
+      resumed = true
+    } else if (opts.resumeLatest && this.supportsListSessions && this.supportsLoadSession) {
+      const latest = await this.listSessions()
+        .then((list) => list[0])
+        .catch((error) => {
+          this.#logger?.warn(
+            `Failed to list ACP sessions for auto-resume: ${toError(error).message}`
+          )
+          return undefined
         })
-        this.#flushReplayUser()
-        this.#applySessionState(loaded)
-      } finally {
-        this.#replaying = false
+      if (latest) {
+        try {
+          await this.#loadBootstrapSession(latest.sessionId, latest.title)
+          resumed = true
+        } catch (error) {
+          this.#logger?.warn(
+            `Failed to auto-resume ACP session \`${latest.sessionId}\`; starting a new session: ${toError(error).message}`
+          )
+          this.#sessionId = ""
+          this.#sessionTitle = undefined
+          this.#tools.clear()
+          this.#usage = new AcpTokenUsage()
+          this.#replayUserBuf = ""
+          void this.emit("session-reset", {})
+        }
       }
-    } else {
+    }
+
+    if (!resumed) {
       const created = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
       this.#sessionId = created.sessionId
       this.#applySessionState(created)

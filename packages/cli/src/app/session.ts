@@ -34,6 +34,7 @@ export async function pickSession(app: App) {
         desc: [when, s.sessionId.slice(0, 8)].filter(Boolean).join(" · "),
         sessionId: s.sessionId,
         text: (s.title?.trim() ?? "") !== "" ? s.title!.trim() : s.sessionId,
+        title: s.title,
       }
     })
     const active = items.findIndex((i) => i.sessionId === acp.sessionId)
@@ -44,7 +45,7 @@ export async function pickSession(app: App) {
       title: `Resume session (${acp.agent.label})`,
     })
     if (!ret) return
-    await app.withLoading(() => acp.loadSession(ret.sessionId))
+    await app.withLoading(() => acp.loadSession(ret.sessionId, { title: ret.title }))
     return
   }
 

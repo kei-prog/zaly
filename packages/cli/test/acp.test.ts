@@ -988,3 +988,176 @@ rl.on("line", (line) => {
     expect(node.state.sticky).toBe(false)
   }
 })
+
+test("AcpBackend resumeLatest filters session/list by cwd, sorts by updatedAt, restores title, and falls back cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-autoresume-"))
+  const otherDir = mkdtempSync(join(tmpdir(), "zaly-acp-other-"))
+  const emptyDir = mkdtempSync(join(tmpdir(), "zaly-acp-empty-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+  cleanups.push(() => rmSync(otherDir, { force: true, recursive: true }))
+  cleanups.push(() => rmSync(emptyDir, { force: true, recursive: true }))
+
+  const fakeServer = join(dir, "resume-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+let nextNew = 1
+const targetDir = ${JSON.stringify(dir)}
+const otherDir = ${JSON.stringify(otherDir)}
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "Resume ACP", version: "1.0.0" },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { list: {}, load: {}, close: {} },
+        },
+      },
+    })
+  } else if (msg.method === "session/list") {
+    // Deliberately mimic agy: ignore params.cwd and return unsorted cross-workspace sessions
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessions: [
+          { sessionId: "sess-other-newest", cwd: otherDir, title: "Other Workspace", updatedAt: "2026-12-09T12:00:00Z" },
+          { sessionId: "sess-dir-older", cwd: targetDir, title: "Older Thread", updatedAt: "2026-12-08T10:00:00Z" },
+          { sessionId: "sess-dir-newest", cwd: targetDir + "/", title: "Latest Thread", updatedAt: "2026-12-09T09:30:00Z" },
+        ],
+      },
+    })
+  } else if (msg.method === "session/load") {
+    if (process.env.FAIL_LOAD === "1") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial garbage" } },
+        },
+      })
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "corrupted session" } })
+      return
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hello again" } },
+      },
+    })
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "welcome back" } },
+      },
+    })
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-new-" + (nextNew++) } })
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  // 1. resumeLatest picks newest matching cwd, replays history, emits step-end, and keeps title
+  const resumed = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    resumeLatest: true,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => resumed.dispose())
+
+  const nodes: Node[] = []
+  let stepEnds = 0
+  resumed.on("step-end", () => {
+    stepEnds += 1
+  })
+  const widgets = new WidgetCollection()
+  const app = {
+    $: { ui: { collapsedTools: [], reasoning: true } },
+    acp: resumed,
+    ctx: { widgets },
+    renderer: {
+      stream: {
+        append: (create: () => Node) => {
+          const node = create()
+          nodes.push(node)
+          return node
+        },
+        reset: () => {
+          nodes.length = 0
+        },
+      },
+    },
+  } as unknown as App
+  const stream = attachStream(app)
+  cleanups.push(() => stream.reset())
+
+  await resumed.start()
+  expect(resumed.sessionId).toBe("sess-dir-newest")
+  expect(resumed.sessionTitle).toBe("Latest Thread")
+  expect(stepEnds).toBe(1)
+
+  const list = await resumed.listSessions()
+  expect(list.map((s) => s.sessionId)).toEqual(["sess-dir-newest", "sess-dir-older"])
+
+  const ctx = await createCtx({ width: 120 })
+  const rows = await Promise.all(nodes.map((n) => n.render(ctx)))
+  const rendered = stripAnsi(rows.flat().join("\n"))
+  expect(rendered).toContain("hello again")
+  expect(rendered).toContain("welcome back")
+
+  // 2. resumeLatest=false (--new) starts a fresh session even when workspace sessions exist
+  const fresh = await AcpBackend.connect({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    resumeLatest: false,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => fresh.dispose())
+  expect(fresh.sessionId).toBe("sess-new-1")
+
+  // 3. Workspace with no matching sessions creates a new session instead of picking another cwd
+  const emptyWs = await AcpBackend.connect({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: emptyDir,
+    resumeLatest: true,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => emptyWs.dispose())
+  expect(emptyWs.sessionId).toBe("sess-new-1")
+
+  // 4. Auto-resume failure resets any partial replay and falls back to session/new
+  const fallback = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    env: { ...process.env, FAIL_LOAD: "1" },
+    resumeLatest: true,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => fallback.dispose())
+  let resets = 0
+  fallback.on("session-reset", () => {
+    resets += 1
+  })
+  await fallback.start()
+  expect(fallback.sessionId).toBe("sess-new-1")
+  expect(fallback.sessionTitle).toBeUndefined()
+  expect(resets).toBe(1)
+})

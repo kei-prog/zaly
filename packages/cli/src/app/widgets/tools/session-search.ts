@@ -46,7 +46,9 @@ export const sessionSearchRenderer: ToolRenderer<SessionSearchTool> = {
     )
   },
 
-  result(view) {
+  result(view, opts) {
+    const full = opts?.full === true
+    const limit = full ? undefined : PREVIEW_LINE_LIMIT
     const result = memo(() => resultMarkdown(justText(view.result?.content ?? "")))
     const noResults = memo(() => {
       const m = view.result?.meta
@@ -74,13 +76,13 @@ export const sessionSearchRenderer: ToolRenderer<SessionSearchTool> = {
         }),
       fallback: () =>
         box(
-          { padding: [0, 1], style: "code", width: "fit" },
+          { padding: [0, 1], style: "code", width: full ? "fill" : "fit" },
           show(
             {
               children: () =>
                 markdown(
                   memo(() => result() ?? ""),
-                  { cwd: view.cwd, limit: PREVIEW_LINE_LIMIT }
+                  { cwd: view.cwd, limit }
                 ),
               fallback: () =>
                 text({
@@ -89,11 +91,11 @@ export const sessionSearchRenderer: ToolRenderer<SessionSearchTool> = {
                       const content = view.result?.content
                       if (!content) return "…"
                       return formatLines(justText(content), {
-                        limit: PREVIEW_LINE_LIMIT,
+                        limit,
                         style: ctx.style.muted,
                       }).join("\n")
                     }),
-                  style: "muted",
+                  style: full ? undefined : "muted",
                   wrap: "word",
                 }),
               when: result,

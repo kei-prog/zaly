@@ -1,15 +1,24 @@
+import type { BashTool } from "@zaly/agent"
+import type { Node, RenderCtx, State } from "@zaly/tui"
+import type { BoxStyle } from "@zaly/tui/widgets/box"
 import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { App } from "../app.ts"
 import type { ToolHistory, ToolHistoryEntry } from "../tool-history.ts"
+import type { ToolView } from "./tool.ts"
 
 import { truncateAnsi } from "@zaly/shared/ansi"
 import { memo, signal } from "@zaly/tui"
-import { formatText } from "@zaly/tui/text"
-import { box } from "@zaly/tui/widgets/box"
+import { Box, box } from "@zaly/tui/widgets/box"
 import { divider } from "@zaly/tui/widgets/divider"
+import { each } from "@zaly/tui/widgets/each"
+import { log } from "@zaly/tui/widgets/log"
 import { overlay } from "@zaly/tui/widgets/overlay"
+import { show } from "@zaly/tui/widgets/show"
+import { spinner } from "@zaly/tui/widgets/spinner"
 import { text } from "@zaly/tui/widgets/text"
-import { formatToolEntryText, toolEntryStatus } from "../tool-history.ts"
+import { formatToolEntryText } from "../tool-history.ts"
+import { bashCommandBox } from "./tools/bash.ts"
+import { toolRenderer } from "./tools/registry.ts"
 
 export type ToolViewerOpts = {
   history?: ToolHistory
@@ -30,9 +39,241 @@ export function computeToolViewerBodyRows(terminalRows: number): number {
   return Math.max(4, maxOverlayRows - TOOL_VIEWER_CHROME_ROWS)
 }
 
+function isShellTool(name: string): boolean {
+  return name === "bash" || name === "find" || name === "grep"
+}
+
+function toolStatusColor(view: Readonly<ToolView>): "error" | "info" | "success" | "warn" {
+  const backgrounded = view.response?.partial === true && view.task?.status !== "done"
+  if (view.result?.isError) return "error"
+  if (backgrounded) return "warn"
+  if (view.result === undefined) return "info"
+  if (view.result.partial) return "info"
+  return "success"
+}
+
 /**
- * Scrollable overlay that displays the full command/arguments and untruncated
- * output of a recorded `#N` tool call.
+ * Render the header of a tool call identically to Zaly's stream `toolCall`
+ * widget: status bullet/spinner + native `renderer.call(view)` + `#N` hint +
+ * optional dimmed description directly beneath.
+ */
+function buildToolHeader(entry: ToolHistoryEntry): Node {
+  const { view } = entry
+  const renderer = toolRenderer(view.name)
+  const color = memo(() => toolStatusColor(view))
+  const pending = memo(() => view.pending)
+
+  return box(
+    { flexDirection: "row", width: "fill" },
+    show({
+      children: () =>
+        spinner({
+          color,
+          frames: "circle",
+          running: pending,
+        }),
+      fallback: () =>
+        text(({ style }) => style.add(color())("●"), {
+          flexShrink: 0,
+          width: 1,
+          wrap: "none",
+        }),
+      when: pending,
+    }),
+    box(
+      { flexDirection: "column", flexGrow: 1, padding: [0, 0, 0, 1], width: "fill" },
+      box(
+        { flexDirection: "row", gap: 1, width: "fill" },
+        renderer.call(view),
+        text(({ style }) => style.muted(`#${entry.hint}`), {
+          flexShrink: 0,
+          wrap: "none",
+        })
+      ),
+      show({
+        children: () => text(({ style }) => style.dim(view.desc)),
+        when: memo(() => view.desc),
+      })
+    )
+  )
+}
+
+/**
+ * Render the untruncated tool body using Zaly's native per-tool renderer
+ * (`bash`, `read`, `edit`, `write`, `fetch`, `grep`, `find`, `search`,
+ * `session_search`, `skill`, `task_list`, and custom/default renderers),
+ * indented to align with the `bubble` header column above it.
+ */
+function buildToolBody(entry: ToolHistoryEntry): Node {
+  const { view } = entry
+  const renderer = toolRenderer(view.name)
+  const backgrounded = memo(() => view.response?.partial === true && view.task?.status !== "done")
+  const isError = memo(() => view.result?.isError ?? false)
+  const showResult = memo(() => view.result !== undefined && !isError())
+  const isRunning = memo(() => view.result === undefined)
+  const shell = isShellTool(view.name)
+
+  return box(
+    { flexDirection: "column", padding: [0, 0, 0, 2], width: "fill" },
+    show(
+      {
+        children: () => {
+          const errLog = log({
+            content: memo(() => view.result?.error?.message ?? "Unknown error"),
+            cwd: view.cwd,
+            level: "error",
+          })
+          if (!shell) return errLog
+          return box(
+            { flexDirection: "column", gap: 1, width: "fill" },
+            bashCommandBox(view as Readonly<ToolView<BashTool>>),
+            errLog
+          )
+        },
+        when: isError,
+      },
+      {
+        children: () => renderer.result(view, { full: true }),
+        when: showResult,
+      },
+      {
+        children: () => {
+          const runningLog = log({
+            content: "Running…",
+            cwd: view.cwd,
+            level: "info",
+            style: "badge",
+            textColor: "muted",
+          })
+          if (!shell) return runningLog
+          return box(
+            { flexDirection: "column", gap: 1, width: "fill" },
+            bashCommandBox(view as Readonly<ToolView<BashTool>>),
+            runningLog
+          )
+        },
+        when: isRunning,
+      },
+      {
+        children: () =>
+          log({
+            content: "Continuing in the background…",
+            cwd: view.cwd,
+            level: "info",
+            style: "badge",
+            textColor: "muted",
+          }),
+        when: backgrounded,
+      }
+    )
+  )
+}
+
+function renderViewerFooter(
+  ctx: RenderCtx,
+  info: {
+    end: number
+    hasHistory: boolean
+    start: number
+    total: number
+    width: number
+  }
+): string {
+  const s = ctx.style
+  const range = info.total === 0 ? "0/0" : `${info.start + 1}–${info.end}/${info.total}`
+  const bo = s.syntaxDelimiter.dim("<")
+  const bc = s.syntaxDelimiter.dim(">")
+  const hint = (keys: string, label: string) =>
+    `${bo}${s.syntaxSpecial.dim(keys)}${bc} ${s.muted(label)}`
+
+  const items = [
+    hint("j/k", "scroll"),
+    hint("^d/^u", "page"),
+    hint("g/G", "top/end"),
+    ...(info.hasHistory ? [hint("[/]", "nav")] : []),
+    hint("y", "copy"),
+    hint("q/esc", "close"),
+  ]
+  const line = `${s.muted(range)}  ${items.join(s.delim(" • "))}`
+  return truncateAnsi(line, Math.max(10, info.width))
+}
+
+interface ToolViewerPaneState {
+  hasHistory: boolean
+  maxBodyRows: () => number
+  offset: () => number
+}
+
+/**
+ * Composite viewer pane that renders the pinned Zaly `toolCall` header,
+ * slices the natively-rendered full body into a scrollable viewport (reusing
+ * the child node's render cache across scroll ticks), and emits the synchronized
+ * divider and footer on the exact same frame.
+ */
+class ToolViewerPane extends Box<ToolViewerPaneState> {
+  readonly #header: Node
+  readonly #body: Node
+  readonly #divider: Node
+  #lastMaxOffset = 0
+  #lastPageStep = 1
+
+  constructor(state: State<BoxStyle & ToolViewerPaneState>, header: Node, body: Node, div: Node) {
+    super(state, header, body, div)
+    this.#header = header
+    this.#body = body
+    this.#divider = div
+  }
+
+  get maxOffset(): number {
+    return this.#lastMaxOffset
+  }
+
+  get pageStep(): number {
+    return this.#lastPageStep
+  }
+
+  protected override async _render(ctx: RenderCtx): Promise<string[]> {
+    const width = Math.max(10, ctx.width)
+    const [headerRows, rawBodyRows, dividerRows] = await Promise.all([
+      this.#header.render({ ...ctx, width }),
+      this.#body.render({ ...ctx, width }),
+      this.#divider.render({ ...ctx, width }),
+    ])
+
+    const bodyRows = rawBodyRows.length > 0 ? rawBodyRows : [`  ${ctx.style.quiet("(no output)")}`]
+
+    const configuredRows = Math.max(4, this.state.maxBodyRows())
+    // TOOL_VIEWER_CHROME_ROWS reserves 2 rows for the header (call + optional desc).
+    // If a long call/desc wraps past 2 rows, trim the body window so the overlay
+    // never exceeds the 90% terminal height budget.
+    const headerOverflow = Math.max(0, headerRows.length - 2)
+    const viewportRows = Math.max(4, configuredRows - headerOverflow)
+    const total = bodyRows.length
+    const maxOffset = Math.max(0, total - viewportRows)
+    this.#lastMaxOffset = maxOffset
+    this.#lastPageStep = Math.max(1, Math.floor(viewportRows / 2))
+
+    const requested = this.state.offset()
+    const start = Math.max(0, Math.min(requested, maxOffset))
+    const visibleBody = bodyRows.slice(start, start + viewportRows)
+    const end = Math.min(total, start + visibleBody.length)
+
+    const footerRow = renderViewerFooter(ctx, {
+      end,
+      hasHistory: this.state.hasHistory,
+      start,
+      total,
+      width,
+    })
+
+    return [...headerRows, ...visibleBody, ...dividerRows, footerRow]
+  }
+}
+
+/**
+ * Scrollable overlay that displays a recorded `#N` tool call using Zaly's
+ * native per-tool presentation (status bullet, call preview, syntax-highlighted
+ * code/bash blocks, unified diffs, markdown, error badges) without preview truncation.
  */
 export function toolViewerOverlay(
   initialEntry: ToolHistoryEntry,
@@ -40,17 +281,41 @@ export function toolViewerOverlay(
 ): Overlay {
   const current = signal<ToolHistoryEntry>(initialEntry)
   const offset = signal(0)
-  const fullText = memo(() => formatToolEntryText(current.get()))
-  const status = memo(() => toolEntryStatus(current.get()))
+  const fullCopyText = memo(() => formatToolEntryText(current.get()))
   const maxBodyRows = () => {
     const configured =
       typeof opts.maxBodyRows === "function" ? opts.maxBodyRows() : opts.maxBodyRows
     return Math.max(4, configured ?? 22)
   }
 
-  let lastMaxOffset = 0
-  const clamp = (value: number) => Math.max(0, Math.min(value, lastMaxOffset))
-  const scrollBy = (delta: number) => offset.set((prev) => clamp(prev + delta))
+  const activeItems = memo(() => [current.get()])
+  const headerNode = each({
+    children: (entry) => buildToolHeader(entry),
+    items: activeItems,
+    key: (entry) => entry.hint,
+  })
+  const bodyNode = each({
+    children: (entry) => buildToolBody(entry),
+    items: activeItems,
+    key: (entry) => entry.hint,
+  })
+  const footerDivider = divider({ style: "border" })
+
+  const pane = new ToolViewerPane(
+    {
+      hasHistory: opts.history !== undefined,
+      maxBodyRows,
+      offset: offset.get,
+      width: "fill",
+    },
+    headerNode,
+    bodyNode,
+    footerDivider
+  )
+
+  const clamp = (value: number) => Math.max(0, Math.min(value, pane.maxOffset))
+  const scrollBy = (delta: number) =>
+    offset.set((prev) => clamp(Math.min(prev, pane.maxOffset) + delta))
 
   const stepEntry = (delta: -1 | 1) => {
     const history = opts.history
@@ -65,72 +330,33 @@ export function toolViewerOverlay(
     offset.set(0)
   }
 
-  const header = text(
-    ({ style, width }) => {
-      const entry = current.get()
-      const st = status()
-      let badge = style.success("[ok]")
-      if (st === "error") badge = style.error("[error]")
-      else if (st === "running") badge = style.info("[running]")
-      const desc = entry.view.desc ? ` ${style.dim(`— ${entry.view.desc}`)}` : ""
-      const line = `${style.primary.bold(`#${entry.hint}`)} ${style.bold(entry.view.name)} ${badge}${desc}`
-      return truncateAnsi(line, Math.max(10, width))
-    },
-    { wrap: "none" }
-  )
-
-  const body = text((ctx) => {
-    const contentWidth = Math.max(20, ctx.width)
-    const wrapped = formatText(fullText(), { width: contentWidth, wrap: "word" })
-    const rows = maxBodyRows()
-    lastMaxOffset = Math.max(0, wrapped.length - rows)
-    const start = clamp(offset.get())
-    if (start !== offset.get()) offset.set(start)
-    const slice = wrapped.slice(start, start + rows)
-    return slice.join("\n")
+  const positionTitle = memo(() => {
+    const history = opts.history
+    if (!history) return ""
+    const entries = history.list().toReversed()
+    if (entries.length <= 1) return ""
+    const idx = entries.findIndex((e) => e.hint === current.get().hint)
+    if (idx === -1) return ""
+    return `${idx + 1}/${entries.length}`
   })
-
-  const footer = text(
-    (ctx) => {
-      const contentWidth = Math.max(20, ctx.width)
-      const total = formatText(fullText(), { width: contentWidth, wrap: "word" }).length
-      const rows = maxBodyRows()
-      const start = Math.min(offset.get(), Math.max(0, total - rows))
-      const end = Math.min(total, start + rows)
-      const range = total === 0 ? "0/0" : `${start + 1}-${end}/${total}`
-      const navHint = opts.history ? " · [/] prev/next" : ""
-      const hint = `j/k scroll · Ctrl-D/U page · g/G top/end${navHint} · y copy · q/Esc close`
-      return truncateAnsi(
-        `${ctx.style.muted(`Lines ${range}`)}  ${ctx.style.dim(hint)}`,
-        Math.max(10, ctx.width)
-      )
-    },
-    { wrap: "none" }
-  )
 
   const node = overlay(
     {
       border: "rounded",
-      borderTitle: memo(() => `#${current.get().hint} ${current.get().view.name}`),
-      borderTitleAlign: "left",
-      borderTitleStyle: "accent",
+      borderStyle: "border",
+      borderTitle: positionTitle,
+      borderTitleAlign: "right",
+      borderTitleStyle: "muted",
       horizontalAnchor: "center",
       maxWidth: "94%",
       padding: [0, 1],
-      style: "overlay",
+      style: { bg: "bg", fg: "fg" },
       verticalAnchor: "center",
       width: "94%",
       x: 0.5,
       y: 0.5,
     },
-    box(
-      { flexDirection: "column", width: "fill" },
-      header,
-      divider({ style: "border" }),
-      body,
-      divider({ style: "border" }),
-      footer
-    )
+    pane
   )
 
   const close = () => {
@@ -141,7 +367,7 @@ export function toolViewerOverlay(
     .withActions({
       "tool-viewer.bottom": {
         desc: "Jump to bottom",
-        fn: () => offset.set(lastMaxOffset),
+        fn: () => offset.set(pane.maxOffset),
         keys: ["shift-g", "end"],
       },
       "tool-viewer.close": {
@@ -152,7 +378,7 @@ export function toolViewerOverlay(
       "tool-viewer.copy": {
         desc: "Copy tool output",
         fn: () => {
-          void opts.onCopy?.(fullText())
+          void opts.onCopy?.(fullCopyText())
         },
         keys: ["y"],
       },
@@ -168,12 +394,12 @@ export function toolViewerOverlay(
       },
       "tool-viewer.page-down": {
         desc: "Page down",
-        fn: () => scrollBy(Math.max(1, Math.floor(maxBodyRows() / 2))),
+        fn: () => scrollBy(pane.pageStep),
         keys: ["ctrl-d", "pagedown", "space"],
       },
       "tool-viewer.page-up": {
         desc: "Page up",
-        fn: () => scrollBy(-Math.max(1, Math.floor(maxBodyRows() / 2))),
+        fn: () => scrollBy(-pane.pageStep),
         keys: ["ctrl-u", "pageup"],
       },
       "tool-viewer.prev": {

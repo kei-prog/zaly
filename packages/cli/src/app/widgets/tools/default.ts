@@ -4,6 +4,7 @@ import type { AnyStyle, ShikiLanguage } from "@zaly/tui"
 import type { WrapMode } from "@zaly/tui/text"
 import type { LogState } from "@zaly/tui/widgets/log"
 import type { ToolView } from "../tool.ts"
+import type { ToolRenderOpts } from "./registry.ts"
 
 import { stringifyContent } from "@zaly/ai"
 import { prettyPath } from "@zaly/shared"
@@ -43,9 +44,10 @@ export function genericRenderer<T extends Tool = Tool>(
         memo(() => ctx.params)
       )
     },
-    result(this: void, ctx: Readonly<ToolView<T>>) {
-      const limit = opts.limit ?? PREVIEW_LINE_LIMIT
-      const style = opts.style ?? { dim: opts.lang === undefined, style: "code" }
+    result(this: void, ctx: Readonly<ToolView<T>>, renderOpts?: ToolRenderOpts) {
+      const full = renderOpts?.full === true
+      const limit = full ? undefined : (opts.limit ?? PREVIEW_LINE_LIMIT)
+      const style = opts.style ?? { dim: opts.lang === undefined && !full, style: "code" }
       const wrap = opts.wrap ?? "word"
 
       const header = memo(() => opts.header?.(ctx))
@@ -61,7 +63,7 @@ export function genericRenderer<T extends Tool = Tool>(
       return [
         show({ children: () => log(header()!), when: header }),
         box(
-          { flexDirection: "column", padding: [0, 1], style, width: "fit" },
+          { flexDirection: "column", padding: [0, 1], style, width: full ? "fill" : "fit" },
           show(
             { guard: content },
             {

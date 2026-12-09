@@ -1,5 +1,6 @@
 import type { AgentContextEvents, AgentEvents } from "@zaly/agent"
 import type { SessionEvents } from "@zaly/agent/session"
+import type { ToolCallPart } from "@zaly/ai"
 import type { Node } from "@zaly/tui"
 import type { App } from "../src/app/app.ts"
 
@@ -23,6 +24,7 @@ import {
   openToolViewer,
   toolViewerOverlay,
 } from "../src/app/widgets/tool-viewer.ts"
+import { ToolView } from "../src/app/widgets/tool.ts"
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -179,9 +181,12 @@ test("toolViewerOverlay renders untruncated output, supports scrolling, and copi
 
   const firstRows = await viewer.render(ctx)
   const firstRender = stripAnsi(firstRows.join("\n"))
+  expect(firstRender).toContain("● bash(")
   expect(firstRender).toContain("#1")
   expect(firstRender).toContain("Long output")
-  expect(firstRender).toContain("$ seq 1 25")
+  expect(firstRender).toContain("❯ seq 1 25")
+  expect(firstRender).not.toContain("[ok]")
+  expect(firstRender).not.toContain("$ seq 1 25")
   expect(firstRender).toContain("row-1")
   expect(firstRender).not.toContain("row-25")
 
@@ -195,7 +200,7 @@ test("toolViewerOverlay renders untruncated output, supports scrolling, and copi
   runAction("tool-viewer.top")
   const topRows = await viewer.render(ctx)
   const topRender = stripAnsi(topRows.join("\n"))
-  expect(topRender).toContain("$ seq 1 25")
+  expect(topRender).toContain("❯ seq 1 25")
 
   // Copy full text
   runAction("tool-viewer.copy")
@@ -331,4 +336,177 @@ test("toolViewerOverlay scales to 94% width and ~90% terminal height while prese
   const resizedWidth = Math.max(...resizedRows.map((r) => stringWidth(r)))
   expect(resizedWidth).toBe(94) // 94% of 100 cols
   expect(resizedRows.length).toBe(27) // 21 body rows + 6 chrome rows (90% of 30 rows)
+})
+
+test("toolViewerOverlay renders native Zaly widgets for read, edit, write, grep, error, and running states", async () => {
+  const history = new ToolHistory()
+  const ctx = await createCtx({ width: 110 })
+
+  const add = (hint: number, call: ToolCallPart, result?: ToolView["result"]) => {
+    const view = new ToolView({
+      call,
+      collapsed: true,
+      cwd: "/tmp",
+      hint,
+      result,
+    })
+    return history.attach(hint, view)
+  }
+
+  const renderPlain = async (node: Node) => {
+    const rows = await node.render(ctx)
+    return stripAnsi(rows.join("\n"))
+  }
+
+  // 1) read: numbered lines without the 5-line stream preview cap and without raw JSON params
+  const readEntry = add(
+    1,
+    {
+      id: "r1",
+      name: "read",
+      params: { limit: 12, offset: 10, path: "src/app.ts" },
+      type: "tool-call",
+    },
+    {
+      content: Array.from({ length: 12 }, (_, i) => `const line${i + 10} = ${i + 10}`).join("\n"),
+      meta: { full: false, kind: "read", limit: 12, offset: 10, path: "src/app.ts" },
+    }
+  )
+  const readViewer = toolViewerOverlay(readEntry, { history, maxBodyRows: 20 }).show()
+  const readOut = await renderPlain(readViewer)
+  expect(readOut).toContain('● read("src/app.ts") 10–21 #1')
+  expect(readOut).toContain("10 │ const line10 = 10")
+  expect(readOut).toContain("21 │ const line21 = 21")
+  expect(readOut).not.toContain('"offset": 10')
+  expect(readOut).not.toContain("more line")
+
+  // 2) edit: unified diff with line numbers and +/- hunks (not raw "Edited" text)
+  const editEntry = add(
+    2,
+    {
+      id: "e1",
+      name: "edit",
+      params: { description: "Switch viewer canvas", path: "src/app.ts" },
+      type: "tool-call",
+    },
+    {
+      content: "Edited",
+      meta: {
+        content: "const bg = 'canvas'\n",
+        original: "const bg = 'overlay'\n",
+        path: "src/app.ts",
+      },
+    }
+  )
+  const editViewer = toolViewerOverlay(editEntry, { history, maxBodyRows: 20 }).show()
+  const editOut = await renderPlain(editViewer)
+  expect(editOut).toContain('● edit("src/app.ts") #2')
+  expect(editOut).toContain("Switch viewer canvas")
+  expect(editOut).toContain("- const bg = 'overlay'")
+  expect(editOut).toContain("+ const bg = 'canvas'")
+  expect(editOut).not.toContain('"path":')
+
+  // 3) write: unified diff for new file (not raw escaped JSON params)
+  const writeEntry = add(
+    3,
+    {
+      id: "w1",
+      name: "write",
+      params: { content: "export const ok = true\n", path: "src/new.ts" },
+      type: "tool-call",
+    },
+    {
+      content: "Wrote 1 line",
+      meta: { original: "", path: "src/new.ts" },
+    }
+  )
+  const writeViewer = toolViewerOverlay(writeEntry, { history, maxBodyRows: 20 }).show()
+  const writeOut = await renderPlain(writeViewer)
+  expect(writeOut).toContain('● write("src/new.ts") #3')
+  expect(writeOut).toContain("+ export const ok = true")
+  expect(writeOut).not.toContain('"content":')
+
+  // 4) grep: ❯ grep command + full matches
+  const grepEntry = add(
+    4,
+    {
+      id: "g1",
+      name: "grep",
+      params: { glob: "*.ts", paths: ["src"], pattern: "needle" },
+      type: "tool-call",
+    },
+    {
+      content: Array.from({ length: 14 }, (_, i) => `src/f${i + 1}.ts:1:needle`).join("\n"),
+    }
+  )
+  const grepViewer = toolViewerOverlay(grepEntry, { history, maxBodyRows: 20 }).show()
+  const grepOut = await renderPlain(grepViewer)
+  expect(grepOut).toContain("❯ grep needle src")
+  expect(grepOut).toContain("src/f1.ts:1:needle")
+  expect(grepOut).toContain("src/f14.ts:1:needle")
+
+  // 5) bash error: shows command + Zaly error log (no plain "[error]" / "ERROR:")
+  const errEntry = add(
+    5,
+    {
+      id: "b-err",
+      name: "bash",
+      params: { command: "bun run check", description: "Typecheck" },
+      type: "tool-call",
+    },
+    {
+      content: "exit 1",
+      error: { code: "TOOL_ERROR", message: "TS2322: mismatch" },
+      isError: true,
+    }
+  )
+  const errViewer = toolViewerOverlay(errEntry, { history, maxBodyRows: 20 }).show()
+  const errOut = await renderPlain(errViewer)
+  expect(errOut).toContain("❯ bun run check")
+  expect(errOut).toContain("TS2322: mismatch")
+  expect(errOut).not.toContain("[error]")
+
+  // 6) running tool + history position badge (6/6) + stepping back with [
+  const runEntry = add(6, {
+    id: "b-run",
+    name: "bash",
+    params: { command: "sleep 30" },
+    type: "tool-call",
+  })
+  const runViewer = toolViewerOverlay(runEntry, { history, maxBodyRows: 20 }).show()
+  const runOut = await renderPlain(runViewer)
+  expect(runOut).toContain("6/6")
+  expect(runOut).toContain("❯ sleep 30")
+  expect(runOut).toContain("Running…")
+
+  const prevAction = runViewer.actions?.["tool-viewer.prev"]
+  if (!prevAction || typeof prevAction === "function") throw new Error("Missing prev action")
+  prevAction.fn({} as never)
+  const steppedOut = await renderPlain(runViewer)
+  expect(steppedOut).toContain("5/6")
+  expect(steppedOut).toContain("TS2322: mismatch")
+})
+
+test("toolViewerOverlay trims body rows when a long description wraps past 2 header lines", async () => {
+  const history = new ToolHistory()
+  const view = new ToolView({
+    call: {
+      id: "wrap-desc",
+      name: "bash",
+      params: {
+        command: "seq 1 40",
+        description: "Very long description ".repeat(12).trim(),
+      },
+      type: "tool-call",
+    },
+    collapsed: true,
+    cwd: "/tmp",
+    hint: 1,
+    result: { content: Array.from({ length: 40 }, (_, i) => `item-${i + 1}`).join("\n") },
+  })
+  const entry = history.attach(1, view)
+  const maxBodyRows = computeToolViewerBodyRows(24) // 15 -> max overlay height = 21
+  const viewer = toolViewerOverlay(entry, { maxBodyRows }).show()
+  const rows = await viewer.render(await createCtx({ width: 80 }))
+  expect(rows.length).toBeLessThanOrEqual(21)
 })

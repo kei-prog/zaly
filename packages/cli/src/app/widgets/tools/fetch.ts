@@ -15,7 +15,8 @@ import { toolImages } from "./images.ts"
 const PREVIEW_LINE_LIMIT = 10
 
 export const fetchRenderer: ToolRenderer<FetchTool> = {
-  result(props) {
+  result(props, opts) {
+    const full = opts?.full === true
     const result = memo(() => props.result)
     const meta = memo(() => result()?.meta)
     const content = memo(() => cleanText(justText(result()?.content ?? "")))
@@ -65,7 +66,7 @@ export const fetchRenderer: ToolRenderer<FetchTool> = {
                 const format = meta()?.format
                 return format === "plain" ? undefined : format
               }),
-              limit: PREVIEW_LINE_LIMIT,
+              limit: full ? undefined : PREVIEW_LINE_LIMIT,
               more: (_more, msg) => `${msg} fetched`,
               wrap: "word",
             }),

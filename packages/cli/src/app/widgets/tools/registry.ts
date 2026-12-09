@@ -26,9 +26,14 @@ import { writeRenderer } from "./write.ts"
  * Call and result renderers receive the same ToolView. Read its reactive
  * getters inside memos/render callbacks; result is undefined until the tool completes.
  */
+export type ToolRenderOpts = {
+  /** Render the complete untruncated output (used by the expanded tool viewer). */
+  full?: boolean
+}
+
 export type ToolRenderer<T extends Tool = Tool> = {
   call?: (view: Readonly<ToolView<T>>) => Node
-  result?: (view: Readonly<ToolView<T>>) => Node | Node[]
+  result?: (view: Readonly<ToolView<T>>, opts?: ToolRenderOpts) => Node | Node[]
 }
 
 export type ToolResultLoader = () => ToolRenderer

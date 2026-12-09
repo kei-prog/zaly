@@ -121,10 +121,15 @@ export function formatToolEntryText(entry: ToolHistoryEntry): string {
   } else if (result.isError) {
     sections.push(`ERROR: ${result.error?.message ?? "Unknown error"}`)
   } else {
-    const body =
-      view.name === "bash"
-        ? justText(result.content)
-        : stringifyContent(result.content, { markdown: false })
+    const meta = result.meta as { patch?: unknown } | undefined
+    let body: string
+    if (view.name === "edit" && typeof meta?.patch === "string" && meta.patch.trim().length > 0) {
+      body = meta.patch
+    } else if (view.name === "bash") {
+      body = justText(result.content)
+    } else {
+      body = stringifyContent(result.content, { markdown: false })
+    }
     const trimmed = body.replace(/\r\n/g, "\n").trimEnd()
     sections.push(trimmed.length > 0 ? trimmed : "(no output)")
   }

@@ -6,9 +6,10 @@ import type { PropsOf } from "@zaly/tui/widgets/widget"
 import type { App } from "./app.ts"
 
 import { uuidv7 } from "@zaly/agent"
-import { toParts } from "@zaly/ai"
+import { justText, toParts } from "@zaly/ai"
 import { memo, signal } from "@zaly/tui"
 import { widget } from "@zaly/tui/widgets/widget"
+import { getCopyHistory } from "./copy-history.ts"
 import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { bubble } from "./widgets/bubble.ts"
@@ -35,6 +36,7 @@ export function messageWidgets(
 ): MessageWidgets[] {
   const reasoning = app.$.ui.reasoning
   const collapsed = new Set(app.$.ui.collapsedTools)
+  const copyHistory = getCopyHistory(app)
   const ret: MessageWidgets[] = []
   // Pre-index tool results by call id. Single pass — tool messages
   // always follow their assistant in the conversation, but the index
@@ -58,6 +60,8 @@ export function messageWidgets(
           return message()
         },
       }
+      const copy =
+        m.role === "user" || m.role === "assistant" ? copyHistory?.reserve(m.role) : undefined
       ret.push({
         id: m.id,
         setMessage,
@@ -68,7 +72,11 @@ export function messageWidgets(
               ? (m.role as BubbleStyle)
               : "default",
             factory: custom,
+            id: copy?.id,
             mark: m.role === "user" ? "user" : undefined,
+            onCreate: copy
+              ? () => copyHistory?.attach(copy, () => justText(message().content))
+              : undefined,
             pending,
             props,
           }),
@@ -76,6 +84,7 @@ export function messageWidgets(
       })
     } else if (m.role === "user") {
       const [message, setMessage] = signal<Message<"user">>(m)
+      const copy = copyHistory?.reserve("user")
       ret.push({
         id: m.id,
         setMessage: (next) => {
@@ -83,21 +92,35 @@ export function messageWidgets(
         },
         setPending,
         widgets: [
-          () =>
-            userMessage({
+          () => {
+            const node = userMessage({
               composer: app.composer,
               cwd,
               message,
               pending,
-            }),
+            })
+            if (copy) {
+              copyHistory?.attach(copy, () => justText(message().content))
+              node.id(copy.id)
+            }
+            return node
+          },
         ],
       })
     } else if (m.role === "assistant") {
       const widgets = toParts(m.content)
         .map((part) => {
-          if (part.type === "text" && part.text !== "")
-            return () => assistantMessage({ content: part.text, cwd, pending })
-          else if (part.type === "reasoning" && part.text !== "" && reasoning)
+          if (part.type === "text" && part.text !== "") {
+            const copy = copyHistory?.reserve("assistant")
+            return () => {
+              const node = assistantMessage({ content: part.text, cwd, pending })
+              if (copy) {
+                copyHistory?.attach(copy, () => part.text)
+                node.id(copy.id)
+              }
+              return node
+            }
+          } else if (part.type === "reasoning" && part.text !== "" && reasoning)
             return () => reasoningMessage({ content: part.text, cwd, pending })
           else if (part.type === "tool-call") {
             const history = getToolHistory(app)
@@ -158,7 +181,9 @@ function customWidget<T extends StreamWidget>(opts: {
   props: PropsOf<T>
   pending?: Accessor<boolean>
   defaultBubbleStyle?: BubbleStyle
+  id?: string
   mark?: string
+  onCreate?: () => void
 }) {
   const style = opts.factory.bubble ?? opts.defaultBubbleStyle
   return () => {
@@ -173,6 +198,8 @@ function customWidget<T extends StreamWidget>(opts: {
       widget(opts.factory)(opts.props)
     )
     if (opts.mark) ret.state.mark = opts.mark
+    if (opts.id) ret.id(opts.id)
+    opts.onCreate?.()
     return ret
   }
 }

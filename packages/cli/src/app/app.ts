@@ -13,6 +13,7 @@ import { Picker } from "@zaly/tui/services/picker"
 import { Prompt } from "@zaly/tui/services/prompt"
 import { agentState, loadAgent } from "../core/agent.ts"
 import { shouldResumeLatest } from "../core/session.ts"
+import { CopyHistory } from "./copy-history.ts"
 import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
@@ -40,6 +41,7 @@ export class App {
   // so that the user can see them (will be at the bottom of the stream)
   #stickyLogs: Node[] = []
   #state: SignalStore<AppState>
+  #copyHistory = new CopyHistory()
   #toolHistory = new ToolHistory()
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
@@ -115,6 +117,10 @@ export class App {
     return this.#ctx
   }
 
+  get copyHistory(): CopyHistory {
+    return this.#copyHistory
+  }
+
   get toolHistory(): ToolHistory {
     return this.#toolHistory
   }
@@ -142,15 +148,19 @@ export class App {
     return this.#ctx.exiting
   }
 
-  async yank(text: string) {
+  async yank(text: string, opts?: { label?: string }) {
     const { clipboard } = await import("@zaly/tui/clipboard")
     const ok = await this.ctx.logger.try(() => clipboard.write(text))
-    if (ok)
-      this.notify(`Copied ${text.length} characters to clipboard`, {
+    if (ok) {
+      const what = opts?.label
+        ? `${opts.label} (${text.length} ${text.length === 1 ? "char" : "chars"})`
+        : `${text.length} characters`
+      this.notify(`Copied ${what} to clipboard`, {
         level: "info",
         timeout: 2000,
         title: "Clipboard",
       })
+    }
   }
 
   /** Phase A — synchronous UI. No agent, no session. */
@@ -408,6 +418,8 @@ export class App {
     agent.ctx.on("session", async ({ session }) => {
       const { replay } = await import("./replay.ts")
       if (this.isExiting()) return
+      this.#copyHistory.clear()
+      this.#toolHistory.clear()
       this.renderer.stream.reset()
       await replay(session, this)
     })
@@ -605,6 +617,7 @@ export class App {
     this.#acpCleanup?.()
     this.#acpCleanup = undefined
     this.#acpStream?.reset()
+    this.#copyHistory.clear()
     this.#toolHistory.clear()
     this.#renderer.stream.reset()
 

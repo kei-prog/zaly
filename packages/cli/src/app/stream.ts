@@ -4,6 +4,7 @@ import type { Setter } from "@zaly/tui"
 import type { App } from "./app.ts"
 
 import { signal, toAccessor } from "@zaly/tui"
+import { getCopyHistory } from "./copy-history.ts"
 import { messageWidgets, sessionNodeWidgets } from "./message.ts"
 import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
@@ -162,11 +163,19 @@ class AgentStream {
     if (!active) {
       const [content, setContent] = signal("")
       const [pending, setPending] = signal(true)
-      this.app.renderer.stream.append(() =>
-        type === "text"
-          ? assistantMessage({ content, cwd: this.#cwd(), pending })
-          : reasoningMessage({ content, cwd: this.#cwd(), pending })
-      )
+      const copyHistory = type === "text" ? getCopyHistory(this.app) : undefined
+      const copy = copyHistory?.reserve("assistant")
+      this.app.renderer.stream.append(() => {
+        if (type === "text") {
+          const node = assistantMessage({ content, cwd: this.#cwd(), pending })
+          if (copy) {
+            copyHistory?.attach(copy, content)
+            node.id(copy.id)
+          }
+          return node
+        }
+        return reasoningMessage({ content, cwd: this.#cwd(), pending })
+      })
       active = { setContent, setPending, type }
       this.active = active
     }
@@ -247,6 +256,7 @@ class AgentStream {
           this.flush()
           for (const pending of this.#pending.values()) pending.setPending(false)
           this.#pending.clear()
+          getCopyHistory(this.app)?.clear()
           getToolHistory(this.app)?.clear()
           this.app.renderer.stream.reset()
         },
@@ -285,6 +295,7 @@ class AgentStream {
     agent.ctx.on(
       "session",
       () => {
+        getCopyHistory(this.app)?.clear()
         getToolHistory(this.app)?.clear()
         this.attach()
       },

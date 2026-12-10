@@ -6,6 +6,7 @@ import type { Renderer } from "./renderer.ts"
 import type { Point } from "./surface.ts"
 import type { Terminal } from "./terminal.ts"
 
+import { stripAnsi } from "@zaly/shared/ansi"
 import { throttle } from "@zaly/shared/throttle"
 import {
   createNode,
@@ -32,6 +33,7 @@ type StreamSnapshot = {
   top: number
   virtual: boolean
   visible: string[]
+  visibleStartRow: number
 }
 
 type StreamRenderPlan = {
@@ -59,6 +61,9 @@ type RenderState = {
   boundary: SuspenseBoundary
   /** Undefined until the first render pass populates it. */
   rows?: string[]
+  spanEnd?: number
+  spanRecord?: StreamSpan
+  spanStart?: number
   width?: number
   freeze: () => void
 }
@@ -66,6 +71,28 @@ type RenderState = {
 type StreamMark = {
   mark: string
   row: number
+}
+
+export type StreamSpan = {
+  /** 1-based inclusive last non-blank history row. */
+  endRow: number
+  /** Node id (`node.id()`), if set. */
+  id?: string
+  /** Scroll/tag mark (`node.state.mark`), if set. */
+  mark?: string
+  /** 1-based inclusive first non-blank history row. */
+  startRow: number
+}
+
+export type StreamVisibleWindow = {
+  /** 1-based screen row of the bottom of the stream viewport. */
+  bottom: number
+  /** 1-based inclusive last history row visible in the viewport. */
+  endRow: number
+  /** 1-based inclusive first history row visible in the viewport. */
+  startRow: number
+  /** 1-based screen row where `startRow` is painted. */
+  top: number
 }
 
 export type StreamOptions = {
@@ -129,11 +156,14 @@ export class Stream extends Surface<StreamEvents> {
     top: 1,
     virtual: false,
     visible: [],
+    visibleStartRow: 0,
   }
   #opts: StreamOptions
   #scrollback: string[] = []
   #committedMarks: StreamMark[] = []
   #marks: StreamMark[] = []
+  #committedSpans: StreamSpan[] = []
+  #spans: StreamSpan[] = []
   /** 0 = follow live bottom; otherwise 1-based top row inside history. */
   #scrollTop = 0
   #scrollTarget?: number
@@ -271,6 +301,28 @@ export class Stream extends Surface<StreamEvents> {
       if (entry.mark === mark) out.push(entry.row)
     }
     return out
+  }
+
+  /** Return 1-based history row spans for all nodes with an `id` or `mark`, oldest first. */
+  getSpans(mark?: string): StreamSpan[] {
+    const out: StreamSpan[] = []
+    for (const span of this.#spans) {
+      if (mark !== undefined && span.mark !== mark) continue
+      out.push({ ...span })
+    }
+    return out
+  }
+
+  /** Return the currently visible 1-based history row window and screen bounds, if non-empty. */
+  getVisibleWindow(): StreamVisibleWindow | undefined {
+    const { bottom, top, visible, visibleStartRow } = this.#snapshot
+    if (visible.length === 0 || visibleStartRow <= 0) return undefined
+    return {
+      bottom,
+      endRow: visibleStartRow + visible.length - 1,
+      startRow: visibleStartRow,
+      top,
+    }
   }
 
   #animateTo(target: number, current: number): Promise<void> {
@@ -412,6 +464,12 @@ export class Stream extends Surface<StreamEvents> {
     rows: string[]
     ends: number[]
     liveMarks: { mark: string; rowOffset: number; state: RenderState }[]
+    liveSpans: {
+      contentOffsets: number[]
+      id?: string
+      mark?: string
+      state: RenderState
+    }[]
   }> {
     const ctx = this.$r.ctx
 
@@ -451,11 +509,20 @@ export class Stream extends Surface<StreamEvents> {
     const rows: string[] = []
     const ends: number[] = []
     const liveMarks: { mark: string; rowOffset: number; state: RenderState }[] = []
+    const liveSpans: {
+      contentOffsets: number[]
+      id?: string
+      mark?: string
+      state: RenderState
+    }[] = []
     let commitLimit: number | undefined
     for (const s of this.#state) {
       if (commitLimit === undefined && s.live) commitLimit = rows.length
       const narrow = (s.width ?? ctx.width) > ctx.width
       const mark = s.node.state.mark
+      const id = s.node.id()
+      const trackSpan = id !== undefined || mark !== undefined
+      const contentOffsets: number[] = []
       const stateRows = s.rows ?? []
       let markSourceIndex = -1
       if (mark && !s.markCommitted && stateRows.length > 0) {
@@ -468,16 +535,29 @@ export class Stream extends Surface<StreamEvents> {
           liveMarks.push({ mark: mark!, rowOffset: rows.length, state: s })
         }
         const row = uncommitted[j]
-        if (narrow) rows.push(...formatText(row.trimEnd(), { width: ctx.width, wrap: "char" }))
-        else rows.push(row)
+        if (narrow) {
+          const wrapped = formatText(row.trimEnd(), { width: ctx.width, wrap: "char" })
+          for (const w of wrapped) {
+            const idx = rows.length
+            rows.push(w)
+            if (trackSpan && stripAnsi(w).trim().length > 0) contentOffsets.push(idx)
+          }
+        } else {
+          const idx = rows.length
+          rows.push(row)
+          if (trackSpan && stripAnsi(row).trim().length > 0) contentOffsets.push(idx)
+        }
         ends.push(rows.length)
       }
+      if (trackSpan && (contentOffsets.length > 0 || s.spanStart !== undefined)) {
+        liveSpans.push({ contentOffsets, id, mark, state: s })
+      }
     }
-    return { commitLimit: commitLimit ?? rows.length, ends, liveMarks, rows }
+    return { commitLimit: commitLimit ?? rows.length, ends, liveMarks, liveSpans, rows }
   }
 
   async _render(frame: RenderFrame): Promise<void> {
-    const { commitLimit, ends, liveMarks, rows: allRows } = await this.#render()
+    const { commitLimit, ends, liveMarks, liveSpans, rows: allRows } = await this.#render()
     const old = this.#snapshot
     const liveHeight = this.liveHeight
 
@@ -508,6 +588,52 @@ export class Stream extends Surface<StreamEvents> {
       }
     }
     this.#marks = [...this.#committedMarks, ...uncommittedMarks]
+    const uncommittedSpans: StreamSpan[] = []
+    for (const sp of liveSpans) {
+      let committedFirst = sp.state.spanStart
+      let committedLast = sp.state.spanEnd
+      let liveFirst: number | undefined
+      let liveLast: number | undefined
+
+      for (const off of sp.contentOffsets) {
+        const row = prevScrollbackLen + off + 1
+        if (off < liveStart) {
+          committedFirst ??= row
+          committedLast = row
+        } else {
+          liveFirst ??= row
+          liveLast = row
+        }
+      }
+
+      if (committedFirst !== undefined && committedLast !== undefined) {
+        sp.state.spanStart = committedFirst
+        sp.state.spanEnd = committedLast
+        const endRow = liveLast ?? committedLast
+        if (sp.state.spanRecord) {
+          sp.state.spanRecord.endRow = endRow
+          sp.state.spanRecord.id = sp.id
+          sp.state.spanRecord.mark = sp.mark
+        } else {
+          const rec: StreamSpan = {
+            endRow,
+            id: sp.id,
+            mark: sp.mark,
+            startRow: committedFirst,
+          }
+          sp.state.spanRecord = rec
+          this.#committedSpans.push(rec)
+        }
+      } else if (liveFirst !== undefined && liveLast !== undefined) {
+        uncommittedSpans.push({
+          endRow: liveLast,
+          id: sp.id,
+          mark: sp.mark,
+          startRow: liveFirst,
+        })
+      }
+    }
+    this.#spans = [...this.#committedSpans, ...uncommittedSpans]
     const liveRows = allRows.slice(liveStart)
     const historyLength = this.#scrollback.length + liveRows.length
     const maxTop = Math.max(1, historyLength - liveHeight + 1)
@@ -545,6 +671,12 @@ export class Stream extends Surface<StreamEvents> {
       }
     }
 
+    let visibleStartRow = 0
+    if (newVisible.length > 0) {
+      visibleStartRow =
+        this.#scrollTop > 0 ? this.#scrollTop : Math.max(1, historyLength - newVisible.length + 1)
+    }
+
     const next: StreamSnapshot = {
       bottom: liveHeight,
       deleteVirtualPlacements: deleteImages,
@@ -554,6 +686,7 @@ export class Stream extends Surface<StreamEvents> {
       top: liveHeight - newVisible.length + 1,
       virtual: this.#scrollTop > 0,
       visible: newVisible,
+      visibleStartRow,
     }
 
     const plan: StreamRenderPlan = {
@@ -708,6 +841,7 @@ export class Stream extends Surface<StreamEvents> {
       top: 1,
       virtual: false,
       visible: [],
+      visibleStartRow: 0,
     }
     this.#scrollAnim?.cancel()
     this.invalidate()
@@ -718,12 +852,17 @@ export class Stream extends Surface<StreamEvents> {
     this.#scrollback = []
     this.#committedMarks = []
     this.#marks = []
+    this.#committedSpans = []
+    this.#spans = []
     this.#snapshot.historyLength = 0
     this.#scrollTop = 0
     this.#scrollTarget = undefined
     for (const s of this.#state) {
       s.commit = 0
       s.markCommitted = false
+      s.spanEnd = undefined
+      s.spanRecord = undefined
+      s.spanStart = undefined
     }
     if (!opts.keepNodes) {
       for (const s of this.#state) s.freeze()

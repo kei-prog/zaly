@@ -6,6 +6,7 @@ import type { App } from "./app.ts"
 import { reasoningLevels } from "@zaly/ai"
 import { prettyPath } from "@zaly/shared"
 import { defineAction } from "@zaly/tui"
+import { getCopyHistory } from "./copy-history.ts"
 
 export type AppAction = keyof ReturnType<typeof appActions>
 
@@ -481,13 +482,65 @@ export function appActions({ app }: { app: App }) {
       },
     },
     "app.copy": {
+      cmd: "copy",
       desc: app.renderer.terminal.mouse
-        ? "Copy (yank) the current selection or composer input to the clipboard."
-        : "Copy (yank) the composer input to the clipboard.",
+        ? "Copy selection, or show on-screen copy hints for inputs and final outputs."
+        : "Show on-screen copy hints for inputs and final outputs.",
       fn: async () => {
-        const sel = app.renderer.selection.text ?? app.composer.value
-        if (!sel) return app.notify("Nothing selected to copy.", { level: "warn" })
-        await app.yank(sel)
+        const sel = app.renderer.selection.text
+        if (sel) {
+          await app.yank(sel)
+          return
+        }
+
+        const spans = app.renderer.stream.getSpans()
+        const history = getCopyHistory(app)
+        const allTargets = history?.listNewestFirst(spans) ?? []
+
+        if (allTargets.length === 0) {
+          const draft = app.composer.value
+          if (!draft) return app.notify("Nothing to copy yet.", { level: "warn" })
+          await app.yank(draft, { label: "draft" })
+          return
+        }
+
+        const openPicker = async () => {
+          const {
+            copyEntryKindLabel,
+            formatCopyEntryDesc,
+            formatCopyEntryLabel,
+            normalizeCopyText,
+          } = await import("./copy-history.ts")
+          const entries = app.copyHistory.listNewestFirst(app.renderer.stream.getSpans())
+          if (entries.length === 0) {
+            app.notify("Nothing to copy yet.", { level: "warn" })
+            return
+          }
+          const picked = await app.pick({
+            items: entries.map((entry) => {
+              const raw = normalizeCopyText(entry.getText())
+              return {
+                desc: formatCopyEntryDesc(entry),
+                entry,
+                name: formatCopyEntryLabel(entry),
+                text: `${copyEntryKindLabel(entry.kind)} ${raw}`,
+              }
+            }),
+            title: `Copy message (${entries.length})`,
+          })
+          if (picked) {
+            await app.yank(normalizeCopyText(picked.entry.getText()), {
+              label: copyEntryKindLabel(picked.entry.kind),
+            })
+          }
+        }
+
+        const { openCopyHints } = await import("./widgets/copy-hints.ts")
+        if (openCopyHints(app, { onFallbackList: openPicker })) {
+          return
+        }
+
+        await openPicker()
       },
       keys: ["ctrl-y"],
     },

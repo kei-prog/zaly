@@ -1,5 +1,6 @@
+import { stripAnsi } from "@zaly/shared/ansi"
 import { afterEach, describe, expect, test } from "vitest"
-import { createAsync, memo } from "../../src/core/reactive.ts"
+import { createAsync, memo, signal } from "../../src/core/reactive.ts"
 import { Renderer } from "../../src/renderer/renderer.ts"
 import { box } from "../../src/widgets/box.ts"
 import { text } from "../../src/widgets/text.ts"
@@ -387,5 +388,87 @@ describe("Stream.scrollMark — jumping to marked nodes", () => {
 
     stream.reset()
     expect(stream.getMarks("user")).toEqual([])
+  })
+})
+
+describe("Stream.getSpans & getVisibleWindow — node row ranges", () => {
+  test("tracks committed, partially committed, and live spans while skipping ANSI-blank padding", async () => {
+    const { stream } = mount(30, 5)
+    const [body, setBody] = signal("line-1\nline-2\nline-3")
+
+    // Highlight-padded node (leading & trailing ANSI-styled blank rows)
+    stream.append(() =>
+      box(
+        { padding: [1, 0, 0, 0] },
+        box({ padding: [1, 0, 1, 0], style: "highlight" }, text("U1"))
+      ).id("copy-1")
+    )
+    // Growing multi-line node that straddles the commit boundary
+    stream.append(() => {
+      const node = box({ padding: [1, 0, 0, 0] }, text(body))
+      node.id("copy-2")
+      return node
+    })
+    await stream.render()
+
+    // Grow copy-2 so its top rows commit into scrollback while tail stays live
+    setBody("line-1\nline-2\nline-3\nline-4\nline-5\nline-6\nline-7")
+    await stream.render()
+
+    const spans = stream.getSpans()
+    expect(spans).toHaveLength(2)
+
+    const [u1, a1] = spans
+    expect(u1.id).toBe("copy-1")
+    expect(stripAnsi(stream.getRow(u1.startRow) ?? "").trim()).toBe("U1")
+    expect(u1.startRow).toBe(u1.endRow)
+
+    expect(a1.id).toBe("copy-2")
+    expect(stripAnsi(stream.getRow(a1.startRow) ?? "").trim()).toBe("line-1")
+    expect(stripAnsi(stream.getRow(a1.endRow) ?? "").trim()).toBe("line-7")
+    expect(a1.endRow - a1.startRow).toBe(6)
+
+    // Visible window matches the bottom 5 rows (line-3..line-7), so copy-2 overlaps viewport
+    const win = stream.getVisibleWindow()
+    expect(win).toEqual({
+      bottom: 5,
+      endRow: a1.endRow,
+      startRow: a1.endRow - 4,
+      top: 1,
+    })
+    expect(a1.startRow).toBeLessThan(win!.startRow)
+    expect(a1.endRow).toBeGreaterThanOrEqual(win!.startRow)
+
+    stream.reset()
+    expect(stream.getSpans()).toEqual([])
+    expect(stream.getVisibleWindow()).toBeUndefined()
+  })
+
+  test("updates visible window accurately while scrolled up and for short history", async () => {
+    const { stream } = mount(30, 6)
+    stream.append(() => text("only-1\nonly-2").id("copy-short"))
+    await stream.render()
+
+    const shortWin = stream.getVisibleWindow()
+    expect(shortWin).toEqual({
+      bottom: 6,
+      endRow: 2,
+      startRow: 1,
+      top: 5,
+    })
+
+    // Append enough rows to scroll
+    stream.append(() => text("r3\nr4\nr5\nr6\nr7\nr8\nr9\nr10").id("copy-rest"))
+    await stream.render()
+    await stream.scrollTo(2)
+    await stream.render()
+
+    const scrolledWin = stream.getVisibleWindow()
+    expect(scrolledWin).toEqual({
+      bottom: 6,
+      endRow: 7,
+      startRow: 2,
+      top: 1,
+    })
   })
 })

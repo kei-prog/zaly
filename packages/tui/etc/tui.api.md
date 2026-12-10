@@ -888,6 +888,8 @@ export class Stream extends Surface<StreamEvents> {
     getMarks(mark: string): number[];
     // (undocumented)
     getRow(row: number): string | undefined;
+    getSpans(mark?: string): StreamSpan[];
+    getVisibleWindow(): StreamVisibleWindow | undefined;
     get liveHeight(): number;
     // (undocumented)
     protected mountAll(ctx: MountCtx): void;
@@ -927,6 +929,22 @@ export class Stream extends Surface<StreamEvents> {
     // (undocumented)
     waitIdle(): Promise<void>;
 }
+
+// @public (undocumented)
+export type StreamSpan = {
+    endRow: number;
+    id?: string;
+    mark?: string;
+    startRow: number;
+};
+
+// @public (undocumented)
+export type StreamVisibleWindow = {
+    bottom: number;
+    endRow: number;
+    startRow: number;
+    top: number;
+};
 
 // @public
 export type Style<Ansi extends boolean = true> = Simplify<Omit<AnsiStyle, "fg" | "bg"> & {

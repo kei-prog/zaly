@@ -484,8 +484,8 @@ export function appActions({ app }: { app: App }) {
     "app.copy": {
       cmd: "copy",
       desc: app.renderer.terminal.mouse
-        ? "Copy selection, or show on-screen copy hints for inputs and final outputs."
-        : "Show on-screen copy hints for inputs and final outputs.",
+        ? "Copy selection, or show on-screen copy hints for messages, commands, and code blocks."
+        : "Show on-screen copy hints for messages, commands, and code blocks.",
       fn: async () => {
         const sel = app.renderer.selection.text
         if (sel) {
@@ -505,32 +505,66 @@ export function appActions({ app }: { app: App }) {
         }
 
         const openPicker = async () => {
-          const {
-            copyEntryKindLabel,
-            formatCopyEntryDesc,
-            formatCopyEntryLabel,
-            normalizeCopyText,
-          } = await import("./copy-history.ts")
+          const [
+            { copyEntryKindLabel, formatCopyEntryDesc, formatCopyEntryLabel, normalizeCopyText },
+            {
+              deduplicateCopySnippets,
+              extractCopySnippets,
+              formatCopySnippetDesc,
+              formatCopySnippetLabel,
+            },
+            { getRegisteredSlashCommands },
+          ] = await Promise.all([
+            import("./copy-history.ts"),
+            import("./copy-snippets.ts"),
+            import("./widgets/copy-hints.ts"),
+          ])
           const entries = app.copyHistory.listNewestFirst(app.renderer.stream.getSpans())
           if (entries.length === 0) {
             app.notify("Nothing to copy yet.", { level: "warn" })
             return
           }
-          const picked = await app.pick({
-            items: entries.map((entry) => {
-              const raw = normalizeCopyText(entry.getText())
-              return {
-                desc: formatCopyEntryDesc(entry),
-                entry,
-                name: formatCopyEntryLabel(entry),
-                text: `${copyEntryKindLabel(entry.kind)} ${raw}`,
+          const slashCommands = getRegisteredSlashCommands(app)
+          const items: {
+            copyText: string
+            desc: string
+            entry: (typeof entries)[number]
+            label: "code" | "command" | "input" | "output"
+            name: string
+            text: string
+          }[] = []
+          for (const entry of entries) {
+            const raw = normalizeCopyText(entry.getText())
+            const entryLabel = copyEntryKindLabel(entry.kind)
+            items.push({
+              copyText: raw,
+              desc: formatCopyEntryDesc(entry),
+              entry,
+              label: entryLabel,
+              name: formatCopyEntryLabel(entry),
+              text: `${entryLabel} ${raw}`,
+            })
+            if (entry.kind === "assistant") {
+              const snippets = deduplicateCopySnippets(extractCopySnippets(raw, { slashCommands }))
+              for (const snippet of snippets) {
+                items.push({
+                  copyText: snippet.copyText,
+                  desc: formatCopySnippetDesc(snippet),
+                  entry,
+                  label: snippet.kind,
+                  name: formatCopySnippetLabel(snippet),
+                  text: `${snippet.kind}${snippet.language ? ` ${snippet.language}` : ""} ${snippet.copyText}`,
+                })
               }
-            }),
-            title: `Copy message (${entries.length})`,
+            }
+          }
+          const picked = await app.pick({
+            items,
+            title: `Copy (${items.length})`,
           })
           if (picked) {
-            await app.yank(normalizeCopyText(picked.entry.getText()), {
-              label: copyEntryKindLabel(picked.entry.kind),
+            await app.yank(picked.copyText, {
+              label: picked.label,
             })
           }
         }

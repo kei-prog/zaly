@@ -21,6 +21,14 @@ import {
   formatCopyEntryLabel,
   normalizeCopyText,
 } from "../src/app/copy-history.ts"
+import {
+  classifyInlineCommand,
+  deduplicateCopySnippets,
+  extractCopySnippets,
+  formatCopySnippetDesc,
+  formatCopySnippetLabel,
+  stripUniformShellPrompts,
+} from "../src/app/copy-snippets.ts"
 import { messageWidgets } from "../src/app/message.ts"
 import { attachStream } from "../src/app/stream.ts"
 import { ToolHistory } from "../src/app/tool-history.ts"
@@ -470,5 +478,324 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
 
     expect(pick).toHaveBeenCalledTimes(1)
     expect(yanked).toEqual([{ label: "input", text: "Run noisy tool" }])
+  })
+
+  test("Ctrl-y hints suggested inline commands and fenced code blocks with exact raw copy and zero false positives", async () => {
+    const { app, renderer, stdin, stdout, yanked } = await createHarness(80, 26)
+    const reply = [
+      "Run `za --resume` first, and avoid editing `CopyHistory` or `src/app/actions.ts` (`Ctrl+Y`).",
+      "You can also run `/compact` or `git pull --ff-only` and `bun run build`.",
+      "",
+      "```bash",
+      "$ git status",
+      "$ git diff --stat",
+      "```",
+      "",
+      "```ts",
+      "export const answer = 42",
+      "```",
+    ].join("\n")
+
+    for (const entry of messageWidgets(
+      [
+        { content: "Run `git status` on my branch?", role: "user" },
+        { content: reply, role: "assistant" },
+      ],
+      app
+    )) {
+      for (const make of entry.widgets) renderer.stream.append(make)
+    }
+    await renderer.render()
+
+    stdout.chunks.length = 0
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+
+    const hintFrame = stripAnsi(stdout.chunks.join(""))
+    // 1 output + 5 snippets (za --resume, /compact, git pull --ff-only, bun run build, bash block, ts block = 6) + 1 user = 8 targets + 1 bar = 9 overlays
+    // Verify breakdown shows 5 cmd · 1 code
+    expect(hintFrame).toContain("Copy hints (8 · 5 cmd · 1 code)")
+    expect(renderer.overlay.active).toHaveLength(9)
+
+    // Verify badges on the same row never overlap horizontally
+    const badgeBoxes = renderer.overlay.active.slice(0, -1).map((ov) => ({
+      end: (ov.state.x as number) + 2,
+      row: ov.state.y as number,
+      start: ov.state.x as number,
+    }))
+    for (let i = 0; i < badgeBoxes.length; i++) {
+      for (let j = i + 1; j < badgeBoxes.length; j++) {
+        const a = badgeBoxes[i]!
+        const b = badgeBoxes[j]!
+        if (a.row === b.row) {
+          expect(a.end < b.start || b.end < a.start).toBe(true)
+        }
+      }
+    }
+
+    // "s" = first inline command (`za --resume`)
+    stdin.send("s")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: "za --resume" })
+
+    // "d" = registered slash command (`/compact`)
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    stdin.send("d")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: "/compact" })
+
+    // "f" and "g" = two commands on the same line (`git pull --ff-only` and `bun run build`)
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    stdin.send("f")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: "git pull --ff-only" })
+
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    stdin.send("g")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: "bun run build" })
+
+    // "h" = fenced bash block with uniform `$ ` prompts stripped
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    stdin.send("h")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: "git status\ngit diff --stat" })
+
+    // "j" = fenced TypeScript code block (`code`)
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    stdin.send("j")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "code", text: "export const answer = 42" })
+  })
+
+  test("copies wrapped long inline commands cleanly and clamps top-clipped long code blocks without colliding with output badge", async () => {
+    const { app, renderer, stdin, yanked } = await createHarness(48, 14)
+    const longCmd =
+      'rtk hc exec --on mac "git -C ~/Work/zaly-acp pull --ff-only origin feat/acp-agent"'
+    const longScript = Array.from({ length: 24 }, (_, i) => `echo step-${i + 1}`).join("\n")
+    const reply = `Run \`${longCmd}\` or this script:\n\n\`\`\`bash\n${longScript}\n\`\`\``
+
+    for (const entry of messageWidgets(
+      [
+        { content: "Give me the script", role: "user" },
+        { content: reply, role: "assistant" },
+      ],
+      app
+    )) {
+      for (const make of entry.widgets) renderer.stream.append(make)
+    }
+    await renderer.render()
+
+    // Viewport is 14 rows tall, so the inline command is scrolled off the top while the
+    // long bash block starts above viewport top and ends on screen -> clamped at row 1.
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+
+    // 1 output badge (row 1, col 1) + 1 clamped bash block badge (row 1, col >= 4) + 1 bar = 3 overlays
+    expect(renderer.overlay.active).toHaveLength(3)
+    const outputBadge = renderer.overlay.active[0]!
+    const blockBadge = renderer.overlay.active[1]!
+    expect(outputBadge.state.y).toBe(1)
+    expect(blockBadge.state.y).toBe(1)
+    expect(blockBadge.state.x as number).toBeGreaterThanOrEqual((outputBadge.state.x as number) + 3)
+
+    stdin.send("s")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: longScript })
+  })
+
+  test("locates multi-line wrapped inline command inside narrow pane and exposes snippets in / picker", async () => {
+    const { app, pick, renderer, stdin, yanked } = await createHarness(44, 18)
+    const longCmd =
+      'rtk hc exec --on mac "git -C ~/Work/zaly-acp pull --ff-only origin feat/acp-agent"'
+    const reply = `Try running \`${longCmd}\` right now.`
+
+    for (const entry of messageWidgets(
+      [
+        { content: "How to sync?", role: "user" },
+        { content: reply, role: "assistant" },
+      ],
+      app
+    )) {
+      for (const make of entry.widgets) renderer.stream.append(make)
+    }
+    await renderer.render()
+
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+
+    // output (a) + wrapped inline command (s) + user (d) + bar = 4 overlays
+    expect(renderer.overlay.active).toHaveLength(4)
+    stdin.send("s")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: longCmd })
+
+    // Verify "/" picker also lists the extracted command item
+    let pickedItems: { copyText: string; label: string; name: string }[] = []
+    pick.mockImplementation(
+      async (opts: { items: { copyText: string; label: string; name: string }[] }) => {
+        pickedItems = opts.items
+        return opts.items.find((it) => it.label === "command")
+      }
+    )
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    stdin.send("/")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+
+    expect(pickedItems.some((it) => it.label === "command" && it.copyText === longCmd)).toBe(true)
+    expect(yanked.at(-1)).toEqual({ label: "command", text: longCmd })
+  })
+
+  test("positions hint badge accurately after wide Japanese characters and deduplicates inline+fenced identical command", async () => {
+    const { app, renderer, stdin, yanked } = await createHarness(80, 20)
+    const reply = [
+      "まず `za --resume` を実行し、次に `git status` を確認してください。",
+      "",
+      "```bash",
+      "$ za --resume",
+      "```",
+    ].join("\n")
+
+    for (const entry of messageWidgets(
+      [
+        { content: "どう戻せばいい？", role: "user" },
+        { content: reply, role: "assistant" },
+      ],
+      app
+    )) {
+      for (const make of entry.widgets) renderer.stream.append(make)
+    }
+    await renderer.render()
+
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+
+    // output (a) + git status (s, inline after wide CJK) + za --resume (d, fenced preferred over inline duplicate) + user (f) + bar = 5 overlays
+    expect(renderer.overlay.active).toHaveLength(5)
+    const gitBadge = renderer.overlay.active[1]!
+    const zaBlockBadge = renderer.overlay.active[2]!
+    // "まず za --resume を実行し、次に " is > 25 display columns wide
+    expect(gitBadge.state.x as number).toBeGreaterThan(25)
+    // Fenced code block appears below line 1
+    expect(zaBlockBadge.state.y as number).toBeGreaterThan(gitBadge.state.y as number)
+
+    stdin.send("s")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: "git status" })
+
+    stdin.send("\x19")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    stdin.send("d")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(yanked.at(-1)).toEqual({ label: "command", text: "za --resume" })
+  })
+})
+
+describe("copy-snippets extraction", () => {
+  test("strips uniform shell prompts while leaving mixed command+output transcripts untouched", () => {
+    expect(stripUniformShellPrompts("$ git status\n# check diff\n$ git diff \\\n  --stat")).toBe(
+      "git status\n# check diff\ngit diff \\\n  --stat"
+    )
+    const transcript = "$ git status\nOn branch main\nnothing to commit"
+    expect(stripUniformShellPrompts(transcript)).toBe(transcript)
+  })
+
+  test("classifies actionable inline commands and rejects prose, paths, shortcuts, and JS/TS syntax", () => {
+    const slash = new Set(["compact", "copy", "model", "summary"])
+
+    expect(classifyInlineCommand("za --resume", slash)).toBe("za --resume")
+    expect(classifyInlineCommand("$ exit", slash)).toBe("exit")
+    expect(classifyInlineCommand("/compact", slash)).toBe("/compact")
+    expect(classifyInlineCommand("/model gemini-4-neon", slash)).toBe("/model gemini-4-neon")
+    expect(classifyInlineCommand("FOO=bar bun test packages/cli/test/copy-hints.test.ts")).toBe(
+      "FOO=bar bun test packages/cli/test/copy-hints.test.ts"
+    )
+    expect(classifyInlineCommand("./scripts/deploy.sh")).toBe("./scripts/deploy.sh")
+    expect(classifyInlineCommand("export NODE_ENV=production")).toBe("export NODE_ENV=production")
+    expect(classifyInlineCommand("go test ./...")).toBe("go test ./...")
+    expect(classifyInlineCommand('find . -name "*.ts"')).toBe('find . -name "*.ts"')
+
+    // Rejections (zero false positives)
+    expect(classifyInlineCommand("CopyHistory", slash)).toBeUndefined()
+    expect(classifyInlineCommand("src/app/actions.ts", slash)).toBeUndefined()
+    expect(classifyInlineCommand("/home/kei/Work/zaly-acp", slash)).toBeUndefined()
+    expect(classifyInlineCommand("Ctrl+Y", slash)).toBeUndefined()
+    expect(classifyInlineCommand("Alt+Shift+F", slash)).toBeUndefined()
+    expect(classifyInlineCommand("https://example.com/a/b", slash)).toBeUndefined()
+    expect(classifyInlineCommand("git", slash)).toBeUndefined()
+    expect(classifyInlineCommand("zaly", slash)).toBeUndefined()
+    expect(classifyInlineCommand("export const x = 1", slash)).toBeUndefined()
+    expect(classifyInlineCommand("go back", slash)).toBeUndefined()
+    expect(classifyInlineCommand("open something", slash)).toBeUndefined()
+    expect(classifyInlineCommand("a && b", slash)).toBeUndefined()
+    expect(classifyInlineCommand("fn(arg)", slash)).toBeUndefined()
+  })
+
+  test("extracts fenced blocks (including quoted and tilde fences), ignores unclosed fences, and deduplicates preferring fenced", () => {
+    const md = [
+      "Run `za --resume` now.",
+      "",
+      "```bash",
+      "$ za --resume",
+      "```",
+      "",
+      "> ~~~sh",
+      "> git pull --ff-only",
+      "> ~~~",
+      "",
+      "```",
+      "export const notAShellCommand = true",
+      "```",
+      "",
+      "```bash",
+      "unclosed-still-streaming",
+    ].join("\n")
+
+    const all = extractCopySnippets(md)
+    expect(all.map((s) => [s.format, s.kind, s.copyText])).toEqual([
+      ["inline", "command", "za --resume"],
+      ["fenced", "command", "za --resume"],
+      ["fenced", "command", "git pull --ff-only"],
+      ["fenced", "code", "export const notAShellCommand = true"],
+    ])
+
+    const deduped = deduplicateCopySnippets(all)
+    expect(deduped.map((s) => [s.format, s.kind, s.copyText])).toEqual([
+      ["fenced", "command", "za --resume"],
+      ["fenced", "command", "git pull --ff-only"],
+      ["fenced", "code", "export const notAShellCommand = true"],
+    ])
+    expect(formatCopySnippetLabel(deduped[0]!)).toBe("$ za --resume")
+    expect(formatCopySnippetDesc(deduped[0]!)).toBe("command (bash) · 1 line · 11 chars")
+    expect(formatCopySnippetLabel(deduped[2]!)).toBe("⌘ export const notAShellCommand = true")
+    expect(formatCopySnippetDesc(deduped[2]!)).toBe("code · 1 line · 36 chars")
   })
 })

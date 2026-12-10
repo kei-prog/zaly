@@ -33,6 +33,7 @@ export class CliContext extends BaseLogger {
   #cache = new LazyCache<CliSlots>()
   #flush: (() => Promise<void>)[] = []
   #dispose: (() => Promise<void> | void)[] = []
+  #afterCleanup: (() => void)[] = []
   #config?: ConfigManager
   #startupLogs: LogEntry[] = []
   #agent?: Agent
@@ -387,6 +388,10 @@ export class CliContext extends BaseLogger {
     })
   }
 
+  onAfterCleanup(fn: () => void): void {
+    this.#afterCleanup.push(fn)
+  }
+
   cleanup(): Promise<void> {
     return (this.#cleanup ??= Promise.resolve().then(() => this.#disposeResources()))
   }
@@ -417,6 +422,11 @@ export class CliContext extends BaseLogger {
     await attempt(() => this.#plugins?.dispose())
     await attempt(() => this.flush())
     await Promise.all(this.#dispose.map(attempt))
+    for (const fn of this.#afterCleanup.splice(0)) {
+      try {
+        fn()
+      } catch {}
+    }
     if (errors.length === 1) throw errors[0]
     if (errors.length > 1) throw new AggregateError(errors, "CLI cleanup failed")
   }

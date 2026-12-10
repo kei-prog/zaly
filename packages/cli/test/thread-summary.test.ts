@@ -647,6 +647,25 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
 
+    // 1b. Short terminal (e.g. 64x12) or multiline composer draft reserves composer space
+    stdout.resize(64, 12)
+    await renderer.render()
+    expect(renderer.overlay.active).toHaveLength(0)
+
+    stdout.resize(100, 16)
+    await renderer.render()
+    expect(renderer.overlay.active).toHaveLength(1)
+    expect(renderer.overlay.state[0]!.height).toBeLessThanOrEqual(10)
+
+    app.composer.value = "line 1\nline 2\nline 3"
+    await renderer.render()
+    expect(renderer.overlay.active).toHaveLength(0)
+
+    app.composer.value = ""
+    stdout.resize(100, 24)
+    await renderer.render()
+    expect(renderer.overlay.active).toHaveLength(1)
+
     // 2. Yields when copy-hints modal takes focus, and its Esc still works properly
     expect(openCopyHints(app)).toBe(true)
     await renderer.render()

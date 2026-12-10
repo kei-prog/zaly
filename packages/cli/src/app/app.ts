@@ -46,6 +46,7 @@ export class App {
   #programStatus?: { dispose: () => void }
   #acpCleanup?: () => void
   #acpStream?: { attach: () => unknown; reset: () => void }
+  #initActionsPromise?: Promise<void>
 
   private constructor(ctx: CliContext) {
     this.#ctx = ctx
@@ -200,7 +201,7 @@ export class App {
       this.#state.scroll = { below, offset, total }
     })
 
-    void this.initActions()
+    this.#initActionsPromise = this.initActions()
 
     this.#notifier = new Notifier(this.#renderer.overlay)
 
@@ -329,12 +330,14 @@ export class App {
   async #initSessionAndAgent(): Promise<void> {
     if (this.ctx.isAcp) {
       await this.ctx.timings.span("startup", (t) => t.span("acp", () => this.initAcp()))
+      if (this.isExiting()) return
       if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
       this.#loading = false
       this.#state.busy = false
       this.#state.status = "ready"
       for (const node of this.#stickyLogs) node.state.sticky = false
       this.#stickyLogs = []
+      await this.#submitInitialPrompt()
       return
     }
 
@@ -361,6 +364,7 @@ export class App {
       await Promise.all([agent, history])
     })
 
+    if (this.isExiting()) return
     if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
 
     // Hand control to the status signal
@@ -369,6 +373,23 @@ export class App {
     this.#state.status = "ready"
     for (const node of this.#stickyLogs) node.state.sticky = false
     this.#stickyLogs = []
+    await this.#submitInitialPrompt()
+  }
+
+  async #submitInitialPrompt(): Promise<void> {
+    const value = this.ctx.flags.initialPrompt?.trim()
+    if (!value || this.isExiting()) return
+    try {
+      await this.#initActionsPromise
+      if (this.isExiting()) return
+      if (!this.#composer.validate(value)) return
+      await this.#composer.submit({ attachments: [], value })
+    } catch (error) {
+      this.#ctx.logger.child("app").error(error)
+      this.notify(error instanceof Error ? error.message : String(error), {
+        level: "error",
+      })
+    }
   }
 
   async initAgent(): Promise<void> {
@@ -408,7 +429,9 @@ export class App {
     if (this.isExiting()) return
     await this.#ctx.loadModel(undefined, { notify: true })
 
-    void import("./stream.ts").then(({ attachStream }) => attachStream(this))
+    const { attachStream } = await import("./stream.ts")
+    if (this.isExiting()) return
+    attachStream(this)
   }
 
   async initAcp(): Promise<void> {

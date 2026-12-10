@@ -74,6 +74,11 @@ export function mainCommand(cli = new Cli()) {
         description: "Prompt to send to the agent in non-interactive mode",
         alias: ["p"],
       },
+      "initial-prompt": {
+        type: "string",
+        description:
+          "Prompt to submit automatically once interactive TUI startup completes",
+      },
       format: {
         type: "string",
         description: "Ask the agent to reply in the given format (json, yaml, html, etc.)",

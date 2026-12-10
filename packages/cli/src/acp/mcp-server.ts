@@ -58,6 +58,31 @@ export function resolveAcpBridgeTools(value?: boolean | readonly string[]): AcpB
 }
 
 /**
+ * Build a compact, 100% static host-context hint for `agy` ACP sessions so the
+ * agent knows it is running inside Zaly rather than the standalone `agy` CLI.
+ * Contains zero dynamic data (no session ids, paths, or timestamps) to preserve
+ * prompt caching across turns and restarts.
+ */
+export function buildAgyHostPromptHint(): string {
+  return [
+    "You are running inside Zaly (a TUI frontend) via ACP, NOT directly in the standalone `agy` CLI.",
+    "When referring to the active client or giving resume instructions, refer to Zaly (`zaly --session <conversation-id>` / `za --session <conversation-id>` or `zaly --resume`), not `agy -r` / `agy --conversation`.",
+  ].join("\n")
+}
+
+/**
+ * Build the combined static `systemPrompt.append` payload for `agy` ACP sessions:
+ * always includes the Zaly host hint, and appends the MCP tool hint when local
+ * Zaly bridge tools are enabled.
+ */
+export function buildAgySystemPromptAppend(tools: readonly AcpBridgeToolName[] = []): string {
+  const parts = [buildAgyHostPromptHint()]
+  const mcpHint = buildAgyMcpPromptHint(tools)
+  if (mcpHint) parts.push(mcpHint)
+  return parts.join("\n\n")
+}
+
+/**
  * Build a compact, 100% static system prompt hint for `agy` so the model can
  * invoke bridged `zaly` MCP tools in a single step without reading schema JSON
  * files first. Contains zero dynamic data (no ports, paths, or timestamps) to

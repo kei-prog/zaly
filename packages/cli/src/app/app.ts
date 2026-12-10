@@ -135,6 +135,7 @@ export class App {
     await app.#initRenderer()
     process.on("SIGINT", () => ctx.exit(130))
     process.on("SIGTERM", () => ctx.exit(143))
+    process.on("SIGHUP", () => ctx.exit(129))
     ctx.events.on("exit", () => app.#programStatus?.dispose())
     process.once("exit", () => {
       app.#programStatus?.dispose()

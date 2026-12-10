@@ -95,7 +95,8 @@ export class CliContext extends BaseLogger {
       await this.plugins.loading.catch(() => {})
       await this.plugins.dispose()
       await this.#mcp?.close()
-      await this.#acp?.dispose()
+      const preserveRestore = code === 143 || code === 129
+      await this.#acp?.dispose({ preserveRestore })
       await this.#agent?.dispose()
       await this.#agent?.session.close()
     } catch (error) {
@@ -194,7 +195,9 @@ export class CliContext extends BaseLogger {
     if (this.flags.agentTools === false) return []
     const configured = this.#config?.$.agentTools
     if (this.flags.agentTools === true) {
-      return resolveAcpBridgeTools(Array.isArray(configured) && configured.length > 0 ? configured : true)
+      return resolveAcpBridgeTools(
+        Array.isArray(configured) && configured.length > 0 ? configured : true
+      )
     }
     return resolveAcpBridgeTools(configured)
   }

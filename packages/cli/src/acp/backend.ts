@@ -35,8 +35,14 @@ import {
   mapToolCallUpdate,
   messagesToAcpPrompt,
 } from "./mapper.ts"
-import { AcpMcpServer, buildAgyMcpPromptHint, resolveAcpBridgeTools } from "./mcp-server.ts"
-import { AcpStateFile, isQuotaErrorText, triggerQuotaResumeService } from "./state-file.ts"
+import { AcpMcpServer, buildAgySystemPromptAppend, resolveAcpBridgeTools } from "./mcp-server.ts"
+import {
+  AcpStateFile,
+  defaultAcpStatePath,
+  defaultRexRestoreDir,
+  isQuotaErrorText,
+  triggerQuotaResumeService,
+} from "./state-file.ts"
 
 export type AcpSelectChoice = {
   description?: string
@@ -76,6 +82,8 @@ export type AcpBackendOptions = {
   sessionId?: string
   /** Write live PID state JSON (`true` = default path, string = custom path). */
   stateFile?: boolean | string
+  /** Directory for Rex reboot restore snapshots (defaults to ~/.local/state/zaly/rex-restore when stateFile === true). */
+  restoreDir?: string | false
   /** Built-in Zaly tools bridged to the ACP agent via local HTTP MCP (empty = pure standard agent). */
   tools?: readonly AcpBridgeToolName[]
   /** Trigger `agy-quota-resume` service when quota-stuck inside Rex (default true when stateFile is enabled). */
@@ -143,12 +151,23 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#logger = opts.logger
     this.#bridgeTools = resolveAcpBridgeTools(opts.tools)
     this.#extraMcpServers = opts.extraMcpServers ? [...opts.extraMcpServers] : []
-    if (opts.stateFile === true) this.#stateFile = new AcpStateFile()
-    else if (typeof opts.stateFile === "string") this.#stateFile = new AcpStateFile(opts.stateFile)
+    if (opts.stateFile === true) {
+      const restoreDir =
+        opts.restoreDir === false ? undefined : (opts.restoreDir ?? defaultRexRestoreDir())
+      this.#stateFile = new AcpStateFile(defaultAcpStatePath(), { restoreDir })
+    } else if (typeof opts.stateFile === "string") {
+      const restoreDir = typeof opts.restoreDir === "string" ? opts.restoreDir : undefined
+      this.#stateFile = new AcpStateFile(opts.stateFile, { restoreDir })
+    }
+    const clientEnv: NodeJS.ProcessEnv = {
+      ...(opts.env ?? process.env),
+      ZALY_ACP_AGENT: opts.agent.id,
+      ZALY_CLIENT: "1",
+    }
     this.#client = new AcpClient({
       command: opts.agent.command,
       cwd: opts.cwd,
-      env: opts.env,
+      env: clientEnv,
       logger: opts.logger,
       onElicitation: opts.onElicitation ? this.#wrapElicitation(opts.onElicitation) : undefined,
       onPermission: opts.onPermission,
@@ -607,11 +626,11 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     return `${lines.join("\n")}\n`
   }
 
-  async dispose(): Promise<void> {
+  async dispose(opts?: { preserveRestore?: boolean }): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
     this.#discardQueue()
-    this.#stateFile?.remove()
+    this.#stateFile?.remove({ preserveRestore: opts?.preserveRestore })
     if (this.#sessionId && !this.#client.closed) {
       await Promise.race([
         this.#client.closeSession(this.#sessionId).catch(() => {}),
@@ -655,10 +674,12 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (this.#extraMcpServers.length > 0) {
       mcpServers.push(...this.#extraMcpServers)
     }
-    const hint =
-      this.#bridgeTools.length > 0 && this.#mcpServer?.url && this.agent.id === "agy"
-        ? buildAgyMcpPromptHint(this.#bridgeTools)
-        : undefined
+    const cmd0 = this.agent.command[0]
+    const isAgy =
+      this.agent.id === "agy" || Boolean(cmd0 && /(?:^|[/\\])agy(?:\.exe)?$/i.test(cmd0))
+    const activeBridgeTools =
+      this.#bridgeTools.length > 0 && this.#mcpServer?.url ? this.#bridgeTools : []
+    const hint = isAgy ? buildAgySystemPromptAppend(activeBridgeTools) : undefined
     return {
       ...(hint ? { _meta: { antigravity: { systemPrompt: { append: hint } } } } : {}),
       mcpServers,
@@ -780,8 +801,12 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       ...((this.#opts.env?.REX_BLOCK ?? process.env.REX_BLOCK)
         ? { rexBlock: this.#opts.env?.REX_BLOCK ?? process.env.REX_BLOCK }
         : {}),
+      ...((this.#opts.env?.REX_SESSION ?? process.env.REX_SESSION)
+        ? { rexSession: this.#opts.env?.REX_SESSION ?? process.env.REX_SESSION }
+        : {}),
       sessionId: this.#sessionId,
       status: statusOverride ?? this.#status,
+      ...(this.#sessionTitle ? { title: this.#sessionTitle } : {}),
       updatedAt: Math.floor(Date.now() / 1000),
     })
   }
@@ -1048,6 +1073,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       case "session_info_update": {
         if (typeof update.title === "string") {
           this.#sessionTitle = update.title
+          this.#persistState()
           void this.emit("state", {})
         }
         return

@@ -19,7 +19,9 @@ import { AcpBackend, acpAgentState, findAcpModel } from "../src/acp/backend.ts"
 import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "../src/acp/mapper.ts"
 import {
   AcpMcpServer,
+  buildAgyHostPromptHint,
   buildAgyMcpPromptHint,
+  buildAgySystemPromptAppend,
   resolveAcpBridgeTools,
 } from "../src/acp/mcp-server.ts"
 import {
@@ -28,7 +30,7 @@ import {
   resolveClaudeAcpCommand,
   splitCommand,
 } from "../src/acp/presets.ts"
-import { isQuotaErrorText } from "../src/acp/state-file.ts"
+import { isQuotaErrorText, rexRestoreStatePath } from "../src/acp/state-file.ts"
 import { appActions } from "../src/app/actions.ts"
 import { allowAcp } from "../src/app/permissions.ts"
 import { attachStream } from "../src/app/stream.ts"
@@ -678,7 +680,7 @@ test("AcpMcpServer enforces auth and executes real grep, find, and fetch tools o
   expect(badRes.result.isError).toBe(true)
 })
 
-test("AcpBackend toggles Zaly MCP tools live without replaying duplicate history and omits _meta when off", async () => {
+test("AcpBackend toggles Zaly MCP tools live without replaying duplicate history and keeps host hint only when off", async () => {
   const dir = mkdtempSync(join(tmpdir(), "zaly-acp-toggle-"))
   cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
 
@@ -778,7 +780,10 @@ rl.on("line", (line) => {
 
   expect(records[1].method).toBe("session/load")
   expect(records[1].params.mcpServers).toEqual([])
-  expect(records[1].params._meta).toBeUndefined()
+  expect(records[1].params._meta).toEqual({
+    antigravity: { systemPrompt: { append: buildAgyHostPromptHint() } },
+  })
+  expect(JSON.stringify(records[1].params._meta)).not.toContain('ServerName="zaly"')
 
   expect(records[2].method).toBe("session/load")
   expect((records[2].params.mcpServers as unknown[]).length).toBe(1)
@@ -1510,4 +1515,99 @@ rl.on("line", (line) => {
   cleanups.push(() => headless.dispose())
   const fallbackReply = await headless.runSingle("ask color")
   expect(fallbackReply).toBe("FALLBACK_ERROR:-32601")
+})
+
+test("buildAgySystemPromptAppend always includes static Zaly host hint and appends MCP tools when enabled", () => {
+  const hostOnly = buildAgySystemPromptAppend([])
+  expect(hostOnly).toBe(buildAgyHostPromptHint())
+  expect(hostOnly).toContain("Zaly")
+  expect(hostOnly).toContain("zaly --session")
+  expect(hostOnly).toContain("za --session")
+  expect(hostOnly).not.toContain('ServerName="zaly"')
+
+  const withTools = buildAgySystemPromptAppend(["grep"])
+  expect(withTools).toContain(buildAgyHostPromptHint())
+  expect(withTools).toContain('ServerName="zaly"')
+  expect(withTools).toContain("`grep`")
+})
+
+test("AcpBackend forwards ZALY_CLIENT env, injects host systemPrompt for agy, and preserves Rex restore snapshot on SIGTERM-style dispose", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-host-restore-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+  const statePath = join(dir, "live.json")
+  const restoreDir = join(dir, "rex-restore")
+  const fakeServer = join(dir, "fake-agy.mjs")
+  const capturePath = join(dir, "captured.json")
+
+  writeFileSync(
+    fakeServer,
+    `
+import { writeFileSync } from "node:fs"
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+const captured = { env: { ZALY_CLIENT: process.env.ZALY_CLIENT, ZALY_ACP_AGENT: process.env.ZALY_ACP_AGENT }, newParams: null }
+rl.on("line", (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "agy", version: "1.0" }, agentCapabilities: { loadSession: true } } })
+  } else if (msg.method === "session/new") {
+    captured.newParams = msg.params
+    writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(captured))
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "conv-host-1" } })
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  // 1) preserveRestore: true (SIGTERM/SIGHUP/reboot) keeps rex-restore snapshot while removing live PID file
+  const backend1 = await AcpBackend.connect({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    env: { ...process.env, REX_BLOCK: "block:reboot-1", REX_SESSION: "session:zaly-1" },
+    restoreDir,
+    stateFile: statePath,
+    tools: [],
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => backend1.dispose())
+
+  const captured = JSON.parse(readFileSync(capturePath, "utf8"))
+  expect(captured.env).toEqual({ ZALY_ACP_AGENT: "agy", ZALY_CLIENT: "1" })
+  expect(captured.newParams._meta?.antigravity?.systemPrompt?.append).toContain(
+    "running inside Zaly"
+  )
+  expect(captured.newParams._meta?.antigravity?.systemPrompt?.append).toContain("za --session")
+
+  const snapPath = rexRestoreStatePath("block:reboot-1", restoreDir)
+  expect(existsSync(statePath)).toBe(true)
+  expect(existsSync(snapPath)).toBe(true)
+  const snap = JSON.parse(readFileSync(snapPath, "utf8"))
+  expect(snap.sessionId).toBe("conv-host-1")
+  expect(snap.rexBlock).toBe("block:reboot-1")
+  expect(snap.rexSession).toBe("session:zaly-1")
+
+  await backend1.dispose({ preserveRestore: true })
+  expect(existsSync(statePath)).toBe(false)
+  expect(existsSync(snapPath)).toBe(true)
+
+  // 2) Normal clean exit (dispose without preserveRestore) removes both live and restore snapshot
+  const backend2 = await AcpBackend.connect({
+    agent: { command: [process.execPath, fakeServer], id: "agy", label: "agy" },
+    cwd: dir,
+    env: { ...process.env, REX_BLOCK: "block:reboot-1", REX_SESSION: "session:zaly-1" },
+    restoreDir,
+    stateFile: statePath,
+    tools: [],
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => backend2.dispose())
+  expect(existsSync(snapPath)).toBe(true)
+
+  await backend2.dispose()
+  expect(existsSync(statePath)).toBe(false)
+  expect(existsSync(snapPath)).toBe(false)
 })

@@ -2,6 +2,7 @@ import type { ToolView } from "./widgets/tool.ts"
 
 import { justText, stringifyContent } from "@zaly/ai"
 import { stripAnsi } from "@zaly/shared/ansi"
+import { signal } from "@zaly/tui"
 import { toolParams } from "./widgets/params.ts"
 
 const MAX_HISTORY = 500
@@ -20,6 +21,15 @@ export class ToolHistory {
   #next = 1
   #entries: ToolHistoryEntry[] = []
   #byHint = new Map<number, ToolHistoryEntry>()
+  #rev = signal(0)
+
+  get revision(): number {
+    return this.#rev.get()
+  }
+
+  touch(): void {
+    this.#rev.set((n) => n + 1)
+  }
 
   reserve(): number {
     return this.#next++
@@ -38,6 +48,7 @@ export class ToolHistory {
       const removed = this.#entries.shift()
       if (removed) this.#byHint.delete(removed.hint)
     }
+    this.touch()
     return entry
   }
 
@@ -63,6 +74,7 @@ export class ToolHistory {
     this.#next = 1
     this.#entries = []
     this.#byHint.clear()
+    this.touch()
   }
 }
 

@@ -16,6 +16,9 @@ import type { ThemeCollection } from "@zaly/tui/themes"
 import type { CamelCase } from "scule"
 import type { mainCommand } from "./cli.ts"
 import type { CliReporter } from "./core/reporter.ts"
+import type { PlanEntry } from "./core/types.ts"
+
+export type { PlanEntry, PlanEntryStatus } from "./core/types.ts"
 
 export type CliEvents = {
   exit: { code: number }
@@ -52,6 +55,8 @@ export type AppState = {
   loading: boolean
   /** The currently active model. */
   model?: Model
+  /** Latest structured progress steps reported by the agent (e.g. ACP `plan` / `update_steps`). */
+  plan?: readonly PlanEntry[]
   /** Current session title reported by the agent, when available. */
   sessionTitle?: string
   /** The current status of the agent and app */

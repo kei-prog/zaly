@@ -633,6 +633,47 @@ export function appActions({ app }: { app: App }) {
       },
       keys: ["esc"],
     },
+    "app.summary": defineAction({
+      args: {
+        mode: {
+          desc: "toggle, expand, compact, on, off, or copy",
+          positional: true,
+          type: "string",
+        },
+      },
+      cmd: "summary",
+      desc: "Toggle, configure, or copy the top-right thread summary HUD.",
+      fn: async ({ args }) => {
+        const hud = app.threadSummary
+        if (!hud) return
+        const mode = args?.mode?.trim().toLowerCase()
+        if (!mode || mode === "toggle") {
+          hud.toggle()
+          return
+        }
+        if (mode === "expand" || mode === "open" || mode === "full") {
+          hud.setMode("expanded")
+          return
+        }
+        if (mode === "compact" || mode === "min" || mode === "on" || mode === "show") {
+          hud.setMode("compact")
+          return
+        }
+        if (mode === "off" || mode === "hide" || mode === "hidden") {
+          hud.setMode("hidden")
+          return
+        }
+        if (mode === "copy") {
+          await app.yank(hud.copyText(), { label: "thread summary" })
+          return
+        }
+        app.notify(
+          `Unknown summary option \`${mode}\`. Use \`toggle\`, \`expand\`, \`compact\`, \`on\`, \`off\`, or \`copy\`.`,
+          { level: "warn" }
+        )
+      },
+      keys: ["alt-s"],
+    }),
     "app.theme": {
       cmd: "theme",
       desc: "Choose a color theme for the current TUI session.",

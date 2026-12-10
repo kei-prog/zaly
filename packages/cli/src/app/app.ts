@@ -16,6 +16,7 @@ import { shouldResumeLatest } from "../core/session.ts"
 import { CopyHistory } from "./copy-history.ts"
 import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
+import { ThreadSummaryController } from "./widgets/thread-summary.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
 /**
@@ -46,6 +47,7 @@ export class App {
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
   #programStatus?: { dispose: () => void }
+  #threadSummary?: ThreadSummaryController
   #acpCleanup?: () => void
   #acpStream?: { attach: () => unknown; reset: () => void }
   #initActionsPromise?: Promise<void>
@@ -125,6 +127,14 @@ export class App {
     return this.#toolHistory
   }
 
+  get blocked(): BlockedStatus | undefined {
+    return this.#blocked.get()
+  }
+
+  get threadSummary(): ThreadSummaryController | undefined {
+    return this.#threadSummary
+  }
+
   /** True if bootstrapping is complete and the app is interactive. */
   get ready(): boolean {
     return !this.#loading && (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
@@ -136,8 +146,12 @@ export class App {
     const interrupt = () => ctx.exit(130)
     const terminate = () => ctx.exit(143)
     const hangup = () => ctx.exit(129)
-    const disposeStatus = () => app.#programStatus?.dispose()
+    const disposeStatus = () => {
+      app.#threadSummary?.dispose()
+      app.#programStatus?.dispose()
+    }
     const restoreTerminal = () => {
+      app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
       app.renderer.stop()
     }
@@ -256,6 +270,8 @@ export class App {
         enabled: memo(() => !this.#picker.isOpen()),
       })
     )
+
+    this.#threadSummary = new ThreadSummaryController(this)
 
     effect(() => {
       this.#state.loading = this.#state.busy || this.#working.get() > 0
@@ -444,6 +460,7 @@ export class App {
       if (this.isExiting()) return
       this.#copyHistory.clear()
       this.#toolHistory.clear()
+      this.#state.plan = undefined
       this.renderer.stream.reset()
       await replay(session, this)
     })
@@ -641,6 +658,7 @@ export class App {
     this.#acpStream?.reset()
     this.#copyHistory.clear()
     this.#toolHistory.clear()
+    this.#state.plan = undefined
     this.#renderer.stream.reset()
 
     this.#ctx.acp = next

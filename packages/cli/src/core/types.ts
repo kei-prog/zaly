@@ -1,6 +1,14 @@
 import type { AgentStatus, TaskInfo, TokenUsage } from "@zaly/agent"
 import type { Model, ReasoningEffort } from "@zaly/ai"
 
+export type PlanEntryStatus = "completed" | "failed" | "in_progress" | "pending" | "skipped"
+
+export type PlanEntry = {
+  content: string
+  priority?: "high" | "low" | "medium"
+  status: PlanEntryStatus
+}
+
 export type AgentState = {
   /** Active external ACP mode (e.g. default, accept-edits, auto, plan). */
   agentMode?: string
@@ -19,6 +27,8 @@ export type AgentState = {
   loading: boolean
   /** The currently active model. */
   model?: Model
+  /** Latest structured progress steps reported by the agent (e.g. ACP `plan` / `update_steps`). */
+  plan?: readonly PlanEntry[]
   /** Current session title reported by the agent, when available. */
   sessionTitle?: string
   /** The current status of the agent and app */

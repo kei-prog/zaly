@@ -51,10 +51,12 @@ class AgentStream {
   }
 
   flush(): void {
+    const hadActive = this.#active !== undefined
     this.#flushActive()
     this.#toolsPending.set(false)
     for (const entry of this.#tools.values()) entry.view?.close()
     this.#tools.clear()
+    if (hadActive) getCopyHistory(this.app)?.touch()
   }
 
   reset(): void {
@@ -146,7 +148,10 @@ class AgentStream {
     entry.name ??= call.name
     entry.finalized = true
     this.#appendTool(entry, call)
-    if (entry.view) entry.view.call = call
+    if (entry.view) {
+      entry.view.call = call
+      getToolHistory(this.app)?.touch()
+    }
   }
 
   onToolCalls(calls: ToolCallPart[]): void {
@@ -155,7 +160,10 @@ class AgentStream {
 
   onToolResult(call: ToolCallPart, result: ToolResult): void {
     const view = this.#findTool(call)?.view
-    if (view) view.result = result
+    if (view) {
+      view.result = result
+      getToolHistory(this.app)?.touch()
+    }
   }
 
   onDelta(type: "text" | "reasoning", delta: string): void {

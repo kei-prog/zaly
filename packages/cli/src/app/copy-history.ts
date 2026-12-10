@@ -1,5 +1,7 @@
 import type { StreamSpan } from "@zaly/tui"
 
+import { signal } from "@zaly/tui"
+
 const MAX_HISTORY = 500
 const PREVIEW_MAX_CHARS = 72
 
@@ -42,6 +44,15 @@ export class CopyHistory {
   #turn = 0
   #entries: CopyHistoryEntry[] = []
   #byId = new Map<string, CopyHistoryEntry>()
+  #rev = signal(0)
+
+  get revision(): number {
+    return this.#rev.get()
+  }
+
+  touch(): void {
+    this.#rev.set((n) => n + 1)
+  }
 
   reserve(kind: CopyEntryKind): CopyReservation {
     const seq = this.#next++
@@ -74,6 +85,7 @@ export class CopyHistory {
       const removed = this.#entries.shift()
       if (removed) this.#byId.delete(removed.id)
     }
+    this.touch()
     return entry
   }
 
@@ -172,6 +184,7 @@ export class CopyHistory {
     this.#turn = 0
     this.#entries = []
     this.#byId.clear()
+    this.touch()
   }
 }
 

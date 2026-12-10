@@ -1,6 +1,8 @@
 import type { Logger } from "@zaly/shared/logger"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
 import type {
+  AcpCreateElicitationParams,
+  AcpCreateElicitationResult,
   AcpInitializeParams,
   AcpInitializeResult,
   AcpRequestPermissionParams,
@@ -35,11 +37,17 @@ export type AcpPermissionHandler = (
   req: AcpRequestPermissionParams
 ) => Promise<AcpRequestPermissionResult>
 
+export type AcpElicitationHandler = (
+  req: AcpCreateElicitationParams,
+  signal: AbortSignal
+) => Promise<AcpCreateElicitationResult>
+
 export type AcpClientOptions = {
   command: string[]
   cwd: string
   env?: NodeJS.ProcessEnv
   logger?: Logger
+  onElicitation?: AcpElicitationHandler
   onPermission?: AcpPermissionHandler
 }
 
@@ -71,12 +79,23 @@ export class AcpClient extends Emitter<AcpClientEvents> {
   #recentStderr: string[] = []
   #closed = false
   #opts: AcpClientOptions
+  #onElicitation?: AcpElicitationHandler
   #onPermission?: AcpPermissionHandler
+  #elicitationAborts = new Map<JsonRpcId, { ac: AbortController; sessionId?: string }>()
 
   constructor(opts: AcpClientOptions) {
     super()
     this.#opts = opts
+    this.#onElicitation = opts.onElicitation
     this.#onPermission = opts.onPermission
+  }
+
+  get hasElicitationHandler(): boolean {
+    return this.#onElicitation !== undefined
+  }
+
+  set onElicitation(handler: AcpElicitationHandler | undefined) {
+    this.#onElicitation = handler
   }
 
   set onPermission(handler: AcpPermissionHandler | undefined) {
@@ -206,6 +225,29 @@ export class AcpClient extends Emitter<AcpClientEvents> {
       return
     }
 
+    if (req.method === "elicitation/create" && this.#onElicitation) {
+      const params = req.params as AcpCreateElicitationParams
+      const ac = new AbortController()
+      this.#elicitationAborts.set(req.id, { ac, sessionId: params.sessionId })
+      let result: AcpCreateElicitationResult = { action: "cancel" }
+      try {
+        result = await this.#onElicitation(params, ac.signal)
+      } catch (error) {
+        this.#opts.logger?.error("ACP elicitation handler failed:", toError(error))
+        result = { action: "cancel" }
+      } finally {
+        this.#elicitationAborts.delete(req.id)
+      }
+      if (!this.#closed) {
+        try {
+          this.#write({ id: req.id, jsonrpc: "2.0", result })
+        } catch (error) {
+          this.#opts.logger?.debug("ACP elicitation reply skipped:", toError(error))
+        }
+      }
+      return
+    }
+
     // Unsupported client capability method
     this.#write({
       error: {
@@ -225,7 +267,16 @@ export class AcpClient extends Emitter<AcpClientEvents> {
     proc.stdin.write(`${JSON.stringify(payload)}\n`)
   }
 
+  #abortElicitations(sessionId?: string): void {
+    for (const [id, entry] of this.#elicitationAborts) {
+      if (sessionId !== undefined && entry.sessionId && entry.sessionId !== sessionId) continue
+      entry.ac.abort()
+      this.#elicitationAborts.delete(id)
+    }
+  }
+
   #failAll(error: Error): void {
+    this.#abortElicitations()
     for (const [, pending] of this.#pending) pending.reject(error)
     this.#pending.clear()
   }
@@ -282,6 +333,7 @@ export class AcpClient extends Emitter<AcpClientEvents> {
   }
 
   cancel(sessionId: string): void {
+    this.#abortElicitations(sessionId)
     this.notify("session/cancel", { sessionId })
   }
 

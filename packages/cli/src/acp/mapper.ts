@@ -139,6 +139,25 @@ function stripSingleCodeFence(raw: string): string {
   return inner
 }
 
+function extractQuestionSummary(input?: Record<string, unknown>): string | undefined {
+  if (!input || !Array.isArray(input.questions)) return undefined
+  const titles = input.questions
+    .map((item) => {
+      const rec = asRecord(item)
+      return firstString(rec, ["question", "header", "title"])
+    })
+    .filter((q): q is string => q !== undefined)
+  if (titles.length === 0) return undefined
+  const first = titles[0].replace(/\s+/g, " ").trim()
+  return titles.length === 1 ? first : `${first} (+${titles.length - 1} more)`
+}
+
+export function hasExplicitToolOutput(update: AcpToolCallUpdate): boolean {
+  return (
+    extractToolText(update.content).length > 0 || extractRawOutputText(update.rawOutput).length > 0
+  )
+}
+
 function buildToolParams(name: string, update: AcpToolCallUpdate): Record<string, unknown> {
   const input = asRecord(update.rawInput) ?? asRecord(update.args)
   const desc = firstString(input, ["toolSummary", "description", "summary"])
@@ -174,6 +193,16 @@ function buildToolParams(name: string, update: AcpToolCallUpdate): Record<string
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
       ...(path ? { path } : {}),
+    }
+  }
+
+  const lowerName = name.toLowerCase()
+  if (lowerName === "ask_question" || lowerName === "askuserquestion") {
+    const query = extractQuestionSummary(input) ?? update.title
+    return {
+      ...input,
+      ...(desc ? { description: desc } : {}),
+      ...(query ? { query } : {}),
     }
   }
 

@@ -417,12 +417,14 @@ export class App {
       { resolveAcpAgent },
       { attachStream },
       { allowAcp },
+      { askElicitation },
       { attachAcpCommands },
     ] = await Promise.all([
       import("../acp/backend.ts"),
       import("../acp/presets.ts"),
       import("./stream.ts"),
       import("./permissions.ts"),
+      import("./elicitation.ts"),
       import("./acp-commands.ts"),
     ])
 
@@ -452,6 +454,7 @@ export class App {
       logger: this.ctx.logger.child("acp"),
       mode: this.ctx.flags.agentMode,
       model: this.ctx.flags.model,
+      onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
       onPermission: (req) => allowAcp(req, this),
       reasoning: this.ctx.flags.reasoning,
       resumeLatest: shouldResumeLatest(this.ctx.flags),
@@ -510,6 +513,7 @@ export class App {
       { resolveAcpBridgeTools },
       { attachStream },
       { allowAcp },
+      { askElicitation },
       { attachAcpCommands },
     ] = await Promise.all([
       import("../acp/backend.ts"),
@@ -517,6 +521,7 @@ export class App {
       import("../acp/mcp-server.ts"),
       import("./stream.ts"),
       import("./permissions.ts"),
+      import("./elicitation.ts"),
       import("./acp-commands.ts"),
     ])
 
@@ -554,6 +559,7 @@ export class App {
       },
       extraMcpServers,
       logger: this.ctx.logger.child("acp"),
+      onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
       onPermission: (req) => allowAcp(req, this),
       resumeLatest: false,
       stateFile: true,

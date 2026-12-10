@@ -1363,3 +1363,151 @@ test("/agent live-switches ACP backends (e.g. agy -> claude) and preserves confi
     expect.objectContaining({ level: "error" })
   )
 })
+
+test("AcpBackend advertises form elicitation when handled, routes ask_question roundtrips, populates answer summary, and aborts on stop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-elicit-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const fakeServer = join(dir, "fake-elicit-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+let initCaps = null
+let pendingPrompt = null
+
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.id && !msg.method && pendingPrompt && msg.id === pendingPrompt.elicitId) {
+    const { promptId, toolCallId } = pendingPrompt
+    pendingPrompt = null
+    if (msg.error) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-e", update: {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FALLBACK_ERROR:" + msg.error.code }
+      }}})
+      send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } })
+      return
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-e", update: {
+      sessionUpdate: "tool_call_update", toolCallId, name: "ask_question", status: "completed", kind: "other",
+      rawInput: { questions: [{ question: "色", options: ["赤", "青"], is_multi_select: false }] }
+    }}})
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-e", update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ANSWER=" + JSON.stringify(msg.result) + " CAPS=" + JSON.stringify(initCaps?.elicitation ?? null) }
+    }}})
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } })
+    return
+  }
+
+  if (msg.method === "initialize") {
+    initCaps = msg.params?.clientCapabilities
+    send({ jsonrpc: "2.0", id: msg.id, result: {
+      protocolVersion: 1,
+      agentInfo: { name: "Fake Elicit ACP", version: "1.0.0" },
+      agentCapabilities: {}
+    }})
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-e" } })
+  } else if (msg.method === "session/cancel") {
+    if (pendingPrompt) {
+      const promptId = pendingPrompt.promptId
+      pendingPrompt = null
+      send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } })
+    }
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text ?? ""
+    const toolCallId = text.includes("abort") ? "tc-abort" : "tc-ask"
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-e", update: {
+      sessionUpdate: "tool_call", toolCallId, name: "ask_question", status: "in_progress", kind: "other",
+      rawInput: { questions: [{ question: "色", options: ["赤", "青"], is_multi_select: false }] }
+    }}})
+    const elicitId = "elicit-" + msg.id
+    pendingPrompt = { elicitId, promptId: msg.id, toolCallId }
+    send({ jsonrpc: "2.0", id: elicitId, method: "elicitation/create", params: {
+      sessionId: "sess-e",
+      toolCallId,
+      mode: "form",
+      message: "The agent has a question.",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string", title: "色", oneOf: [{ const: "1", title: "赤" }, { const: "2", title: "青" }] },
+          q1_other: { type: "string", title: "Other" }
+        }
+      }
+    }})
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`,
+    "utf8"
+  )
+
+  // 1) With onElicitation: advertises elicitation.form, roundtrips answer, enriches empty tool result
+  const toolCalls: { name: string; params: unknown }[] = []
+  const toolResults: { content: unknown }[] = []
+  let abortSeen = false
+  let waitAbortResolve: (() => void) | undefined
+
+  const backend = await AcpBackend.connect({
+    agent: { command: [process.execPath, fakeServer], id: "fake-elicit", label: "fake-elicit" },
+    cwd: dir,
+    onElicitation: async (req, signal) => {
+      if (req.toolCallId === "tc-abort") {
+        return await new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              abortSeen = true
+              waitAbortResolve?.()
+              resolve({ action: "cancel" })
+            },
+            { once: true }
+          )
+        })
+      }
+      return { action: "accept", content: { q1: "2" } }
+    },
+  })
+  cleanups.push(() => backend.dispose())
+
+  backend.on("tool-calls", ({ calls }) => {
+    for (const c of calls) toolCalls.push({ name: c.name, params: c.params })
+  })
+  backend.on("tool-result", ({ result }) => {
+    toolResults.push({ content: result.content })
+  })
+
+  const reply = await backend.runSingle("ask color")
+  expect(reply).toContain('"action":"accept"')
+  expect(reply).toContain('"q1":"2"')
+  expect(reply).toContain('CAPS={"form":{}}')
+  expect(toolCalls[0]).toMatchObject({
+    name: "ask_question",
+    params: expect.objectContaining({ query: "色" }),
+  })
+  expect(toolResults[0]).toEqual({ content: "色: 青" })
+
+  // 2) stop() aborts the active elicitation signal
+  const aborted = new Promise<void>((resolve) => {
+    waitAbortResolve = resolve
+  })
+  backend.send({ content: "abort me", role: "user" })
+  await new Promise((r) => setTimeout(r, 80))
+  backend.stop()
+  await aborted
+  await backend.waitIdle()
+  expect(abortSeen).toBe(true)
+
+  // 3) Without onElicitation (e.g. headless): does NOT advertise capability and returns -32601
+  const headless = await AcpBackend.connect({
+    agent: { command: [process.execPath, fakeServer], id: "fake-headless", label: "fake-headless" },
+    cwd: dir,
+  })
+  cleanups.push(() => headless.dispose())
+  const fallbackReply = await headless.runSingle("ask color")
+  expect(fallbackReply).toBe("FALLBACK_ERROR:-32601")
+})

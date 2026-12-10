@@ -33,6 +33,10 @@ export type JsonRpcResponse = {
 }
 
 export type AcpClientCapabilities = {
+  elicitation?: {
+    form?: Record<string, unknown>
+    url?: Record<string, unknown>
+  }
   fs?: {
     readTextFile?: boolean
     writeTextFile?: boolean
@@ -315,6 +319,74 @@ export type AcpRequestPermissionResult = {
         outcome: "cancelled"
       }
 }
+
+export type AcpElicitationEnumOption = {
+  _meta?: Record<string, unknown> | null
+  const: string
+  description?: string | null
+  title: string
+}
+
+export type AcpElicitationMultiSelectItems = {
+  _meta?: Record<string, unknown> | null
+  anyOf?: AcpElicitationEnumOption[] | null
+  enum?: string[] | null
+  type?: string
+}
+
+export type AcpElicitationPropertySchema = {
+  _meta?: Record<string, unknown> | null
+  default?: boolean | number | string | string[] | null
+  description?: string | null
+  enum?: string[] | null
+  format?: string | null
+  items?: AcpElicitationMultiSelectItems | null
+  maxItems?: number | null
+  maxLength?: number | null
+  maximum?: number | null
+  minItems?: number | null
+  minLength?: number | null
+  minimum?: number | null
+  oneOf?: AcpElicitationEnumOption[] | null
+  pattern?: string | null
+  title?: string | null
+  type: "array" | "boolean" | "integer" | "number" | "string" | (string & {})
+}
+
+export type AcpElicitationSchema = {
+  _meta?: Record<string, unknown> | null
+  description?: string | null
+  properties?: Record<string, AcpElicitationPropertySchema>
+  required?: string[] | null
+  title?: string | null
+  type?: "object"
+}
+
+export type AcpCreateElicitationParams = {
+  _meta?: Record<string, unknown> | null
+  elicitationId?: string
+  message: string
+  mode: "form" | "url" | (string & {})
+  requestId?: JsonRpcId
+  requestedSchema?: AcpElicitationSchema
+  sessionId?: string
+  toolCallId?: string | null
+  url?: string
+}
+
+export type AcpElicitationValue = boolean | number | string | string[]
+
+export type AcpCreateElicitationResult =
+  | {
+      action: "accept"
+      content?: Record<string, AcpElicitationValue>
+    }
+  | {
+      action: "cancel"
+    }
+  | {
+      action: "decline"
+    }
 
 export type AcpResolvedAgent = {
   command: string[]

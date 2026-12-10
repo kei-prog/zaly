@@ -9,7 +9,7 @@ import type {
 } from "@zaly/ai"
 import type { Logger } from "@zaly/shared/logger"
 import type { AgentState } from "../core/types.ts"
-import type { AcpPermissionHandler } from "./client.ts"
+import type { AcpElicitationHandler, AcpPermissionHandler } from "./client.ts"
 import type { TrackedToolCall } from "./mapper.ts"
 import type { AcpBridgeToolName } from "./mcp-server.ts"
 import type {
@@ -28,7 +28,13 @@ import type {
 import { uuidv7 } from "@zaly/agent"
 import { Emitter, formatNumber, normPath, prettyPath, toError } from "@zaly/shared"
 import { AcpClient } from "./client.ts"
-import { AcpTokenUsage, mapToolCallUpdate, messagesToAcpPrompt } from "./mapper.ts"
+import { formatElicitationSummary } from "./elicitation.ts"
+import {
+  AcpTokenUsage,
+  hasExplicitToolOutput,
+  mapToolCallUpdate,
+  messagesToAcpPrompt,
+} from "./mapper.ts"
 import { AcpMcpServer, buildAgyMcpPromptHint, resolveAcpBridgeTools } from "./mcp-server.ts"
 import { AcpStateFile, isQuotaErrorText, triggerQuotaResumeService } from "./state-file.ts"
 
@@ -62,6 +68,7 @@ export type AcpBackendOptions = {
   logger?: Logger
   mode?: string
   model?: string
+  onElicitation?: AcpElicitationHandler
   onPermission?: AcpPermissionHandler
   reasoning?: string
   /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
@@ -111,6 +118,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #status: AgentStatus = "idle"
   #lastStop?: AgentStop
   #tools = new Map<string, TrackedToolCall>()
+  #elicitationSummaries = new Map<string, string>()
   #queue: Message[][] = []
   #running?: Promise<AgentStopKind>
   #inFlight = new Map<number, Promise<void>>()
@@ -142,6 +150,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       cwd: opts.cwd,
       env: opts.env,
       logger: opts.logger,
+      onElicitation: opts.onElicitation ? this.#wrapElicitation(opts.onElicitation) : undefined,
       onPermission: opts.onPermission,
     })
     this.#client.on("update", ({ sessionId, update }) => {
@@ -175,8 +184,23 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.#bootstrap(this.#opts)
   }
 
+  set onElicitation(handler: AcpElicitationHandler | undefined) {
+    this.#client.onElicitation = handler ? this.#wrapElicitation(handler) : undefined
+  }
+
   set onPermission(handler: AcpPermissionHandler | undefined) {
     this.#client.onPermission = handler
+  }
+
+  #wrapElicitation(handler: AcpElicitationHandler): AcpElicitationHandler {
+    return async (req, signal) => {
+      const result = await handler(req, signal)
+      if (typeof req.toolCallId === "string" && req.toolCallId.length > 0) {
+        const summary = formatElicitationSummary(req, result)
+        if (summary) this.#elicitationSummaries.set(req.toolCallId, summary)
+      }
+      return result
+    }
   }
 
   get sessionId(): string {
@@ -410,6 +434,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.waitIdle()
     const prevId = this.#sessionId
     this.#tools.clear()
+    this.#elicitationSummaries.clear()
     this.#usage = new AcpTokenUsage()
     this.#sessionTitle = normalizeTitle(opts?.title)
     this.#sessionId = sessionId
@@ -443,6 +468,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.waitIdle()
     const prevId = this.#sessionId
     this.#tools.clear()
+    this.#elicitationSummaries.clear()
     this.#usage = new AcpTokenUsage()
     this.#sessionTitle = undefined
     await this.#ensureMcpServer()
@@ -663,6 +689,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#client.start()
     this.#initResult = await this.#client.initialize({
       clientCapabilities: {
+        ...(this.#client.hasElicitationHandler ? { elicitation: { form: {} } } : {}),
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
       },
@@ -700,6 +727,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
           this.#sessionId = ""
           this.#sessionTitle = undefined
           this.#tools.clear()
+          this.#elicitationSummaries.clear()
           this.#usage = new AcpTokenUsage()
           this.#replayUserBuf = ""
           void this.emit("session-reset", {})
@@ -806,6 +834,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     const hadInFlight = this.#inFlight.size > 0
     if (!hadInFlight) {
       this.#tools.clear()
+      this.#elicitationSummaries.clear()
       this.#quotaStuck = false
       this.#quotaError = undefined
     }
@@ -823,6 +852,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
         if (this.#inFlight.size === 0) {
           this.#tools.clear()
+          this.#elicitationSummaries.clear()
           void this.emit("step-end", {})
           void this.emit("state", {})
           if (isQuotaErrorText(this.#lastReplyText)) {
@@ -843,6 +873,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
         if (this.#inFlight.size === 0) {
           this.#tools.clear()
+          this.#elicitationSummaries.clear()
           void this.emit("step-end", {})
           this.#setStatus("idle")
           void this.emit("stop", { ...this.#lastStop, status: this.#status })
@@ -874,6 +905,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
       this.#lastReplyText = ""
       this.#tools.clear()
+      this.#elicitationSummaries.clear()
       this.#quotaStuck = false
       this.#quotaError = undefined
       this.#setStatus("streaming")
@@ -968,6 +1000,13 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         if (!this.#replaying && !tracked.completed) this.#setStatus("running-tools")
         void this.emit("tool-calls", { calls: [tracked.call] })
         if (result) {
+          const summary = this.#elicitationSummaries.get(toolUpdate.toolCallId)
+          if (summary !== undefined) {
+            this.#elicitationSummaries.delete(toolUpdate.toolCallId)
+            if (!result.isError && !hasExplicitToolOutput(toolUpdate)) {
+              result.content = summary
+            }
+          }
           void this.emit("tool-result", { call: tracked.call, result })
         }
         return
@@ -1045,7 +1084,10 @@ export function findAcpModel(
     candidates.find(
       (m) =>
         m.name.toLowerCase().split(/\s+/).includes(q) ||
-        m.id.toLowerCase().split(/[-/[\]:@\s]+/).includes(q)
+        m.id
+          .toLowerCase()
+          .split(/[-/[\]:@\s]+/)
+          .includes(q)
     )
   )
 }

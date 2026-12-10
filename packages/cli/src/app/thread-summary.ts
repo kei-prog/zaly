@@ -64,16 +64,19 @@ const MAX_EDITED_FILE_LABELS = 3
 const EDIT_TOOL_NAMES = new Set(["edit", "edit_file", "write", "write_file"])
 const PLAN_TOOL_NAMES = new Set(["todo_write", "todowrite", "update_steps"])
 
-/** Resolve initial HUD mode from `ZALY_SUMMARY` env var (defaults to `"compact"`). */
+/** Resolve initial HUD mode from `ZALY_SUMMARY` env var (defaults to `"expanded"`). */
 export function resolveInitialSummaryMode(env: NodeJS.ProcessEnv = process.env): ThreadSummaryMode {
   const raw = env.ZALY_SUMMARY?.trim().toLowerCase()
   if (raw === "0" || raw === "false" || raw === "off" || raw === "hidden" || raw === "hide") {
     return "hidden"
   }
+  if (raw === "compact" || raw === "min" || raw === "collapsed") {
+    return "compact"
+  }
   if (raw === "expanded" || raw === "open" || raw === "full") {
     return "expanded"
   }
-  return "compact"
+  return "expanded"
 }
 
 /** Collapse whitespace and strip lightweight markdown syntax into a crisp single-line label. */
@@ -366,22 +369,25 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
   const nextPendingStep = steps.find((s) => s.status === "pending")
   const failedStep = steps.find((s) => s.status === "failed")
 
+  const isBooting = input.status === "loading"
   const isActiveTurn =
-    input.loading || input.status === "streaming" || input.status === "running-tools"
+    !isBooting &&
+    (input.loading || input.status === "streaming" || input.status === "running-tools")
   const editedFiles = extractEditedFiles(toolEntries)
   const activeToolEntry = isActiveTurn
     ? toolEntries.find((e) => e.view.result === undefined)
     : undefined
   const activeTool = activeToolEntry ? summarizeToolCall(activeToolEntry) : undefined
   const activeTasks = input.tasks?.filter((t) => t.status !== "done").length ?? 0
-  const pendingSchedule = !input.loading && hasPendingScheduleInTail(toolEntries)
+  const pendingSchedule = !isActiveTurn && !isBooting && hasPendingScheduleInTail(toolEntries)
 
   const latestAssistantRaw =
-    assistantEntries.at(-1)?.getText() ?? (input.loading ? undefined : input.lastReplyText)
+    assistantEntries.at(-1)?.getText() ??
+    (isActiveTurn || isBooting ? undefined : input.lastReplyText)
   const latestConclusion = extractConclusion(latestAssistantRaw)
   const lastEntry = targets.at(-1)
   const pendingQuestion =
-    !input.loading && lastEntry?.kind === "assistant"
+    !isActiveTurn && !isBooting && lastEntry?.kind === "assistant"
       ? extractTrailingQuestion(latestAssistantRaw)
       : undefined
 
@@ -422,7 +428,7 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
     badge = { color: "error", icon: "●", label: input.quotaStuck ? "上限停止" : "エラー" }
     nextAction =
       cleanSummaryLine(input.quotaError ?? input.lastError, 88) ?? "エラーを確認してください"
-  } else if (input.loading || input.status === "streaming" || input.status === "running-tools") {
+  } else if (isActiveTurn) {
     phase = "working"
     const progressTag = stepsProgress ? ` ${stepsProgress.done}/${stepsProgress.total}` : ""
     badge = {

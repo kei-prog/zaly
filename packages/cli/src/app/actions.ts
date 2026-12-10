@@ -686,10 +686,14 @@ export function appActions({ app }: { app: App }) {
           return
         }
         if (mode === "expand" || mode === "open" || mode === "full") {
+          hud.setMode("expanded", { force: true })
+          return
+        }
+        if (mode === "on" || mode === "show") {
           hud.setMode("expanded")
           return
         }
-        if (mode === "compact" || mode === "min" || mode === "on" || mode === "show") {
+        if (mode === "compact" || mode === "min") {
           hud.setMode("compact")
           return
         }

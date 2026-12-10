@@ -1,4 +1,4 @@
-import type { Node } from "@zaly/tui"
+import type { Accessor, Node } from "@zaly/tui"
 import type { StyleBuilder } from "@zaly/tui/style"
 import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { PlanEntry } from "../../types.ts"
@@ -19,9 +19,12 @@ import {
   resolveInitialSummaryMode,
 } from "../thread-summary.ts"
 
-const MIN_COMPACT_COLS = 64
-const MIN_COMPACT_ROWS = 12
+const MIN_AUTO_COLS = 64
+const MIN_AUTO_ROWS = 12
 const MIN_EXPANDED_ROWS = 10
+const MIN_UI_RESERVE_ROWS = 6
+const EXPANDED_CHROME_ROWS = 6
+const MIN_AUTO_EXPANDED_HEIGHT = EXPANDED_CHROME_ROWS + 4
 const MAX_COMPACT_WIDTH = 52
 const MAX_EXPANDED_WIDTH = 58
 const HUD_Z_INDEX = 40
@@ -110,8 +113,8 @@ function buildExpandedLines(
   lines.push(fit(`${style.dim("目的")} ${style.bold(snapshot.goal)}`))
 
   // Budget remaining rows cleanly across steps, highlights, links, and nextAction.
-  const reservedTail = 2 + (snapshot.links.length > 0 ? 1 : 0) // blank/nextAction + optional links
-  let remaining = Math.max(2, maxBodyRows - lines.length - reservedTail)
+  const reservedTail = 1 + (snapshot.links.length > 0 ? 1 : 0) // nextAction + optional links
+  let remaining = Math.max(0, maxBodyRows - lines.length - reservedTail)
 
   // 2. Plan checklist (when available)
   if (snapshot.steps.length > 0 && remaining >= 2) {
@@ -175,7 +178,10 @@ function buildExpandedLines(
 
 export class ThreadSummaryController {
   #app: App
-  #mode = signal<ThreadSummaryMode>("compact")
+  #mode = signal<ThreadSummaryMode>("expanded")
+  #forceVisible = signal(false)
+  #snap?: Accessor<ThreadSummarySnapshot>
+  #uiReserve?: Accessor<number>
   #node?: Overlay
   #disposed = false
   #onMouse?: ({ event }: { event: { button?: string; kind: string; x: number; y: number } }) => void
@@ -202,16 +208,28 @@ export class ThreadSummaryController {
     return this.#node
   }
 
-  setMode(mode: ThreadSummaryMode): void {
+  setMode(mode: ThreadSummaryMode, opts?: { force?: boolean }): void {
     this.#mode.set(mode)
+    this.#forceVisible.set(
+      mode === "expanded" && opts?.force === true && !this.#canAutoShow("expanded")
+    )
   }
 
-  /** Toggle between compact top-right pill and expanded card (or open expanded if hidden). */
+  /** Toggle between expanded card and compact pill (or force-open expanded when auto-hidden/off). */
   toggle(): ThreadSummaryMode {
     const cur = this.#mode.get()
-    const next: ThreadSummaryMode = cur === "expanded" ? "compact" : "expanded"
-    this.#mode.set(next)
-    return next
+    if (cur === "hidden" || cur === "compact") {
+      this.#mode.set("expanded")
+      this.#forceVisible.set(!this.#canAutoShow("expanded"))
+      return "expanded"
+    }
+    if (!this.#canAutoShow("expanded")) {
+      this.#forceVisible.set(!this.#forceVisible.get())
+      return "expanded"
+    }
+    this.#forceVisible.set(false)
+    this.#mode.set("compact")
+    return "compact"
   }
 
   snapshot(): ThreadSummarySnapshot {
@@ -291,9 +309,42 @@ export class ThreadSummaryController {
     return this.#modalFocused.get()
   }
 
+  #composerLineCount(): number {
+    let val = ""
+    try {
+      val = this.#app.composer.value
+    } catch {
+      return 1
+    }
+    if (!val) return 1
+    let lines = 1
+    for (let i = 0; i < val.length; i++) {
+      if (val.charCodeAt(i) === 10) lines += 1
+    }
+    return lines
+  }
+
+  #canAutoShow(mode: ThreadSummaryMode = this.#mode.get()): boolean {
+    const cols = this.#cols.get()
+    const rows = this.#rows.get()
+    if (cols < MIN_AUTO_COLS || rows < MIN_AUTO_ROWS) return false
+    if (mode === "expanded") {
+      const reserve = this.#uiReserve ? this.#uiReserve() : MIN_UI_RESERVE_ROWS
+      if (rows - reserve < MIN_AUTO_EXPANDED_HEIGHT) return false
+    }
+    const current = this.#snap ? this.#snap() : this.snapshot()
+    return current.phase !== "idle" || current.steps.length > 0
+  }
+
   #mount(): void {
     const app = this.#app
     const snap = memo(() => this.snapshot())
+    this.#snap = snap
+    const uiReserve = memo(() => {
+      const extraLines = Math.max(0, this.#composerLineCount() - 1)
+      return Math.max(MIN_UI_RESERVE_ROWS + extraLines, app.renderer.ui.height)
+    })
+    this.#uiReserve = uiReserve
     const isExpanded = memo(() => this.#mode.get() === "expanded")
     const isWorking = memo(() => snap().phase === "working")
 
@@ -301,12 +352,10 @@ export class ThreadSummaryController {
       const mode = this.#mode.get()
       if (mode === "hidden") return false
       if (this.#hasBlockingOverlay()) return false
-      const cols = this.#cols.get()
-      const rows = this.#rows.get()
-      if (mode === "expanded") return rows >= MIN_EXPANDED_ROWS
-      if (cols < MIN_COMPACT_COLS || rows < MIN_COMPACT_ROWS) return false
-      const current = snap()
-      return current.phase !== "idle" || current.steps.length > 0
+      if (mode === "expanded" && this.#forceVisible.get()) {
+        return this.#rows.get() >= MIN_EXPANDED_ROWS
+      }
+      return this.#canAutoShow(mode)
     })
 
     const compactView = (): Node =>
@@ -384,7 +433,7 @@ export class ThreadSummaryController {
           const rows = this.#rows.get()
           const cardWidth = computeExpandedHudWidth(cols)
           const innerWidth = Math.max(16, cardWidth - 4) // 2 border + 2 horizontal padding
-          const maxBodyRows = Math.max(4, rows - 10)
+          const maxBodyRows = Math.max(2, rows - uiReserve() - EXPANDED_CHROME_ROWS)
           return buildExpandedLines(snap(), style, innerWidth, maxBodyRows).join("\n")
         }),
         divider({ style: "border" }),

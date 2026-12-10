@@ -16,6 +16,7 @@ import { shouldResumeLatest } from "../core/session.ts"
 import { CopyHistory } from "./copy-history.ts"
 import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
+import { BtwController } from "./widgets/btw.ts"
 import { ThreadSummaryController } from "./widgets/thread-summary.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
@@ -47,6 +48,7 @@ export class App {
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
   #programStatus?: { dispose: () => void }
+  #btw?: BtwController
   #threadSummary?: ThreadSummaryController
   #acpCleanup?: () => void
   #acpStream?: { attach: () => unknown; reset: () => void }
@@ -135,6 +137,10 @@ export class App {
     return this.#threadSummary
   }
 
+  get btw(): BtwController | undefined {
+    return this.#btw
+  }
+
   /** True if bootstrapping is complete and the app is interactive. */
   get ready(): boolean {
     return !this.#loading && (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
@@ -147,10 +153,12 @@ export class App {
     const terminate = () => ctx.exit(143)
     const hangup = () => ctx.exit(129)
     const disposeStatus = () => {
+      void app.#btw?.dispose()
       app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
     }
     const restoreTerminal = () => {
+      void app.#btw?.dispose()
       app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
       app.renderer.stop()
@@ -262,12 +270,14 @@ export class App {
     this.#ctx.input = this.#prompt.input.bind(this.#prompt)
     this.#ctx.confirm = this.#prompt.confirm.bind(this.#prompt)
 
+    this.#btw = new BtwController(this)
+
     this.#renderer.overlay.add(() =>
       autocompleteOverlay({
         actions: this.#renderer.actions,
         app: this,
         composer: this.#composer.input,
-        enabled: memo(() => !this.#picker.isOpen()),
+        enabled: memo(() => !this.#picker.isOpen() && !(this.#btw?.isOpen ?? false)),
       })
     )
 
@@ -458,6 +468,7 @@ export class App {
     agent.ctx.on("session", async ({ session }) => {
       const { replay } = await import("./replay.ts")
       if (this.isExiting()) return
+      void this.#btw?.resetAll()
       this.#copyHistory.clear()
       this.#toolHistory.clear()
       this.#state.plan = undefined
@@ -551,9 +562,14 @@ export class App {
     const onStop = ({ error, kind }: { error?: Error; kind: string }) => {
       if (kind === "error" && error) this.notify(error.message, { level: "error" })
     }
+    const onSessionReset = () => {
+      void this.#btw?.resetAll()
+    }
     backend.on("stop", onStop)
+    backend.on("session-reset", onSessionReset)
     this.#acpCleanup = () => {
       backend.off("stop", onStop)
+      backend.off("session-reset", onSessionReset)
       detachCommands()
       detachState()
     }
@@ -655,6 +671,7 @@ export class App {
 
     this.#acpCleanup?.()
     this.#acpCleanup = undefined
+    void this.#btw?.resetAll()
     this.#acpStream?.reset()
     this.#copyHistory.clear()
     this.#toolHistory.clear()
@@ -667,9 +684,14 @@ export class App {
     const onStop = ({ error, kind }: { error?: Error; kind: string }) => {
       if (kind === "error" && error) this.notify(error.message, { level: "error" })
     }
+    const onSessionReset = () => {
+      void this.#btw?.resetAll()
+    }
     next.on("stop", onStop)
+    next.on("session-reset", onSessionReset)
     this.#acpCleanup = () => {
       next.off("stop", onStop)
+      next.off("session-reset", onSessionReset)
       detachCommands()
       detachState()
     }

@@ -60,7 +60,7 @@ export type ThreadSummaryInput = {
 
 const MAX_HIGHLIGHTS = 4
 const MAX_LINKS = 4
-const MAX_EDITED_FILE_LABELS = 3
+const MAX_EDITED_FILE_LABELS = 4
 const EDIT_TOOL_NAMES = new Set(["edit", "edit_file", "write", "write_file"])
 const PLAN_TOOL_NAMES = new Set(["todo_write", "todowrite", "update_steps"])
 
@@ -80,7 +80,7 @@ export function resolveInitialSummaryMode(env: NodeJS.ProcessEnv = process.env):
 }
 
 /** Collapse whitespace and strip lightweight markdown syntax into a crisp single-line label. */
-export function cleanSummaryLine(raw: string | undefined, maxWidth = 120): string | undefined {
+export function cleanSummaryLine(raw: string | undefined, maxWidth = 200): string | undefined {
   if (!raw) return undefined
   const stripped = raw
     .replace(/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/g, "$1")
@@ -125,10 +125,10 @@ function extractConclusion(raw: string | undefined): string | undefined {
   for (const line of lines) {
     // Skip raw markdown table rows when looking for a headline unless nothing else exists.
     if (line.startsWith("|") && line.endsWith("|")) continue
-    const cleaned = cleanSummaryLine(line.replace(/^[-•*]\s+/, ""), 100)
+    const cleaned = cleanSummaryLine(line.replace(/^[-•*]\s+/, ""), 180)
     if (cleaned) return cleaned
   }
-  return cleanSummaryLine(lines[0], 100)
+  return cleanSummaryLine(lines[0], 180)
 }
 
 function isRawUrlLine(line: string): boolean {
@@ -144,7 +144,7 @@ function extractBullets(raw: string | undefined, maxCount: number): string[] {
     if (!/^(?:[-•*]|\d+\.)\s+/.test(line)) continue
     const body = line.replace(/^(?:[-•*]|\d+\.)\s+/, "")
     if (isRawUrlLine(body)) continue
-    const cleaned = cleanSummaryLine(body, 96)
+    const cleaned = cleanSummaryLine(body, 180)
     if (!cleaned || out.includes(cleaned)) continue
     out.push(cleaned)
     if (out.length >= maxCount) break
@@ -159,7 +159,7 @@ function extractTrailingQuestion(raw: string | undefined): string | undefined {
   for (let i = tail.length - 1; i >= 0; i--) {
     const line = tail[i]!
     if (!/[?？]\s*$/.test(line)) continue
-    const cleaned = cleanSummaryLine(line.replace(/^[-•*]\s+/, ""), 96)
+    const cleaned = cleanSummaryLine(line.replace(/^[-•*]\s+/, ""), 180)
     if (cleaned) return cleaned
   }
   return undefined
@@ -212,12 +212,13 @@ function extractStepsFromTools(entries: readonly ToolHistoryEntry[]): PlanEntry[
 
 function summarizeToolCall(entry: ToolHistoryEntry): string {
   const { name } = entry.view
-  const desc = cleanSummaryLine(entry.view.desc, 44)
+  const desc = cleanSummaryLine(entry.view.desc, 120)
   if (desc) return `${name}: ${desc}`
   const params = entry.view.params as Record<string, unknown> | undefined
   const path = typeof params?.path === "string" ? params.path : undefined
   if (path) return `${name}: ${prettyPath(path, "~")}`
-  const cmd = typeof params?.command === "string" ? cleanSummaryLine(params.command, 40) : undefined
+  const cmd =
+    typeof params?.command === "string" ? cleanSummaryLine(params.command, 120) : undefined
   if (cmd) return `${name}: ${cmd}`
   return name
 }
@@ -265,19 +266,19 @@ function pickGoal(
   userEntries: readonly CopyHistoryEntry[],
   cwd: string
 ): string {
-  const title = cleanSummaryLine(sessionTitle, 80)
+  const title = cleanSummaryLine(sessionTitle, 180)
   if (title) return title
   for (const entry of userEntries) {
     const text = normalizeCopyText(entry.getText())
     if (!text) continue
     // Prefer the first substantive prompt over a bare slash command.
     if (text.startsWith("/") && userEntries.length > 1) continue
-    const line = cleanSummaryLine(text.split("\n")[0], 80)
+    const line = cleanSummaryLine(text.split("\n")[0], 180)
     if (line) return line
   }
   const fallbackUser = userEntries.at(0)
   if (fallbackUser !== undefined) {
-    const line = cleanSummaryLine(normalizeCopyText(fallbackUser.getText()).split("\n")[0], 80)
+    const line = cleanSummaryLine(normalizeCopyText(fallbackUser.getText()).split("\n")[0], 180)
     if (line) return line
   }
   return prettyPath(cwd, "~")
@@ -295,7 +296,7 @@ function buildHighlights(opts: {
   const seen = new Set<string>([goal.toLowerCase()])
 
   const push = (raw: string | undefined) => {
-    const line = cleanSummaryLine(raw, 92)
+    const line = cleanSummaryLine(raw, 180)
     if (!line) return
     const key = line.toLowerCase()
     if (seen.has(key)) return
@@ -339,7 +340,7 @@ function buildHighlights(opts: {
     for (let i = userEntries.length - 1; i >= 0 && items.length < MAX_HIGHLIGHTS; i--) {
       const prompt = cleanSummaryLine(
         normalizeCopyText(userEntries[i]!.getText()).split("\n")[0],
-        72
+        140
       )
       if (!prompt || prompt.length < 6) continue
       push(`依頼: ${prompt}`)
@@ -422,12 +423,12 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
     if (input.blocked.kind === "permission") kindLabel = "承認待ち"
     else if (input.blocked.kind === "auth") kindLabel = "認証待ち"
     badge = { color: "warn", icon: "●", label: kindLabel }
-    nextAction = cleanSummaryLine(input.blocked.msg, 88) ?? `${kindLabel}（操作が必要です）`
+    nextAction = cleanSummaryLine(input.blocked.msg, 180) ?? `${kindLabel}（操作が必要です）`
   } else if (input.quotaStuck || input.status === "error") {
     phase = "error"
     badge = { color: "error", icon: "●", label: input.quotaStuck ? "上限停止" : "エラー" }
     nextAction =
-      cleanSummaryLine(input.quotaError ?? input.lastError, 88) ?? "エラーを確認してください"
+      cleanSummaryLine(input.quotaError ?? input.lastError, 180) ?? "エラーを確認してください"
   } else if (isActiveTurn) {
     phase = "working"
     const progressTag = stepsProgress ? ` ${stepsProgress.done}/${stepsProgress.total}` : ""

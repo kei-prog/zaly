@@ -7,9 +7,10 @@ import type { AppState } from "../src/types.ts"
 import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { Emitter } from "@zaly/shared"
-import { stripAnsi } from "@zaly/shared/ansi"
+import { stringWidth, stripAnsi } from "@zaly/shared/ansi"
 import { createRenderer, createStore, signal } from "@zaly/tui"
 import { Picker } from "@zaly/tui/services/picker"
+import { styleBuilder } from "@zaly/tui/style"
 import { input } from "@zaly/tui/widgets/input"
 import { overlay } from "@zaly/tui/widgets/overlay"
 import { text } from "@zaly/tui/widgets/text"
@@ -29,6 +30,7 @@ import {
 import { ToolHistory } from "../src/app/tool-history.ts"
 import { openCopyHints } from "../src/app/widgets/copy-hints.ts"
 import {
+  buildExpandedLines,
   computeCompactHudWidth,
   computeExpandedHudWidth,
   ThreadSummaryController,
@@ -368,6 +370,164 @@ describe("buildThreadSummary", () => {
     expect(errored.phase).toBe("error")
     expect(errored.badge.label).toBe("上限停止")
     expect(errored.nextAction).toBe("Quota exhausted")
+  })
+
+  test("preserves long Japanese labels and tool descriptions without premature truncation", () => {
+    const copyHistory = new CopyHistory()
+    const longGoal =
+      "Zalyの右上スレッドサマリーが狭い幅で文字見切れするので横幅拡張と折り返し対応を入れたい"
+    const longConclusion =
+      "横幅計算を端末サイズ連動へ引き上げ、さらに高さに余裕があるときは最大2行まで折り返す設計にしました。"
+    const longQuestion =
+      "この横幅バランスと2行折り返しのデザインでマージして両機へ反映して進めても大丈夫でしょうか？"
+    copyHistory.record("user", () => longGoal)
+    copyHistory.record("assistant", () => `${longConclusion}\n${longQuestion}`)
+
+    const toolHistory = new ToolHistory()
+    const running = addTool(toolHistory, "bash", {
+      command: "bun test packages/cli/test/thread-summary.test.ts --reporter=verbose",
+      description:
+        "Capture top-right Thread Summary HUD and measure rendered terminal width across layouts",
+    })
+
+    const workingSnap = buildThreadSummary({
+      copyHistory,
+      cwd: "/repo",
+      loading: true,
+      status: "running-tools",
+      toolHistory,
+    })
+    expect(workingSnap.goal).toBe(longGoal)
+    expect(workingSnap.activeTool).toBe(
+      "bash: Capture top-right Thread Summary HUD and measure rendered terminal width across layouts"
+    )
+    expect(workingSnap.nextAction).toBe(workingSnap.activeTool)
+
+    running.result = { content: "ok" }
+    const waitingSnap = buildThreadSummary({
+      copyHistory,
+      cwd: "/repo",
+      loading: false,
+      status: "ready",
+      toolHistory,
+    })
+    expect(waitingSnap.highlights).toContain(longConclusion)
+    expect(waitingSnap.nextAction).toBe(longQuestion)
+  })
+})
+
+describe("HUD width scaling and expanded line wrapping", () => {
+  test("scales compact and expanded HUD widths smoothly across narrow and wide terminals", () => {
+    // Narrow terminals stay within safe horizontal margins
+    expect(computeExpandedHudWidth(56)).toBe(52)
+    expect(computeExpandedHudWidth(64)).toBe(60)
+    expect(computeExpandedHudWidth(80)).toBe(62)
+    expect(computeExpandedHudWidth(100)).toBe(62)
+    // Medium/wide terminals expand substantially up to the readability cap
+    expect(computeExpandedHudWidth(120)).toBe(74)
+    expect(computeExpandedHudWidth(140)).toBe(86)
+    expect(computeExpandedHudWidth(160)).toBe(96)
+    expect(computeExpandedHudWidth(170)).toBe(96)
+    expect(computeExpandedHudWidth(240)).toBe(96)
+
+    // Compact pill also widens on wide terminals while capping safely
+    expect(computeCompactHudWidth(64)).toBe(35)
+    expect(computeCompactHudWidth(100)).toBe(56)
+    expect(computeCompactHudWidth(120)).toBe(67)
+    expect(computeCompactHudWidth(170)).toBe(84)
+    expect(computeCompactHudWidth(240)).toBe(84)
+  })
+
+  test("wraps overflowing Japanese items with hanging indent within maxBodyRows and never exceeds innerWidth", () => {
+    const style = styleBuilder()
+    const snap = buildThreadSummary({
+      cwd: "/repo",
+      lastReplyText:
+        "横幅上限を96列まで引き上げ、高さに余裕がある場合は最大2行まで折り返すようにしました。\nこの変更内容で本番のZalyへマージして両機反映まで進めても問題ないでしょうか？",
+      loading: false,
+      plan: [
+        { content: "実測で現在の見切れ箇所とターミナル幅を確認する", status: "completed" },
+        {
+          content: "横幅スケーリングとぶら下げインデント付き折り返しを実装して全角境界を検証する",
+          status: "in_progress",
+        },
+      ],
+      sessionTitle:
+        "Zalyの右上スレッドサマリーが文字見切れするので横幅を広げて読みやすくする改修タスク",
+      status: "ready",
+    })
+
+    // 1. Generous vertical budget wraps long goal, active step, highlight, and nextAction
+    const innerWidth = 60
+    const lines = buildExpandedLines(snap, style, innerWidth, 16)
+    expect(lines.length).toBeLessThanOrEqual(16)
+    for (const line of lines) {
+      expect(stringWidth(line)).toBeLessThanOrEqual(innerWidth)
+    }
+    const plain = lines.map((l) => stripAnsi(l))
+    // Full goal text survives across 2 wrapped lines with 5-space hanging indent
+    const goalStartIdx = plain.findIndex((l) => l.startsWith("目的 "))
+    expect(goalStartIdx).toBe(0)
+    expect(plain[1]).toMatch(/^ {5}\S/)
+    expect(`${plain[0]!.slice(3)}${plain[1]!.trimStart()}`).toBe(snap.goal)
+
+    // Active in-progress step wraps cleanly with 4-space hanging indent
+    const stepIdx = plain.findIndex((l) => l.includes("▸"))
+    expect(stepIdx).toBeGreaterThan(0)
+    expect(plain[stepIdx + 1]).toMatch(/^ {4}\S/)
+
+    // 2. Tight vertical budget strictly honors maxBodyRows without overflowing
+    const tightLines = buildExpandedLines(snap, style, innerWidth, 4)
+    expect(tightLines.length).toBeLessThanOrEqual(4)
+    for (const line of tightLines) {
+      expect(stringWidth(line)).toBeLessThanOrEqual(innerWidth)
+    }
+
+    // 3. Single surplus row prioritizes nextAction over lower-priority items
+    const prioHistory = new CopyHistory()
+    prioHistory.record("user", () => "確認テスト")
+    prioHistory.record(
+      "assistant",
+      () =>
+        "短めの結果です。\nこれは横幅60列に収まらない長めの確認待ち質問なので優先的に2行へ折り返されてほしいでしょうか？"
+    )
+    const oneExtraSnap = buildThreadSummary({
+      copyHistory: prioHistory,
+      cwd: "/repo",
+      loading: false,
+      sessionTitle: "こちらも横幅60列には収まらない長めの日本語タイトルですが優先度は残りの次です",
+      status: "ready",
+    })
+    // Base rows = goal(1) + highlights header(1) + 1 highlight(1) + nextAction(1) = 4
+    const baseCount = buildExpandedLines(oneExtraSnap, style, innerWidth, 4).length
+    expect(baseCount).toBe(4)
+    const prioritized = buildExpandedLines(oneExtraSnap, style, innerWidth, 5).map((l) =>
+      stripAnsi(l)
+    )
+    expect(prioritized).toHaveLength(5)
+    // Goal stays 1 line (truncated) while nextAction gets the 1 extra wrap row
+    expect(prioritized[0]).toContain("…")
+    expect(prioritized[3]).toMatch(/^残り /)
+    expect(prioritized[4]).toMatch(/^ {5}\S/)
+    expect(prioritized[4]).not.toContain("…")
+
+    // 4. Very long CJK text exceeding 2 lines truncates cleanly on line 2 with no spurious spaces
+    const ultraLongGoal =
+      "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんあいうえおかきくけこさしすせそ"
+    const ultraSnap = buildThreadSummary({
+      cwd: "/repo",
+      loading: false,
+      sessionTitle: ultraLongGoal,
+      status: "ready",
+    })
+    const ultraLines = buildExpandedLines(ultraSnap, style, 40, 8)
+    for (const line of ultraLines) {
+      expect(stringWidth(line)).toBeLessThanOrEqual(40)
+    }
+    const ultraPlain = ultraLines.map((l) => stripAnsi(l))
+    expect(ultraPlain[0]).toMatch(/^目的 あいうえお/)
+    expect(ultraPlain[1]).toMatch(/^ {5}\S+…$/)
+    expect(ultraPlain[1]!.trimStart()).not.toContain(" ")
   })
 })
 
@@ -723,5 +883,44 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     })
     await renderer.render()
     expect(hud.mode).toBe("expanded")
+  })
+
+  test("renders wide expanded card on 170-col terminal without truncating realistic Japanese thread summaries", async () => {
+    const { app, renderer, state, stdout } = await createHarness(170, 40)
+
+    state.sessionTitle = "Zalyのスレッドサマリーが見切れる問題を横幅拡張と折り返しで解消する"
+    state.plan = [
+      { content: "実機画面で現在の見切れ箇所と幅上限を確認", status: "completed" },
+      { content: "横幅スケーリングと2行折り返しを実装・検証", status: "in_progress" },
+    ]
+    for (const entry of messageWidgets(
+      [
+        {
+          content: "zalyのスレッドサマリーが結構文字見切れるし横幅もうちょっと取っていいよ",
+          role: "user",
+        },
+        {
+          content:
+            "ワイド端末で最大96列まで拡張し、高さに余裕がある場合は2行折り返しするようにしました。\nこのデザインと横幅設定で反映して進めてもよろしいでしょうか？",
+          role: "assistant",
+        },
+      ],
+      app
+    )) {
+      for (const make of entry.widgets) renderer.stream.append(make)
+    }
+
+    stdout.chunks.length = 0
+    await renderer.render()
+
+    expect(renderer.overlay.active).toHaveLength(1)
+    const boxState = renderer.overlay.state[0]!
+    expect(boxState.width).toBe(96)
+    expect(boxState.x + boxState.width - 1).toBe(169)
+
+    const rendered = stripAnsi(stdout.chunks.join(""))
+    expect(rendered).toContain("Zalyのスレッドサマリーが見切れる問題を横幅拡張と折り返しで解消する")
+    expect(rendered).toContain("横幅スケーリングと2行折り返しを実装・検証")
+    expect(rendered).toContain("このデザインと横幅設定で反映して進めてもよろしいでしょうか？")
   })
 })

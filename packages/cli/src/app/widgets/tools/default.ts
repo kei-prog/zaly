@@ -1,6 +1,6 @@
 import type { FileTool } from "@zaly/agent"
 import type { Tool } from "@zaly/ai"
-import type { AnyStyle, ShikiLanguage } from "@zaly/tui"
+import type { ShikiLanguage } from "@zaly/tui"
 import type { WrapMode } from "@zaly/tui/text"
 import type { LogState } from "@zaly/tui/widgets/log"
 import type { ToolView } from "../tool.ts"
@@ -14,6 +14,7 @@ import { code } from "@zaly/tui/widgets/code"
 import { log } from "@zaly/tui/widgets/log"
 import { markdown } from "@zaly/tui/widgets/markdown"
 import { show } from "@zaly/tui/widgets/show"
+import { text } from "@zaly/tui/widgets/text"
 import { toolPreview } from "../params.ts"
 
 const PREVIEW_LINE_LIMIT = 10
@@ -33,8 +34,7 @@ export function genericRenderer<T extends Tool = Tool>(
     lang?: ShikiLanguage
     wrap?: WrapMode
     header?: (view: Readonly<ToolView<T>>) => LogState | undefined
-    content?: (view: Readonly<ToolView<T>>) => string | undefined
-    style?: AnyStyle
+    content?: (view: Readonly<ToolView<T>>) => string
   } = {}
 ) {
   return {
@@ -47,38 +47,49 @@ export function genericRenderer<T extends Tool = Tool>(
     result(this: void, ctx: Readonly<ToolView<T>>, renderOpts?: ToolRenderOpts) {
       const full = renderOpts?.full === true
       const limit = full ? undefined : (opts.limit ?? PREVIEW_LINE_LIMIT)
-      const style = opts.style ?? { dim: opts.lang === undefined && !full, style: "code" }
       const wrap = opts.wrap ?? "word"
 
       const header = memo(() => opts.header?.(ctx))
 
+      const lang = memo<ShikiLanguage | undefined>(() => {
+        if (opts.lang) return opts.lang
+        if (opts.content) return
+        if (ctx.result?.result) return "json"
+      })
+
       const content = memo(() => {
         const r = ctx.result
         if (r === undefined) return ""
-        return (
-          opts.content?.(ctx) ?? stringifyContent(r.content, { markdown: opts.lang === "markdown" })
-        )
+        let ret = opts.content?.(ctx)
+        ret ??= r.result ? JSON.stringify(r.result, undefined, 2) : undefined
+        ret ??= stringifyContent(r.content, { markdown: opts.lang === "markdown" })
+        return ret
       })
 
       return [
         show({ children: () => log(header()!), when: header }),
         box(
-          { flexDirection: "column", padding: [0, 1], style, width: full ? "fill" : "fit" },
+          { flexDirection: "column", padding: [0, 1], style: "code", width: full ? "fill" : "fit" },
           show(
             { guard: content },
             {
-              children: () => markdown(content, { cwd: ctx.cwd, limit, wrap }),
-              fallback: () =>
-                code({
-                  code: content,
-                  lang: opts.lang,
-                  limit,
-                  more: (_more, msg) => `${msg} lines`,
-                  numbered: false,
-                  style: false,
-                  wrap,
+              children: () =>
+                show({
+                  children: () => markdown(content, { cwd: ctx.cwd, limit, wrap }),
+                  fallback: () =>
+                    code({
+                      code: content,
+                      lang,
+                      limit,
+                      more: (_more, msg) => `${msg} lines`,
+                      numbered: false,
+                      style: false,
+                      wrap,
+                    }),
+                  when: memo(() => lang() === "markdown"),
                 }),
-              when: opts.lang === "markdown",
+              fallback: () => text(content, { dim: !full }),
+              when: lang,
             }
           )
         ),

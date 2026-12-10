@@ -80,7 +80,7 @@ function host(): FakeHost {
           cwd: "/repo",
           model: { id: "mock/model" },
           reasoning: "medium",
-          session: new Emitter(),
+          session: Object.assign(new Emitter(), { settings: {} }),
           status: { phase: "idle" },
         }),
       }
@@ -463,15 +463,15 @@ describe("PluginApi", () => {
   }
 
   test.each(["existing", "during", "failed"] as const)(
-    "agent:attach waits for successful factory completion (%s)",
+    "forwards host readiness after factory completion (%s)",
     async (mode) => {
       const h = host()
       const agent = h.agent
       const path = moduleFile(`
         export default async function (api) {
-          api.events.on("agent:attach", (event) => api.ui.notify(Object.keys(event).join(",")))
+          api.events.on("session:ready", (event) => api.ui.notify(event.trigger + ':' + String(event.action)))
           await api.ui.confirm("continue activation?")
-          api.events.on("agent:attach", () => api.ui.notify(String(api.agent.loaded)))
+          api.events.on("session:ready", () => api.ui.notify(String(api.agent.loaded)))
           if (${mode === "failed"}) throw new Error("activation failed")
         }
       `)
@@ -491,9 +491,12 @@ describe("PluginApi", () => {
       try {
         expect(result.ok).toBe(mode !== "failed")
         if (!result.ok) expect(result.error.message).toBe("activation failed")
-        await pluginHost.events.emit("agent", { agent })
+        await pluginHost.events.emit("session:ready", {
+          signal: new AbortController().signal,
+          trigger: "reload",
+        })
         expect(h.$notify.mock.calls.map(([message]) => message)).toEqual(
-          mode === "failed" ? [] : ["type", "true"]
+          mode === "failed" ? [] : ["reload:undefined", "true"]
         )
       } finally {
         await result.plugin.dispose()
@@ -522,7 +525,7 @@ describe("PluginApi", () => {
           "No active agent"
         )
         api.events
-          .on("agent:attach", attached)
+          .on("session:ready", attached)
           .on("agent:start", started)
           .on("session:node", (event) => {
             if (event.node.type === "custom") node(event.node.kind)
@@ -531,11 +534,21 @@ describe("PluginApi", () => {
         h.agent = agent
         await h.events.emit("agent", { agent })
         await h.events.emit("agent", { agent })
+        await h.events.emit("session:ready", {
+          action: "new",
+          signal: new AbortController().signal,
+          trigger: "startup",
+        })
         await agent.emit("start")
         await agent.session.addCustom({ kind: "attached", data: {} })
         const count = disposeAt === "after" ? 1 : 0
         if (disposeAt === "after") expect(api.agent.loaded).toBe(true)
         expect(attached).toHaveBeenCalledTimes(count)
+        if (count)
+          expect(attached).toHaveBeenCalledWith(
+            expect.objectContaining({ action: "new", trigger: "startup" }),
+            api
+          )
         expect(started).toHaveBeenCalledTimes(count)
         expect(node.mock.calls).toEqual(disposeAt === "after" ? [["attached"]] : [])
         await plugin.dispose()
@@ -771,7 +784,7 @@ describe("PluginApi", () => {
     const afterPlugin = vi.fn()
     ctx.onAny(afterPlugin)
     try {
-      expect(await ctx.emitSerial("switch-session", { session: {} as never })).toBe(false)
+      expect(await ctx.emitSerial("switch-session", { session: ctx.session })).toBe(false)
       expect(abortSignal?.aborted).toBe(true)
       expect(abortSignal?.reason).toEqual(reason ?? expect.any(DOMException))
       expect(typed).toHaveBeenCalledOnce()
@@ -799,7 +812,10 @@ describe("PluginApi", () => {
     b.plugin.api.events.on("session:switch", (event) => event.abort("second veto"))
     try {
       expect(
-        await a.ctx.emit("switch-session", { session: {} as never, signal: outer.signal } as never)
+        await a.ctx.emit("switch-session", {
+          session: a.ctx.session,
+          signal: outer.signal,
+        } as never)
       ).toBe(false)
       expect(a.pluginHost.$notify).toHaveBeenCalledOnce()
       expect(a.pluginHost.$notify).toHaveBeenCalledWith(
@@ -829,7 +845,7 @@ describe("PluginApi", () => {
     const later = vi.fn()
     api.events.on("session:switch", later)
     try {
-      expect(await ctx.emitSerial("switch-session", { session: {} as never })).toBe(false)
+      expect(await ctx.emitSerial("switch-session", { session: ctx.session })).toBe(false)
       expect(pluginHost.$notify).not.toHaveBeenCalled()
       expect(later).not.toHaveBeenCalled()
     } finally {
@@ -991,7 +1007,7 @@ describe("PluginApi", () => {
     }
   })
 
-  test("agent init is once, run start repeats, and awaited end hooks can enqueue work", async () => {
+  test("run start repeats and awaited end hooks can enqueue work", async () => {
     const finish = { finishReason: "stop", type: "finish", usage: { input: 1, output: 1 } } as const
     const work = defineTool({ name: "work", params: Type.Object({}), call: () => "done" })
     const agent = await createAgent({
@@ -1015,10 +1031,6 @@ describe("PluginApi", () => {
     const events: string[] = []
     let stepFollowup = false
     let turnFollowup = false
-    api.events.on("agent:init", async () => {
-      await Promise.resolve()
-      events.push("init")
-    })
     api.events.on("agent:start", async () => {
       await Promise.resolve()
       events.push("start")
@@ -1048,7 +1060,7 @@ describe("PluginApi", () => {
     try {
       api.agent.send("initial")
       await agent.run()
-      expect(events).toEqual(["init", "start", "stop"])
+      expect(events).toEqual(["start", "stop"])
       expect(
         agent.messages
           .filter((message) => message.role === "user")
@@ -1056,7 +1068,7 @@ describe("PluginApi", () => {
       ).toEqual(["initial", "step follow-up", "turn follow-up"])
       api.agent.send("next run")
       await agent.run()
-      expect(events).toEqual(["init", "start", "stop", "start", "stop"])
+      expect(events).toEqual(["start", "stop", "start", "stop"])
     } finally {
       await agent.dispose()
       await loaded.plugin.dispose()
@@ -1367,12 +1379,10 @@ describe("PluginApi", () => {
     api.events.on("agent:start", (event) => {
       starts()
       expect({ ...event }).toEqual({ type: "agent:start" })
-      // @ts-expect-error The start transformer exposes no source payload fields.
-      expect(event.secret).toBeUndefined()
     })
     try {
       await source.emitSerial("status", { status: "streaming" })
-      await (source as any).emit("start", { secret: true })
+      await source.emit("start")
       expect(statuses).toEqual(["streaming"])
       expect(starts).toHaveBeenCalledOnce()
     } finally {
@@ -2016,16 +2026,39 @@ describe("PluginApi", () => {
     const release = Promise.withResolvers<void>()
     const changed = vi.fn()
     const reasoning = agent.ctx.reasoning
+    const observed = vi.fn()
     result.plugin.api.events.onAny(async (event) => {
       if (event.type !== "session:switch") return
+      observed(event.session, event.prev, Reflect.set(event, "head", "other"))
       entered.resolve()
       await release.promise
       event.abort("stay")
     })
-    result.plugin.api.events.on("session", changed)
+    result.plugin.api.events.on("session:ready", changed)
     try {
       const switching = agent.ctx.switchSession(next)
       await entered.promise
+      expect(observed.mock.calls).toEqual([
+        [
+          {
+            dir: next.dir,
+            head: next.head,
+            id: next.id,
+            path: next.path,
+            workspace: next.settings.workspace,
+          },
+          {
+            dir: previous.dir,
+            head: previous.head,
+            id: previous.id,
+            path: previous.path,
+            workspace: previous.settings.workspace,
+          },
+          false,
+        ],
+      ])
+      expect(Object.isFrozen(observed.mock.calls[0][0])).toBe(true)
+      expect(Object.isFrozen(observed.mock.calls[0][1])).toBe(true)
       expect(agent.session).toBe(previous)
       release.resolve()
       expect(await switching).toBe(false)
@@ -2073,37 +2106,32 @@ describe("PluginApi", () => {
     const second = await Session.load()
     Object.assign(ctx, { session: first })
     const kinds: string[] = []
-    const navigated = vi.fn()
     const unexpected = vi.fn()
     try {
       api.events.on("session:node", (event) => {
         expect(Reflect.set(event, "node", {})).toBe(false)
         if (event.node.type === "custom") kinds.push(event.node.kind)
       })
-      api.events.on("session:navigate", navigated)
       api.events.on("agent:cwd", unexpected)
       await first.addCustom({ kind: "first", data: {} })
       await first.emit("cwd", { cwd: "/not-a-context-change" })
       expect(unexpected).not.toHaveBeenCalled()
-      api.events.on("session", async () => {
+      const ready = vi.fn()
+      api.events.on("session:ready", async (event) => {
+        ready(event.trigger, event.action)
         await api.session.addCustom({ kind: "activation", data: {} })
       })
       Object.assign(ctx, { session: second })
-      await ctx.emit("session", { prev: first, session: second })
+      await ctx.emit("session", { action: "new", prev: first, session: second })
       await first.addCustom({ kind: "detached", data: {} })
       await second.addCustom({ kind: "second", data: {} })
       expect(kinds).toEqual(["first", "activation", "second"])
-      const head = second.head!
-      await ctx.emit("session", { prev: second, session: second })
-      await expect(second.checkout("missing-node")).rejects.toThrow("Session node not found")
-      expect(navigated).not.toHaveBeenCalled()
-      await second.checkout(head)
-      expect(navigated).toHaveBeenCalledOnce()
-      expect(navigated).toHaveBeenCalledWith(
-        expect.objectContaining({ type: "session:navigate", head, messages: second.messages }),
-        api
-      )
+      await ctx.emit("session", { action: "checkout", prev: second, session: second })
       expect(kinds).toEqual(["first", "activation", "second", "activation"])
+      expect(ready.mock.calls).toEqual([
+        ["switch", "new"],
+        ["switch", "checkout"],
+      ])
       await plugin.dispose()
       await second.addCustom({ kind: "after-disposal", data: {} })
       expect(kinds).toHaveLength(4)
@@ -2200,7 +2228,7 @@ describe("PluginApi", () => {
       await session.emit("compact", { node: compact as never })
       await session.emit("model", { model: "not-a-context-change" })
       await session.emit("reasoning", { effort: "off" })
-      expect(types).toEqual(["session:start", "session:close", "session:compact"])
+      expect(types).toEqual(["session:close", "session:compact"])
       expect(plugin.logger.error).not.toHaveBeenCalled()
     } finally {
       await plugin.dispose()
@@ -2270,7 +2298,7 @@ describe("PluginApi", () => {
     )
     expect(once).toHaveBeenCalledTimes(1)
 
-    await (ctx as any).emitSerial("switch-session", { session: {} })
+    await (ctx as any).emitSerial("switch-session", { session: ctx.session })
     expect(session).toHaveBeenCalledWith(
       expect.objectContaining({
         abort: expect.any(Function),

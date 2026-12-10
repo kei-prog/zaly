@@ -9,6 +9,7 @@ import type {
   SessionInit,
   SessionMessage,
   SessionNode,
+  SessionNodesOpts,
   SessionNodeView,
   SessionOptions,
   SessionSettings,
@@ -244,22 +245,16 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
   }
 
   /** Search actual DAG nodes newest-first. Filters see migrated nodes without settings decoration. */
-  async nodes(
-    opts: {
-      scope?: "active" | "branch" | "full"
-      head?: string
-      filter?: (node: SessionNode) => boolean
-      limit?: number
-    } = {}
-  ): Promise<SessionNode[]> {
+  async nodes(opts: SessionNodesOpts = {}): Promise<SessionNode[]> {
     const limit = opts.limit ?? Infinity
     if (limit <= 0) return []
-    const scope = opts.scope ?? "active"
     const ret: SessionNode[] = []
-    if (opts.head && scope !== "branch")
+    if (opts.head && opts.scope !== "branch")
       throw new Error("Head override only allowed for branch scope")
+    if (opts.timeline && (opts.scope ?? "active") !== "active")
+      throw new Error("Timeline option only allowed for active scope")
 
-    for await (const nodes of this.#findNodes(scope, opts.head)) {
+    for await (const nodes of this.#findNodes(opts)) {
       for (const node of nodes) {
         this.#migrate(node)
         if (opts.filter?.(node) ?? true) {
@@ -272,16 +267,23 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
   }
 
   async *#findNodes(
-    scope: "active" | "branch" | "full",
-    head?: string
+    opts: {
+      scope?: "active" | "branch" | "full"
+      head?: string
+      timeline?: boolean
+    } = {}
   ): AsyncIterable<readonly SessionNode[]> {
+    const scope = opts.scope ?? "active"
     if (scope === "active") {
-      yield [...this.#view.nodes.values()].toReversed().map((node) => {
-        const { settings: _settings, ...raw } = node
+      const nodes = [...this.#view.nodes.values()]
+        .filter((node) => !opts.timeline || node.timeline !== false)
+        .toReversed()
+      yield nodes.map((node) => {
+        const { settings: _settings, timeline: _timeline, ...raw } = node
         return raw
       })
     } else if (scope === "branch") {
-      let cursor = head ?? this.head
+      let cursor = opts.head ?? this.head
       while (cursor) {
         // oxlint-disable-next-line no-await-in-loop
         const node = await this.#store.get(cursor)
@@ -375,7 +377,7 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
         for (const node of this.#view.nodes.values()) {
           if (node.uuid === boundary) break
           if (node.type === "state") {
-            const { settings: _settings, ...raw } = node
+            const { settings: _settings, timeline: _timeline, ...raw } = node
             state.delete(node.kind)
             state.set(node.kind, raw)
           }
@@ -568,17 +570,17 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
     const nodes = new Map<string, SessionNodeView>()
     const state = new Map<string, SessionNode<"state">>()
     let settings: SessionSettings = {}
-    const append = (node: SessionNode) => {
+    const append = (node: SessionNode, timeline?: boolean) => {
       if (nodes.has(node.uuid)) return
       if (node.type === "state") {
         state.delete(node.kind)
         state.set(node.kind, node)
         if (node.kind === SETTINGS) settings = node.data
       }
-      nodes.set(node.uuid, { ...node, settings })
+      nodes.set(node.uuid, { ...node, settings, timeline })
     }
     if ((opts.active ?? true) && compact?.state) {
-      for (const node of compact.state) append(node)
+      for (const node of compact.state) append(node, false)
     }
     for (const node of reverse.toReversed()) append(node)
 

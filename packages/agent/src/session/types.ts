@@ -64,7 +64,7 @@ export type CustomEntry = Pick<SessionNode<"custom">, "kind" | "data">
 
 /** A `SessionNode` decorated with the effective settings on its own ancestry.
  *  Returned by `Session.node()`; settings are always defined. Searches return actual nodes. */
-export type SessionNodeView = SessionNode & { settings: SessionSettings }
+export type SessionNodeView = SessionNode & { settings: SessionSettings; timeline?: boolean }
 
 export type SessionView = {
   messages: Message[]
@@ -130,4 +130,12 @@ export type SessionInit<T extends SessionStore = SessionStore> = SessionOptions 
   /** Storage backend. Required — `Session.load()` picks the right
    *  store based on options; direct construction passes one explicitly. */
   store: T
+}
+
+export type SessionNodesOpts = {
+  scope?: "active" | "branch" | "full"
+  head?: string
+  timeline?: boolean
+  filter?: (node: SessionNode) => boolean
+  limit?: number
 }

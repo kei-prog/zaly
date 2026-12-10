@@ -1,6 +1,7 @@
 import type { AgentContextEvents, AgentEvents, TaskMeta } from "@zaly/agent"
 import type { StreamEvent, ToolContext } from "@zaly/ai"
-import type { CustomWidget, PluginHost } from "../src/types.ts"
+import type { PluginHost } from "../src/host/types.ts"
+import type { CustomWidget } from "../src/types.ts"
 
 import { createAgent, searchRegistry } from "@zaly/agent"
 import { Session } from "@zaly/agent/session"
@@ -18,8 +19,8 @@ import { afterEach, describe, expect, test, vi } from "vitest"
 import { Tasks } from "../../agent/src/tasks.ts"
 import { taskPollTool } from "../../agent/src/tools/tasks.ts"
 import { mockModel } from "../../agent/test/helpers.ts"
-import { getPluginLoader } from "../src/loader.ts"
-import { loadPlugin } from "../src/plugin.ts"
+import { getPluginLoader } from "../src/host/loader.ts"
+import { loadPlugin } from "../src/host/plugin.ts"
 import { WidgetCollection } from "../src/widgets.ts"
 
 let dirs: string[] = []
@@ -43,6 +44,7 @@ function moduleFile(source: string, name = "plugin.mjs") {
 }
 
 type FakeHost = PluginHost & {
+  agent: NonNullable<PluginHost["agent"]>
   renderer: NonNullable<PluginHost["renderer"]>
   $agentNotify: ReturnType<typeof vi.fn>
   $cleanup: ReturnType<typeof vi.fn>[]
@@ -57,6 +59,8 @@ function host(): FakeHost {
     $agentNotify: agentNotify,
     $cleanup: cleanup,
     $notify: notify,
+    config: { paths: { cwd: "/configured" } },
+    events: new Emitter(),
     widgets: new WidgetCollection(),
     agent: Object.assign(
       Object.assign(new Emitter(), {
@@ -453,9 +457,99 @@ describe("PluginApi", () => {
     const agent = Object.assign(new Emitter<AgentEvents>(), h.agent)
     const ctx = Object.assign(new Emitter<AgentContextEvents>(), h.agent.ctx, { agent })
     Reflect.deleteProperty(ctx, "on")
-    h.agent = Object.assign(agent, { ctx }) as unknown as PluginHost["agent"]
+    Object.defineProperty(agent, "session", { get: () => ctx.session })
+    h.agent = Object.assign(agent, { ctx }) as unknown as FakeHost["agent"]
     return { ...ret, ctx }
   }
+
+  test.each(["existing", "during", "failed"] as const)(
+    "agent:attach waits for successful factory completion (%s)",
+    async (mode) => {
+      const h = host()
+      const agent = h.agent
+      const path = moduleFile(`
+        export default async function (api) {
+          api.events.on("agent:attach", (event) => api.ui.notify(Object.keys(event).join(",")))
+          await api.ui.confirm("continue activation?")
+          api.events.on("agent:attach", () => api.ui.notify(String(api.agent.loaded)))
+          if (${mode === "failed"}) throw new Error("activation failed")
+        }
+      `)
+      const pluginHost: PluginHost = {
+        ...h,
+        agent: mode === "existing" ? agent : undefined,
+        confirm: async () => {
+          if (!pluginHost.agent) {
+            pluginHost.agent = agent
+            await pluginHost.events.emit("agent", { agent })
+          }
+          expect(h.$notify).not.toHaveBeenCalled()
+          return true
+        },
+      }
+      const result = await loadPlugin(path, pluginHost)
+      try {
+        expect(result.ok).toBe(mode !== "failed")
+        if (!result.ok) expect(result.error.message).toBe("activation failed")
+        await pluginHost.events.emit("agent", { agent })
+        expect(h.$notify.mock.calls.map(([message]) => message)).toEqual(
+          mode === "failed" ? [] : ["type", "true"]
+        )
+      } finally {
+        await result.plugin.dispose()
+      }
+    }
+  )
+
+  test.each(["before", "after"] as const)(
+    "pre-agent subscriptions respect disposal %s attachment",
+    async (disposeAt) => {
+      const h: PluginHost = { ...host(), agent: undefined }
+      const agent = await createAgent({ model: mockModel([]), notify: false })
+      const result = await loadPlugin(moduleFile("export default () => {}"), h)
+      if (!result.ok) throw result.error
+      const { plugin } = result
+      const { api } = plugin
+      const attached = vi.fn()
+      const started = vi.fn()
+      const node = vi.fn()
+      try {
+        expect(api.agent.loaded).toBe(false)
+        expect(api.agent.cwd).toBe("/configured")
+        expect(api.agent.messages).toEqual([])
+        expect(api.tasks.list()).toEqual([])
+        await expect(api.session.new({ workspace: "/configured" })).rejects.toThrow(
+          "No active agent"
+        )
+        api.events
+          .on("agent:attach", attached)
+          .on("agent:start", started)
+          .on("session:node", (event) => {
+            if (event.node.type === "custom") node(event.node.kind)
+          })
+        if (disposeAt === "before") await plugin.dispose()
+        h.agent = agent
+        await h.events.emit("agent", { agent })
+        await h.events.emit("agent", { agent })
+        await agent.emit("start")
+        await agent.session.addCustom({ kind: "attached", data: {} })
+        const count = disposeAt === "after" ? 1 : 0
+        if (disposeAt === "after") expect(api.agent.loaded).toBe(true)
+        expect(attached).toHaveBeenCalledTimes(count)
+        expect(started).toHaveBeenCalledTimes(count)
+        expect(node.mock.calls).toEqual(disposeAt === "after" ? [["attached"]] : [])
+        await plugin.dispose()
+        await agent.emit("start")
+        await agent.session.addCustom({ kind: "disposed", data: {} })
+        expect(started).toHaveBeenCalledTimes(count)
+        expect(node).toHaveBeenCalledTimes(count)
+      } finally {
+        await plugin.dispose()
+        await agent.dispose()
+        await agent.session.close()
+      }
+    }
+  )
 
   test.each(["on", "once", "onAny"] as const)(
     "%s accepts a caller subscription signal",
@@ -1235,7 +1329,7 @@ describe("PluginApi", () => {
 
   test("prompt rendering returns empty when no model is active", async () => {
     const { api, pluginHost } = await loadApi()
-    ;(pluginHost.agent.ctx as any).model = undefined
+    pluginHost.model.active = undefined
     await expect(api.prompts.render()).resolves.toEqual([])
   })
 
@@ -1244,7 +1338,7 @@ describe("PluginApi", () => {
     const source = Object.assign(new Emitter<AgentEvents>(), h.agent)
     h.agent = Object.assign(source, {
       ctx: Object.assign(h.agent.ctx, { agent: source }),
-    }) as unknown as PluginHost["agent"]
+    }) as unknown as FakeHost["agent"]
     const result = await loadPlugin(moduleFile("export default () => {}"), h)
     if (!result.ok) throw result.error
     const api = result.plugin.api
@@ -2047,6 +2141,50 @@ describe("PluginApi", () => {
     }
   })
 
+  test.each(["summary", "abort"] as const)(
+    "a plugin can %s compaction before the summarizer runs",
+    async (mode) => {
+      const model = mockModel([])
+      const stream = vi.spyOn(model.provider, "stream")
+      const agent = await createAgent({ model, notify: false, mask: { enabled: false } })
+      const h = host()
+      h.agent = agent
+      const result = await loadPlugin(moduleFile("export default () => {}"), h)
+      if (!result.ok) throw result.error
+      const { plugin } = result
+      const applied = vi.fn()
+      const later = vi.fn()
+      try {
+        await agent.session.add({ role: "user", content: "original" })
+        const head = agent.session.head
+        plugin.api.events.on("session:compact-before", async (event) => {
+          await Promise.resolve()
+          if (mode === "abort") event.abort("keep history")
+          else event.summary = "custom checkpoint"
+        })
+        plugin.api.events.on("session:compact-before", later)
+        plugin.api.events.on("session:compact", applied)
+        await agent.compact()
+        expect(stream).not.toHaveBeenCalled()
+        if (mode === "abort") {
+          expect(later).not.toHaveBeenCalled()
+          expect(applied).not.toHaveBeenCalled()
+          expect(agent.session.head).toBe(head)
+        } else {
+          expect(later).toHaveBeenCalledOnce()
+          expect(applied).toHaveBeenCalledOnce()
+          expect(agent.session.root).toMatchObject({ type: "compact", to: head })
+          expect(justText(agent.messages[0].content)).toContain("custom checkpoint")
+        }
+        expect(plugin.logger.error).not.toHaveBeenCalled()
+      } finally {
+        await plugin.dispose()
+        await agent.dispose()
+        await agent.session.close()
+      }
+    }
+  )
+
   test("session event mapping exposes lifecycle and compaction but filters internal events", async () => {
     const { api, plugin, ctx } = await loadEventApi()
     const session = await Session.load()
@@ -2056,13 +2194,13 @@ describe("PluginApi", () => {
       api.events.onAny((event) => {
         types.push(event.type)
       })
-      await session.emit("session-start")
-      await session.emit("session-resume")
+      await session.emit("start", { action: "resume" })
+      await session.emit("close")
       const compact = { type: "compact" as const, uuid: "compact" }
       await session.emit("compact", { node: compact as never })
       await session.emit("model", { model: "not-a-context-change" })
       await session.emit("reasoning", { effort: "off" })
-      expect(types).toEqual(["session:start", "session:resume", "session:compact"])
+      expect(types).toEqual(["session:start", "session:close", "session:compact"])
       expect(plugin.logger.error).not.toHaveBeenCalled()
     } finally {
       await plugin.dispose()
@@ -2105,7 +2243,7 @@ describe("PluginApi", () => {
     const agent = Object.assign(new Emitter(), h.agent)
     const { on: _on, ...ctxProps } = h.agent.ctx as any
     const ctx = Object.assign(new Emitter(), ctxProps, { agent })
-    h.agent = Object.assign(agent, { ctx }) as unknown as PluginHost["agent"]
+    h.agent = Object.assign(agent, { ctx }) as unknown as FakeHost["agent"]
     const result = await loadPlugin(moduleFile("export default function plugin() {}"), h)
     expect(result.ok).toBe(true)
     if (!result.ok) throw result.error

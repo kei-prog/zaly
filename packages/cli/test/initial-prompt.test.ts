@@ -13,7 +13,7 @@ test("--initial-prompt parses into flags.initialPrompt without forcing headless 
     expect(cli.ctx.flags.initialPrompt).toBe("昨日のマージ済み PR を調べて")
     expect(cli.ctx.flags.prompt).toBeUndefined()
   } finally {
-    await cli.stop()
+    await cli.cleanup()
   }
 })
 
@@ -27,6 +27,6 @@ test("--initial-prompt= preserves values starting with dashes and quotes", async
     expect(cli.ctx.flags.initialPrompt).toBe(text)
     expect(cli.ctx.flags.prompt).toBeUndefined()
   } finally {
-    await cli.stop()
+    await cli.cleanup()
   }
 })

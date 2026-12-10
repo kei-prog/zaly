@@ -1,6 +1,6 @@
 import type { MaybePromise } from "@zaly/shared"
 import type { Logger } from "@zaly/shared/logger"
-import type { PluginApi } from "./api/api.ts"
+import type { PluginApi } from "../api/api.ts"
 import type { PluginHost } from "./types.ts"
 
 import { normPath, toError } from "@zaly/shared"
@@ -19,6 +19,7 @@ export function loadPlugin(path: string, host: PluginHost): Promise<PluginLoadRe
 class Plugin {
   #cleanup: (() => MaybePromise)[] = []
   #disposal?: Promise<void>
+  #activation?: Promise<boolean>
   #exiting = false
   #path: string
   #api!: PluginApi
@@ -35,15 +36,26 @@ class Plugin {
   static async load(path: string, host: PluginHost): Promise<PluginLoadResult> {
     const plugin = new Plugin(path, host)
     const { getPluginLoader } = await import("./loader.ts")
-    const { PluginApi } = await import("./api/api.ts")
+    const { PluginApi } = await import("../api/api.ts")
     plugin.#api = new PluginApi(plugin)
+    const activation = Promise.withResolvers<boolean>()
+    plugin.#activation = activation.promise
     try {
-      const loader = await getPluginLoader(plugin.path)
+      const loader = await getPluginLoader(plugin.path, () => {
+        host.notify(
+          "Reload may reuse cached code. Restart zaly to pick up changes, or use `.ts` or `.mts` for the plugin entry and its local helpers.",
+          { level: "warn", title: `Plugin ${plugin.name}` }
+        )
+      })
       await loader(plugin.api)
+      activation.resolve(true)
       return { ok: true, plugin }
     } catch (error) {
+      activation.resolve(false)
       await plugin.dispose().catch((cleanupError: unknown) => plugin.logger.error(cleanupError))
       return { error: toError(error), ok: false, plugin }
+    } finally {
+      plugin.#activation = undefined
     }
   }
 
@@ -61,6 +73,11 @@ class Plugin {
   assertActive(): void {
     this.assertLoaded()
     if (this.#exiting) throw new Error(`Plugin ${this.#path} is exiting`)
+  }
+
+  /** The pending plugin factory, if activation is still in progress. */
+  get activating(): Promise<boolean> | undefined {
+    return this.#activation
   }
 
   get exiting(): boolean {
@@ -93,8 +110,12 @@ class Plugin {
     return this.#ac.signal
   }
 
+  get agent() {
+    return this.#host.agent
+  }
+
   get ctx() {
-    return this.host.agent.ctx
+    return this.host.agent?.ctx
   }
 
   cleanup<T extends () => MaybePromise>(fn: T): T {

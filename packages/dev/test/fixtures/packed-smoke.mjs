@@ -96,7 +96,7 @@ try {
   assert.equal(storedCustom.length, 1)
   assert.deepEqual(storedCustom[0].data, { passed: 42, labels: ["node", "bun"] })
   assert.equal(storedCustom[0].kind, "packed-report")
-  assert.equal(storedCustom[0].v, 2)
+  assert.equal(storedCustom[0].v, 3)
   assert.equal("settings" in storedCustom[0], false)
   const compactId = await restoredTimeline.compact({
     summary: { role: "system", kind: "compaction-summary", content: "packed summary" },
@@ -110,7 +110,7 @@ try {
   assert.equal(compacts[0].uuid, compactId)
   assert.equal(compacts[0].type, "compact", "Session.nodes projected a compaction as a message")
   assert.equal(compacts[0].summary.content, "packed summary")
-  assert.equal(compacts[0].v, 2)
+  assert.equal(compacts[0].v, 3)
   assert.equal("settings" in compacts[0], false)
   assert.equal(restoredTimeline.messages[0].content, "packed summary")
   assert.equal(compacts[0].state.find((node) => node.kind === "packed-state").uuid, stateId)
@@ -171,7 +171,7 @@ patchDiff.unmount()
 fullDiff.unmount()
 const { input } = await import("@zaly/tui/widgets/input")
 const { Emitter } = await import("@zaly/shared")
-const { loadPlugin } = await import("@zaly/plugin")
+const { loadPlugin } = await import("@zaly/plugin/host")
 const pluginRequire = createRequire(import.meta.resolve("@zaly/plugin"))
 const { Type } = pluginRequire("typebox")
 const { Check } = pluginRequire("typebox/value")
@@ -217,7 +217,7 @@ try {
       import { toolRegistry } from '@zaly/agent'
       import { runTool } from '@zaly/ai'
       import { Emitter } from '@zaly/shared'
-      import { loadPlugin } from '@zaly/plugin'
+      import { loadPlugin } from '@zaly/plugin/host'
       import { WidgetCollection } from '@zaly/plugin/widgets'
       import type { CustomMessage } from '@zaly/plugin'
       import { Type } from 'typebox'
@@ -249,6 +249,7 @@ try {
         widgets,
         logger: new Logger(),
         agent: {
+          session: facadeSession,
           ctx: {
             session: facadeSession,
             agent: {
@@ -386,7 +387,7 @@ try {
       }),
     }),
   }
-  eventHost.agent = { ctx: eventHost.ctx }
+  eventHost.agent = Object.assign(eventHost.ctx.agent, { ctx: eventHost.ctx })
   const receiver = await loadPlugin(eventReceiverPath, eventHost)
   if (!receiver.ok) throw receiver.error
   try {

@@ -1,4 +1,5 @@
 import type {
+  Agent,
   AgentStatus,
   PermissionPresetName,
   PromptCollection,
@@ -9,7 +10,7 @@ import type {
 import type { Session } from "@zaly/agent/session"
 import type { AuthManager, Model, ModelCollection, ReasoningEffort } from "@zaly/ai"
 import type { FooterConfig } from "@zaly/config"
-import type { Plugin } from "@zaly/plugin"
+import type { Plugin } from "@zaly/plugin/host"
 import type { Simplify } from "@zaly/shared"
 import type { ThemeCollection } from "@zaly/tui/themes"
 import type { CamelCase } from "scule"
@@ -19,6 +20,7 @@ import type { CliReporter } from "./core/reporter.ts"
 export type CliEvents = {
   exit: { code: number }
   plugins: { plugins: Plugin[] }
+  agent: { agent: Agent }
 }
 
 export type CliArgs = CmdArgs<typeof mainCommand>

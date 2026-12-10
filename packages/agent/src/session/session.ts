@@ -4,6 +4,7 @@ import type {
   CustomEntry,
   MaskCheckpoint,
   PartialNode,
+  SessionAction,
   SessionEvents,
   SessionInit,
   SessionMessage,
@@ -23,7 +24,7 @@ import { uuidv7 } from "../utils/uuid.ts"
 import { JsonlStore } from "./jsonl.ts"
 import { MemoryStore } from "./memory.ts"
 
-const VERSION = 2
+const VERSION = 3
 export const BUILTIN_STATE = { settings: "session-settings" } as const
 const SETTINGS = BUILTIN_STATE.settings
 
@@ -85,6 +86,7 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
   static async load(opts: SessionOptions = {}): Promise<Session> {
     const session = await Session.create(opts)
     await session.#rebuild()
+    session.#id = session.#settings.sessionId ?? session.#id
     return session
   }
 
@@ -114,11 +116,50 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
     return ret
   }
 
+  /** Copy the selected branch into an empty session without replaying its events. */
+  async fork(target: Session, opts: { head?: string } = {}): Promise<void> {
+    const head = opts.head ?? this.head
+    if (this.#store === target.#store || (this.path && this.path === target.path))
+      throw new Error("Cannot fork a session into itself")
+
+    return target.#mutate(async () => {
+      if (target.#closed) throw new Error("Session is closed")
+      if (target.root) throw new Error("Fork target must be empty")
+      if (head === undefined) return
+
+      const nodes = await this.nodes({ head, scope: "branch" })
+      if (nodes[0]?.uuid !== head) throw new Error(`Session node not found: ${head}`)
+      const settings = nodes.find((node) => node.type === "state" && node.kind === SETTINGS)
+      const data: SessionSettings = {
+        ...(settings?.type === "state" ? settings.data : {}),
+        ...target.#opts.defaults,
+        sessionId: target.id,
+      }
+      if (data.cwd) data.cwd = normPath(data.cwd)
+      if (data.workspace) data.workspace = normPath(data.workspace)
+
+      for (const node of structuredClone(nodes.toReversed())) {
+        // oxlint-disable-next-line no-await-in-loop
+        await target.#store.write(node)
+      }
+      // Keep historical settings intact; only the fork's new head adopts destination settings.
+      await target.#store.write({
+        data,
+        kind: SETTINGS,
+        parentUuid: head,
+        ts: Date.now(),
+        type: "state",
+        uuid: uuidv7(),
+        v: VERSION,
+      })
+      await target.#rebuild()
+    })
+  }
+
   async #rebuild(): Promise<void> {
     const chain = await this.#chain()
     this.#view = chain
     this.#settings = chain.settings
-    this.#id = chain.settings.sessionId ?? this.#id
   }
 
   // ── Read ──────────────────────────────────────────────────────────────
@@ -159,17 +200,13 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
     return this.#mutate(() => this.#commit({ data: settings, kind: SETTINGS, type: "state" }, opts))
   }
 
-  /** Lazily emits `session-start` on a fresh session or `session-resume`
-   *  on a hydrated one. Called from `#commit` before the first non-marker
-   *  node lands so the start/resume marker always heads the chain. */
+  /** Start before the first non-marker node is committed. */
   async #autostart(): Promise<void> {
     if (!this.#started) await this.#start()
   }
 
-  /** Explicitly mark the session as started — writes a `session-start`
-   *  marker on a fresh session, `session-resume` on a hydrated one.
-   *  Idempotent; subsequent calls are no-ops. Optional `meta` is
-   *  applied via `update()` after the marker lands. */
+  /** Write a `session-start` marker once per loaded Session instance.
+   *  Subsequent calls only apply the supplied settings. */
   async start(settings?: SessionUpdate): Promise<string | undefined> {
     return this.#mutate(() => this.#start(settings))
   }
@@ -180,9 +217,11 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
         ? this.#commit({ data: settings, kind: SETTINGS, type: "state" })
         : this.#store.root?.uuid
     this.#started = true
-    const type = this.messages.length > 0 ? ("session-resume" as const) : ("session-start" as const)
-    await this.#commit({ type })
-    void this.emit(type)
+    let action: SessionAction = "new"
+    if (this.#view.nodes.size > 0)
+      action = this.head === this.#store.root?.uuid ? "resume" : "checkout"
+    await this.#commit({ action, type: "session-start" })
+    void this.emit("start", { action })
     await this.#commit({ data: settings ?? {}, kind: SETTINGS, type: "state" })
     return this.#store.root?.uuid
   }
@@ -208,6 +247,7 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
   async nodes(
     opts: {
       scope?: "active" | "branch" | "full"
+      head?: string
       filter?: (node: SessionNode) => boolean
       limit?: number
     } = {}
@@ -216,8 +256,10 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
     if (limit <= 0) return []
     const scope = opts.scope ?? "active"
     const ret: SessionNode[] = []
+    if (opts.head && scope !== "branch")
+      throw new Error("Head override only allowed for branch scope")
 
-    for await (const nodes of this.#findNodes(scope)) {
+    for await (const nodes of this.#findNodes(scope, opts.head)) {
       for (const node of nodes) {
         this.#migrate(node)
         if (opts.filter?.(node) ?? true) {
@@ -229,14 +271,17 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
     return ret
   }
 
-  async *#findNodes(scope: "active" | "branch" | "full"): AsyncIterable<readonly SessionNode[]> {
+  async *#findNodes(
+    scope: "active" | "branch" | "full",
+    head?: string
+  ): AsyncIterable<readonly SessionNode[]> {
     if (scope === "active") {
       yield [...this.#view.nodes.values()].toReversed().map((node) => {
         const { settings: _settings, ...raw } = node
         return raw
       })
     } else if (scope === "branch") {
-      let cursor = this.head
+      let cursor = head ?? this.head
       while (cursor) {
         // oxlint-disable-next-line no-await-in-loop
         const node = await this.#store.get(cursor)
@@ -420,9 +465,7 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
       v: VERSION,
     }
 
-    if (!this.#started && node.type !== "session-start" && node.type !== "session-resume") {
-      await this.#autostart()
-    }
+    if (!this.#started && node.type !== "session-start") await this.#autostart()
     if (this.#closed) throw new Error("Session is closed")
 
     const next: SessionSettings = {
@@ -617,6 +660,15 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
         const { version: _legacyVersion, ...data } = legacy.settings
         Object.assign(node, { data, kind: SETTINGS, type: "state" })
         Reflect.deleteProperty(node, "settings")
+      }
+    }
+    if (version < 3) {
+      const marker = node as { type: string; action?: SessionAction }
+      if (marker.type === "session-resume") {
+        marker.type = "session-start"
+        marker.action = "resume"
+      } else if (marker.type === "session-start") {
+        marker.action ??= "new"
       }
     }
     node.v = VERSION

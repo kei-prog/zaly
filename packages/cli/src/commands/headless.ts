@@ -63,36 +63,30 @@ export async function run(ctx: CliContext): Promise<void> {
   const skills = await Skills.load({ paths })
   const { agent } = await loadAgent(ctx, { heartbeatMs: undefined, session: {}, skills })
 
-  try {
-    if (!agent.model) throw new Error("No model loaded. Pass --model <provider/model>.")
+  if (!agent.model) throw new Error("No model loaded. Pass --model <provider/model>.")
 
-    const plain = new Set(["text", "txt", "plain", "plaintext"])
+  const plain = new Set(["text", "txt", "plain", "plaintext"])
 
-    let format = ctx.flags.format?.trim().toLowerCase()
-    if (["md", "markdown"].includes(format ?? "")) format = undefined
-    else if (format && plain.has(format)) format = "text"
+  let format = ctx.flags.format?.trim().toLowerCase()
+  if (["md", "markdown"].includes(format ?? "")) format = undefined
+  else if (format && plain.has(format)) format = "text"
 
-    const notif: string[] = [
-      "Running prompt in non-interactive mode, so the agent will not ask for clarifications.",
-    ]
-    if (format === "json") notif.push("Expecting a JSON object or list as the response.")
-    else if (format) notif.push(`Expecting a \`${format}\` formatted response.`)
-    agent.notify("headless", notif.join("\n"))
+  const notif: string[] = [
+    "Running prompt in non-interactive mode, so the agent will not ask for clarifications.",
+  ]
+  if (format === "json") notif.push("Expecting a JSON object or list as the response.")
+  else if (format) notif.push(`Expecting a \`${format}\` formatted response.`)
+  agent.notify("headless", notif.join("\n"))
 
-    agent.send({ content: prompt, role: "user" }, { run: false })
-    const kind = await agent.run()
-    if (kind !== "natural") {
-      throw agent.lastStop?.error ?? new Error(agent.lastStop?.reason ?? `Agent stopped: ${kind}`)
-    }
-    const reply = agent.messages.findLast((msg) => msg.role === "assistant")
-    const content = reply?.content
-    const text = justText(content ?? "").trim()
-    await renderHeadlessOutput(ctx, text)
-  } finally {
-    await ctx.mcp.close()
-    await agent.dispose()
-    await agent.session.close()
+  agent.send({ content: prompt, role: "user" }, { run: false })
+  const kind = await agent.run()
+  if (kind !== "natural") {
+    throw agent.lastStop?.error ?? new Error(agent.lastStop?.reason ?? `Agent stopped: ${kind}`)
   }
+  const reply = agent.messages.findLast((msg) => msg.role === "assistant")
+  const content = reply?.content
+  const text = justText(content ?? "").trim()
+  await renderHeadlessOutput(ctx, text)
 }
 
 async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {

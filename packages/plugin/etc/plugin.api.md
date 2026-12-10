@@ -14,6 +14,7 @@ import { AgentStopKind } from '@zaly/agent';
 import { AnyPrompt } from '@zaly/agent';
 import { AnyStyle } from '@zaly/tui';
 import { AnyTool } from '@zaly/agent';
+import { BashUsage } from '@zaly/agent';
 import { Collection } from '@zaly/shared/collection';
 import { ConfigManager } from '@zaly/config';
 import { ConfirmProps } from '@zaly/tui/services/prompt';
@@ -21,6 +22,7 @@ import { Content } from '@zaly/ai';
 import { CustomEntry } from '@zaly/agent/session';
 import { CustomTheme } from '@zaly/tui/themes';
 import { Emitter } from '@zaly/shared';
+import { FileUsage } from '@zaly/agent';
 import { InputProps } from '@zaly/tui/services/prompt';
 import { JsonObject } from '@zaly/shared/json';
 import { KeyBinding } from '@zaly/tui';
@@ -53,6 +55,7 @@ import { ResolvedConfig } from '@zaly/config';
 import { SearchProvider } from '@zaly/agent';
 import { SendMode } from '@zaly/agent';
 import { Session } from '@zaly/agent/session';
+import { SessionAction } from '@zaly/agent/session';
 import { SessionInfo } from '@zaly/agent/session';
 import { SessionListOpts } from '@zaly/agent/session';
 import { SessionNode } from '@zaly/agent/session';
@@ -77,47 +80,34 @@ export type AbortableEventType = { [K in BuiltinEventType]: (typeof events)[K] e
         abortable: true;
     } ? K : never; }[BuiltinEventType];
 
-// @public (undocumented)
+// @public
 export class AgentApi {
     constructor(plugin: Plugin);
-    // (undocumented)
     compact(): Promise<void>;
-    // (undocumented)
     get contextSize(): number;
-    // (undocumented)
     get cwd(): string;
-    // (undocumented)
     get lastStop(): AgentStop | undefined;
-    // (undocumented)
+    get loaded(): boolean;
     get messages(): readonly Message[];
-    // (undocumented)
     get model(): Model | undefined;
     set model(model: Model | undefined);
-    // (undocumented)
     notify(type: string, data: Content | Record<string, unknown>): void;
     get queued(): number;
-    // (undocumented)
     get reasoning(): ReasoningEffort;
     set reasoning(r: ReasoningEffort);
-    // (undocumented)
     send(content: Content | MessageInput | MessageInput[], opts?: {
         mode?: SendMode;
         run?: boolean;
     }): void;
     get signal(): AbortSignal | undefined;
-    // (undocumented)
     get status(): AgentStatus | undefined;
-    // (undocumented)
     stop(opts?: {
         abort?: boolean;
         reason?: string;
     }): void;
-    // (undocumented)
     get tools(): AnyTool[];
     set tools(tools: AnyTool[]);
-    // (undocumented)
-    get usage(): TokenCount;
-    // (undocumented)
+    get usage(): TokenUsage;
     waitIdle(timeout?: number): Promise<AgentStatus>;
 }
 
@@ -165,19 +155,14 @@ export type CustomWidgetType = CustomWidgets["type"];
 // @public (undocumented)
 export type Events = Emitter<PluginEvents>;
 
-// @public (undocumented)
+// @public
 export class EventsApi {
     constructor(plugin: Plugin);
     emit(name: `custom:${string}`, data?: unknown): Promise<void>;
-    // (undocumented)
     off<K extends ApiEventType>(type: K, fn: Listener<K>): this;
-    // (undocumented)
     offAny(fn: Listener<ApiEventType>): this;
-    // (undocumented)
     on<K extends ApiEventType>(type: K, fn: Listener<K>, opts?: ListenerOpts): this;
-    // (undocumented)
     onAny(fn: Listener<ApiEventType>, opts?: ListenerOpts): this;
-    // (undocumented)
     once<K extends ApiEventType>(type: K, fn: Listener<K>, opts?: ListenerOpts): this;
 }
 
@@ -205,83 +190,31 @@ export type FooterProps = {
 // @public (undocumented)
 export type Listener<T extends ApiEventType> = (event: ApiEvent<T>, ctx: PluginApi) => void | Promise<void>;
 
-// @public (undocumented)
-export function loadPlugin(path: string, host: PluginHost): Promise<PluginLoadResult>;
-
-// @public (undocumented)
+// @public
 export class ModelsApi {
     constructor(plugin: Plugin);
-    // (undocumented)
     list(opts?: ModelFilter): Promise<ModelSpec[]>;
-    // (undocumented)
     load(opts: ModelOpts): Promise<Model>;
-    // (undocumented)
     register(provider: ModelProvider): () => void;
 }
 
-// @public (undocumented)
-export class Plugin {
-    protected constructor(path: string, host: PluginHost);
-    // (undocumented)
-    get api(): PluginApi;
-    assertActive(): void;
-    assertLoaded(): void;
-    // (undocumented)
-    cleanup<T extends () => MaybePromise>(fn: T): T;
-    // (undocumented)
-    get config(): ConfigManager;
-    // (undocumented)
-    get ctx(): AgentContext;
-    // (undocumented)
-    dispose(): Promise<void>;
-    // (undocumented)
-    get exiting(): boolean;
-    // (undocumented)
-    get host(): PluginHost;
-    // (undocumented)
-    static load(path: string, host: PluginHost): Promise<PluginLoadResult>;
-    // (undocumented)
-    get logger(): Logger<LogMeta<    {}>>;
-    // (undocumented)
-    get name(): string;
-    // (undocumented)
-    get path(): string;
-    // (undocumented)
-    get running(): boolean;
-    // (undocumented)
-    get signal(): AbortSignal;
-}
-
-// @public (undocumented)
+// @public
 export class PluginApi {
     constructor(plugin: Plugin);
-    // (undocumented)
     get agent(): AgentApi;
     get config(): ResolvedConfig;
-    // (undocumented)
     get events(): EventsApi;
-    // (undocumented)
     get exiting(): boolean;
-    // (undocumented)
     get log(): Logger<LogMeta<    {}>>;
-    // (undocumented)
     get models(): ModelsApi;
     onDispose(fn: () => MaybePromise): void;
-    // (undocumented)
     get prompts(): PromptsApi;
-    // (undocumented)
     get search(): SearchApi;
-    // (undocumented)
     get session(): SessionApi;
-    // (undocumented)
     get signal(): AbortSignal;
-    // (undocumented)
     get state(): StateApi;
-    // (undocumented)
     get tasks(): TasksApi;
-    // (undocumented)
     get tools(): ToolsApi;
-    // (undocumented)
     get ui(): UiApi;
 }
 
@@ -291,82 +224,42 @@ export type PluginEvents = { [K in BuiltinEventType]: PayloadOf<(typeof events)[
 }>;
 
 // @public
-export type PluginHost = {
-    agent: Agent;
-    config: ConfigManager;
-    switchSession: (session: Session, opts?: {
-        head?: string;
-    }) => Promise<boolean>;
-    logger: Logger;
-    log: LogApi;
-    renderer?: Renderer;
-    pick: Picker["pick"];
-    notify: (msg: Reactive<string>, opts?: NotifProps) => Overlay | void;
-    input: Prompt["input"];
-    confirm: Prompt["confirm"];
-    tools: ToolCollection;
-    model: ModelCollection;
-    prompts: PromptCollection;
-    themes: ThemeCollection;
-    widgets: WidgetCollection;
-};
-
-// @public (undocumented)
-export type PluginLoadResult = {
-    ok: true;
-    plugin: Plugin;
-} | {
-    ok: false;
-    error: Error;
-    plugin: Plugin;
-};
-
-// @public (undocumented)
 export type PluginState = JsonObject;
 
-// @public (undocumented)
+// @public
 export type PluginStateScope = "user" | "project" | "session";
 
-// @public (undocumented)
+// @public
 export class PromptsApi implements Collection<AnyPrompt[], Prompt_2[], Prompt_2> {
     constructor(plugin: Plugin);
-    // (undocumented)
     get active(): string[];
     set active(prompts: string[]);
-    // (undocumented)
     list(): Prompt_2[];
-    // (undocumented)
     register(def: Prompt_2): () => void;
-    // (undocumented)
     render(prompts?: string[]): Promise<Prompt_2<string>[]>;
 }
 
-// @public (undocumented)
+// @public
 export class SearchApi {
     constructor(plugin: Plugin);
-    register(name: string, backend: SearchProvider): void;
+    register(name: string, backend: SearchProvider): () => void;
 }
 
-// @public (undocumented)
+// @public
 export class SessionApi {
     constructor(plugin: Plugin);
     addCustom(entry: CustomEntry): Promise<string>;
     checkout(head: string): Promise<boolean>;
-    // (undocumented)
     get dir(): string;
     getState(kind: string): Record<string, unknown> | undefined;
-    // (undocumented)
     get head(): string | undefined;
-    // (undocumented)
     get id(): string;
     list(opts?: SessionListOpts): Promise<SessionInfo[]>;
     new(opts?: {
         workspace?: string;
     }): Promise<boolean>;
     nodes(opts?: Parameters<Session["nodes"]>[0]): Promise<SessionNode[]>;
-    // (undocumented)
     get path(): string | undefined;
-    // (undocumented)
     setState(kind: string, data: Record<string, unknown>): Promise<string>;
     switch(target: SessionTarget): Promise<boolean>;
     get workspace(): string;
@@ -375,7 +268,7 @@ export class SessionApi {
 // @public
 export type SessionTarget = Pick<SessionInfo, "path"> & Partial<Pick<SessionInfo, "id" | "dir" | "workspace">>;
 
-// @public (undocumented)
+// @public
 export class StateApi {
     constructor(plugin: Plugin);
     get<T extends PluginState = PluginState>(opts?: {
@@ -399,51 +292,35 @@ export class TasksApi {
     list(): readonly Readonly<TaskInfo>[];
 }
 
-// @public (undocumented)
+// @public
 export class ThemesApi {
     constructor(plugin: Plugin);
-    // (undocumented)
     list(): Promise<Theme[]>;
-    // (undocumented)
     load(id: string): Promise<Theme>;
-    // (undocumented)
     register(theme: CustomTheme): () => void;
 }
 
-// @public (undocumented)
+// @public
 export class ToolsApi {
     constructor(plugin: Plugin);
-    // (undocumented)
     list(): AnyTool[];
-    // (undocumented)
     load(tools?: AnyTool[]): Promise<Tool[]>;
-    // (undocumented)
     register<Params extends TObject, Result extends ToolReturn>(def: ToolDef<Params, Result>): () => void;
 }
 
-// @public (undocumented)
+// @public
 export class UiApi {
     constructor(plugin: Plugin);
-    // (undocumented)
     bind(binding: KeyBinding): () => void;
-    // (undocumented)
     confirm(opts: string | ConfirmProps): Promise<boolean | undefined>;
-    // (undocumented)
     input(opts: string | InputProps): Promise<string | undefined>;
-    // (undocumented)
     get interactive(): boolean;
-    // (undocumented)
     notify(msg: string, opts?: NotifProps): Overlay | void;
-    // (undocumented)
     pick<T extends Option = Option>(opts: PickOpts<T>): Promise<T | undefined>;
-    // (undocumented)
     registerActions(...action: Action[]): () => void;
-    // (undocumented)
     registerWidget(widget: CustomWidget): () => void;
-    // (undocumented)
     get theme(): Theme;
     set theme(theme: Theme);
-    // (undocumented)
     get themes(): ThemesApi;
 }
 

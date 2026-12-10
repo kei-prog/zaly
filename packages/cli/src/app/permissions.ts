@@ -3,8 +3,9 @@ import type { Option } from "@zaly/tui/widgets/select"
 import type { AcpRequestPermissionParams, AcpRequestPermissionResult } from "../acp/types.ts"
 import type { App } from "./app.ts"
 
+import { prettyPath } from "@zaly/shared"
 import { cleanText } from "@zaly/shared/text"
-import { hyperlink } from "@zaly/tui/ansi"
+import { fileUrl, hyperlink } from "@zaly/tui/ansi"
 import { box } from "@zaly/tui/widgets/box"
 import { spinner } from "@zaly/tui/widgets/spinner"
 import { text } from "@zaly/tui/widgets/text"
@@ -26,11 +27,16 @@ export async function allow(req: PermissionRequest, app: App): Promise<boolean> 
   }
 
   const title = cleanText(req.ask)
+  const reqPath = cleanText(req.access.path)
   const details = () =>
     box(
       { flexDirection: "row", gap: 1, padding: [1, 1], width: "fill" },
       spinner({ color: "warn", frames: "circle" }),
-      text((ctx) => ctx.style.mdLink(hyperlink(req.access.path, req.access.path))),
+      text((ctx) =>
+        req.access.kind === "network"
+          ? ctx.style.accent(reqPath)
+          : ctx.style.mdLink(hyperlink(fileUrl(reqPath), prettyPath(reqPath)))
+      ),
       ...(req.desc ? [text(cleanText(req.desc), { style: "muted" })] : [])
     )
 

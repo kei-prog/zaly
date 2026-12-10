@@ -521,7 +521,7 @@ rl.on("line", (line) => {
 
 test("CliContext respects config.agent default and allows --agent local override", async () => {
   const ctxDefault = new CliContext({})
-  cleanups.push(() => ctxDefault.stop())
+  cleanups.push(() => ctxDefault.cleanup())
   await ctxDefault.loadConfig()
   // Inject a config-level default agent without touching user's real config file
   const prev = ctxDefault.config.$.agent
@@ -534,27 +534,27 @@ test("CliContext respects config.agent default and allows --agent local override
   }
 
   const ctxLocal = new CliContext({ agent: "local" })
-  cleanups.push(() => ctxLocal.stop())
+  cleanups.push(() => ctxLocal.cleanup())
   await ctxLocal.loadConfig()
   ctxLocal.config.$.agent = "agy"
   expect(ctxLocal.isAcp).toBe(false)
   expect(ctxLocal.effectiveAgent).toBeUndefined()
 
   const ctxLocalFlag = new CliContext({ local: true })
-  cleanups.push(() => ctxLocalFlag.stop())
+  cleanups.push(() => ctxLocalFlag.cleanup())
   await ctxLocalFlag.loadConfig()
   ctxLocalFlag.config.$.agent = "agy"
   expect(ctxLocalFlag.isAcp).toBe(false)
   expect(ctxLocalFlag.effectiveAgent).toBeUndefined()
 
   const ctxToolsOff = new CliContext({ agentTools: false })
-  cleanups.push(() => ctxToolsOff.stop())
+  cleanups.push(() => ctxToolsOff.cleanup())
   await ctxToolsOff.loadConfig()
   ctxToolsOff.config.$.agentTools = true
   expect(ctxToolsOff.effectiveAgentTools).toEqual([])
 
   const ctxToolsOn = new CliContext({ agentTools: true })
-  cleanups.push(() => ctxToolsOn.stop())
+  cleanups.push(() => ctxToolsOn.cleanup())
   await ctxToolsOn.loadConfig()
   ctxToolsOn.config.$.agentTools = false
   expect(ctxToolsOn.effectiveAgentTools).toEqual(["grep", "find", "fetch"])

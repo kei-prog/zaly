@@ -5,7 +5,7 @@ import type { PlanEntry } from "../../types.ts"
 import type { App } from "../app.ts"
 import type { ThreadSummaryMode, ThreadSummarySnapshot } from "../thread-summary.ts"
 
-import { stringWidth, truncateAnsi } from "@zaly/shared/ansi"
+import { stringWidth, truncateAnsi, wrapAnsi } from "@zaly/shared/ansi"
 import { effect, memo, signal, untrack } from "@zaly/tui"
 import { box } from "@zaly/tui/widgets/box"
 import { divider } from "@zaly/tui/widgets/divider"
@@ -25,20 +25,31 @@ const MIN_EXPANDED_ROWS = 10
 const MIN_UI_RESERVE_ROWS = 6
 const EXPANDED_CHROME_ROWS = 6
 const MIN_AUTO_EXPANDED_HEIGHT = EXPANDED_CHROME_ROWS + 4
-const MAX_COMPACT_WIDTH = 52
-const MAX_EXPANDED_WIDTH = 58
+const MIN_COMPACT_WIDTH = 24
+const MAX_COMPACT_WIDTH = 84
+const COMPACT_WIDTH_RATIO = 0.56
+const MIN_EXPANDED_WIDTH = 30
+const PREFERRED_MIN_EXPANDED_WIDTH = 62
+const MAX_EXPANDED_WIDTH = 96
+const EXPANDED_WIDTH_RATIO = 0.62
+const MAX_ITEM_WRAP_LINES = 2
 const HUD_Z_INDEX = 40
 
-/** Compute compact pill max display width so it never crowds the left stream text. */
+/** Compute compact pill max display width so it stays readable without crowding the left stream. */
 export function computeCompactHudWidth(cols: number): number {
   const safeCols = cols > 0 ? cols : 80
-  return Math.max(24, Math.min(MAX_COMPACT_WIDTH, Math.floor(safeCols * 0.46)))
+  return Math.max(
+    MIN_COMPACT_WIDTH,
+    Math.min(MAX_COMPACT_WIDTH, safeCols - 4, Math.floor(safeCols * COMPACT_WIDTH_RATIO))
+  )
 }
 
-/** Compute expanded card width with safe left/right margins for the current terminal width. */
+/** Compute expanded card width scaling with terminal width while keeping left-side context visible. */
 export function computeExpandedHudWidth(cols: number): number {
   const safeCols = cols > 0 ? cols : 80
-  return Math.max(30, Math.min(MAX_EXPANDED_WIDTH, safeCols - 4))
+  const maxSafe = Math.max(MIN_EXPANDED_WIDTH, safeCols - 4)
+  const target = Math.max(PREFERRED_MIN_EXPANDED_WIDTH, Math.floor(safeCols * EXPANDED_WIDTH_RATIO))
+  return Math.min(MAX_EXPANDED_WIDTH, maxSafe, target)
 }
 
 function formatPlanIcon(status: PlanEntry["status"], style: StyleBuilder): string {
@@ -66,6 +77,82 @@ function fitWide(s: string, maxWidth: number): string {
   const out = truncateAnsi(s, maxWidth)
   if (stringWidth(out) <= maxWidth) return out
   return maxWidth > 1 ? truncateAnsi(s, maxWidth - 1) : ""
+}
+
+function wrapBodyText(body: string, width: number, maxLines: number): string[] {
+  const safeWidth = Math.max(4, width)
+  const clean = body.replace(/\s+/g, " ").trim()
+  if (!clean) return [""]
+  if (maxLines <= 1 || stringWidth(clean) <= safeWidth) {
+    return [fitWide(clean, safeWidth)]
+  }
+
+  const wrapped = wrapAnsi(clean, safeWidth, { mode: "word" }).split("\n")
+  if (wrapped.length <= maxLines) {
+    const out: string[] = []
+    for (let i = 0; i < wrapped.length; i++) {
+      const piece = i === 0 ? wrapped[i]!.trimEnd() : wrapped[i]!.trim()
+      if (i > 0 && !piece) continue
+      out.push(fitWide(piece, safeWidth))
+    }
+    return out.length > 0 ? out : [fitWide(clean, safeWidth)]
+  }
+
+  // Keep the first (maxLines - 1) wrapped lines and fit the entire remainder
+  // from the original string onto the final line so CJK hard-wrap boundaries
+  // never receive spurious spaces.
+  const out: string[] = []
+  let rest = clean
+  for (let i = 0; i < maxLines - 1; i++) {
+    const rawLine = wrapped[i]!
+    const trimmed = rawLine.trim()
+    if (rest.startsWith(rawLine)) {
+      rest = rest.slice(rawLine.length).trimStart()
+    } else if (trimmed && rest.startsWith(trimmed)) {
+      rest = rest.slice(trimmed.length).trimStart()
+    } else {
+      rest = wrapped
+        .slice(i + 1)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .join(" ")
+      out.push(fitWide(i === 0 ? rawLine.trimEnd() : trimmed, safeWidth))
+      break
+    }
+    out.push(fitWide(i === 0 ? rawLine.trimEnd() : trimmed, safeWidth))
+  }
+  if (rest) {
+    out.push(fitWide(rest, safeWidth))
+  }
+  return out
+}
+
+type ExpandedRow =
+  | {
+      kind: "literal"
+      text: string
+    }
+  | {
+      body: string
+      formatBody?: (line: string) => string
+      kind: "item"
+      maxLines: number
+      prefix: string
+      priority: number
+    }
+
+function formatPrefixedLines(
+  row: Extract<ExpandedRow, { kind: "item" }>,
+  innerWidth: number
+): string[] {
+  const prefixWidth = stringWidth(row.prefix)
+  const bodyWidth = Math.max(8, innerWidth - prefixWidth)
+  const wrapped = wrapBodyText(row.body, bodyWidth, row.maxLines)
+  const contPrefix = " ".repeat(prefixWidth)
+  return wrapped.map((line, idx) => {
+    const styled = row.formatBody ? row.formatBody(line) : line
+    return fitWide(`${idx === 0 ? row.prefix : contPrefix}${styled}`, innerWidth)
+  })
 }
 
 function buildCompactLine(
@@ -100,28 +187,36 @@ function buildCompactLine(
   return `${fixedPrefix}${fitWide(detail, available)}${suffix}`
 }
 
-function buildExpandedLines(
+export function buildExpandedLines(
   snapshot: ThreadSummarySnapshot,
   style: StyleBuilder,
   innerWidth: number,
   maxBodyRows: number
 ): string[] {
-  const lines: string[] = []
-  const fit = (s: string) => fitWide(s, Math.max(10, innerWidth))
+  const safeInnerWidth = Math.max(10, innerWidth)
+  const fit = (s: string) => fitWide(s, safeInnerWidth)
+  const rows: ExpandedRow[] = []
 
   // 1. Goal line
-  lines.push(fit(`${style.dim("目的")} ${style.bold(snapshot.goal)}`))
+  rows.push({
+    body: snapshot.goal,
+    formatBody: (line) => style.bold(line),
+    kind: "item",
+    maxLines: 1,
+    prefix: `${style.dim("目的")} `,
+    priority: 2,
+  })
 
   // Budget remaining rows cleanly across steps, highlights, links, and nextAction.
   const reservedTail = 1 + (snapshot.links.length > 0 ? 1 : 0) // nextAction + optional links
-  let remaining = Math.max(0, maxBodyRows - lines.length - reservedTail)
+  let remaining = Math.max(0, maxBodyRows - rows.length - reservedTail)
 
   // 2. Plan checklist (when available)
   if (snapshot.steps.length > 0 && remaining >= 2) {
     const progress = snapshot.stepsProgress
       ? ` (${snapshot.stepsProgress.done}/${snapshot.stepsProgress.total})`
       : ""
-    lines.push(fit(style.muted(`進行${progress}`)))
+    rows.push({ kind: "literal", text: fit(style.muted(`進行${progress}`)) })
     remaining -= 1
 
     const maxSteps = Math.min(snapshot.steps.length, Math.max(1, Math.min(5, remaining)))
@@ -138,12 +233,22 @@ function buildExpandedLines(
     }
     for (const step of visibleSteps) {
       const icon = formatPlanIcon(step.status, style)
-      const label = step.status === "completed" ? style.dim(step.content) : step.content
-      lines.push(fit(`  ${icon} ${label}`))
+      const isActive = step.status === "in_progress" || step.status === "failed"
+      rows.push({
+        body: step.content,
+        formatBody: step.status === "completed" ? (line) => style.dim(line) : undefined,
+        kind: "item",
+        maxLines: 1,
+        prefix: `  ${icon} `,
+        priority: isActive ? 3 : 5,
+      })
       remaining -= 1
     }
     if (snapshot.steps.length > visibleSteps.length && remaining > 0) {
-      lines.push(fit(style.dim(`  … 他 ${snapshot.steps.length - visibleSteps.length} 件`)))
+      rows.push({
+        kind: "literal",
+        text: fit(style.dim(`  … 他 ${snapshot.steps.length - visibleSteps.length} 件`)),
+      })
       remaining -= 1
     }
   }
@@ -154,25 +259,69 @@ function buildExpandedLines(
     if (snapshot.stats.turns > 0) statParts.push(`${snapshot.stats.turns}T`)
     if (snapshot.stats.edits > 0) statParts.push(`${snapshot.stats.edits} edits`)
     const statSuffix = statParts.length > 0 ? ` (${statParts.join(" · ")})` : ""
-    lines.push(fit(style.muted(`要点・変更${statSuffix}`)))
+    rows.push({ kind: "literal", text: fit(style.muted(`要点・変更${statSuffix}`)) })
     remaining -= 1
 
     const maxHighlights = Math.min(snapshot.highlights.length, Math.max(1, remaining))
     for (let i = 0; i < maxHighlights; i++) {
-      lines.push(fit(`  ${style.dim("•")} ${snapshot.highlights[i]!}`))
+      rows.push({
+        body: snapshot.highlights[i]!,
+        kind: "item",
+        maxLines: 1,
+        prefix: `  ${style.dim("•")} `,
+        priority: 4,
+      })
       remaining -= 1
     }
   }
 
   // 4. Related links / PRs
   if (snapshot.links.length > 0) {
-    lines.push(fit(`${style.dim("関連")} ${style.info(snapshot.links.join(" · "))}`))
+    rows.push({
+      body: snapshot.links.join(" · "),
+      formatBody: (line) => style.info(line),
+      kind: "item",
+      maxLines: 1,
+      prefix: `${style.dim("関連")} `,
+      priority: 6,
+    })
   }
 
   // 5. Next action / remaining work
   const nextStyle = style.add(snapshot.badge.color)
-  lines.push(fit(`${style.dim("残り")} ${nextStyle(snapshot.nextAction)}`))
+  rows.push({
+    body: snapshot.nextAction,
+    formatBody: (line) => nextStyle(line),
+    kind: "item",
+    maxLines: 1,
+    prefix: `${style.dim("残り")} `,
+    priority: 1,
+  })
 
+  // Spend surplus vertical budget on wrapping overflowing items (up to 2 lines each)
+  // in priority order so long Japanese labels stay readable without exceeding maxBodyRows.
+  let extraRows = Math.max(0, maxBodyRows - rows.length)
+  if (extraRows > 0) {
+    const wrappable = rows
+      .filter((row): row is Extract<ExpandedRow, { kind: "item" }> => row.kind === "item")
+      .toSorted((a, b) => a.priority - b.priority)
+    for (const row of wrappable) {
+      if (extraRows <= 0) break
+      const bodyWidth = Math.max(8, safeInnerWidth - stringWidth(row.prefix))
+      if (stringWidth(row.body.replace(/\s+/g, " ").trim()) <= bodyWidth) continue
+      row.maxLines = MAX_ITEM_WRAP_LINES
+      extraRows -= 1
+    }
+  }
+
+  const lines: string[] = []
+  for (const row of rows) {
+    if (row.kind === "literal") {
+      lines.push(row.text)
+    } else {
+      lines.push(...formatPrefixedLines(row, safeInnerWidth))
+    }
+  }
   return lines
 }
 
@@ -428,14 +577,17 @@ export class ThreadSummaryController {
           )
         ),
         divider({ style: "border" }),
-        text(({ style }) => {
-          const cols = this.#cols.get()
-          const rows = this.#rows.get()
-          const cardWidth = computeExpandedHudWidth(cols)
-          const innerWidth = Math.max(16, cardWidth - 4) // 2 border + 2 horizontal padding
-          const maxBodyRows = Math.max(2, rows - uiReserve() - EXPANDED_CHROME_ROWS)
-          return buildExpandedLines(snap(), style, innerWidth, maxBodyRows).join("\n")
-        }),
+        text(
+          ({ style }) => {
+            const cols = this.#cols.get()
+            const rows = this.#rows.get()
+            const cardWidth = computeExpandedHudWidth(cols)
+            const innerWidth = Math.max(16, cardWidth - 4) // 2 border + 2 horizontal padding
+            const maxBodyRows = Math.max(2, rows - uiReserve() - EXPANDED_CHROME_ROWS)
+            return buildExpandedLines(snap(), style, innerWidth, maxBodyRows).join("\n")
+          },
+          { wrap: "none" }
+        ),
         divider({ style: "border" }),
         text(
           ({ style }) => {

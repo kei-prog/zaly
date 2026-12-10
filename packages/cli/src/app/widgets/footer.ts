@@ -139,14 +139,18 @@ const builtin = {
     widget: (props) =>
       text((ctx) => {
         const brand = ctx.style.primary.bold("zaly")
-        if (!props.agentName) return brand
-        const tools =
-          (props.agentTools?.length ?? 0) > 0 ? ctx.style.success("+tools") : ""
+        const btwBranches = (props as AppState).btwBranches
+        const btw =
+          btwBranches && btwBranches.count > 0
+            ? ` ${ctx.style.info(`btw:${btwBranches.count}${btwBranches.running > 0 ? "…" : ""}`)}`
+            : ""
+        if (!props.agentName) return `${brand}${btw}`
+        const tools = (props.agentTools?.length ?? 0) > 0 ? ctx.style.success("+tools") : ""
         const mode =
           props.agentMode && props.agentMode !== "default"
             ? ` ${ctx.style.muted(`(${props.agentMode})`)}`
             : ""
-        return `${brand}${ctx.style.dim("/")}${ctx.style.accent.bold(props.agentName)}${tools}${mode}`
+        return `${brand}${ctx.style.dim("/")}${ctx.style.accent.bold(props.agentName)}${tools}${mode}${btw}`
       }),
   },
 } as const satisfies Record<string, FooterWidget>

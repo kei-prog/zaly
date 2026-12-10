@@ -42,6 +42,8 @@ export type AppState = {
   agentName?: string
   /** Zaly tools currently bridged to the active ACP agent (empty/undefined in pure standard mode). */
   agentTools?: readonly string[]
+  /** Open multi-turn side branches (`/btw`), omitted when none exist. */
+  btwBranches?: { count: number; running: number }
   footer: FooterConfig
   cwd: string
   gitBranch?: string

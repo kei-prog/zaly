@@ -7,6 +7,8 @@ import type {
   AcpInitializeResult,
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
+  AcpSessionForkParams,
+  AcpSessionForkResult,
   AcpSessionListParams,
   AcpSessionListResult,
   AcpSessionLoadParams,
@@ -318,6 +320,10 @@ export class AcpClient extends Emitter<AcpClientEvents> {
 
   loadSession(params: AcpSessionLoadParams): Promise<AcpSessionLoadResult> {
     return this.request<AcpSessionLoadResult>("session/load", params)
+  }
+
+  forkSession(params: AcpSessionForkParams): Promise<AcpSessionForkResult> {
+    return this.request<AcpSessionForkResult>("session/fork", params)
   }
 
   listSessions(params: AcpSessionListParams = {}): Promise<AcpSessionListResult> {

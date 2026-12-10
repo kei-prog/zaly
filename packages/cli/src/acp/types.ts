@@ -153,6 +153,17 @@ export type AcpSessionLoadParams = {
 
 export type AcpSessionLoadResult = AcpSessionState
 
+export type AcpSessionForkParams = {
+  _meta?: Record<string, unknown>
+  cwd: string
+  mcpServers: AcpHttpMcpServer[]
+  sessionId: string
+}
+
+export type AcpSessionForkResult = AcpSessionState & {
+  sessionId: string
+}
+
 export type AcpSessionSummary = {
   cwd?: string
   sessionId: string

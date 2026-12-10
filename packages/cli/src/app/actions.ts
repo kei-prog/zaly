@@ -956,6 +956,49 @@ export function appActions({ app }: { app: App }) {
         })
       },
     }),
+    "session.btw": {
+      cmd: "btw",
+      desc: "Open or continue a multi-turn side branch from the current conversation (--new, --list, --close).",
+      fn: async ({ rawArgs, source }) => {
+        if (!app.ready) {
+          app.notify("Wait until the session finishes loading before opening a side branch.", {
+            level: "info",
+          })
+          return
+        }
+        const btw = app.btw
+        if (!btw) return
+        if (source === "key") {
+          await btw.toggle()
+          return
+        }
+        const { parseBtwCommandArgs } = await import("./btw.ts")
+        const parsed = parseBtwCommandArgs(rawArgs)
+        switch (parsed.mode) {
+          case "list": {
+            await btw.pickBranch()
+            return
+          }
+          case "close": {
+            if (btw.branches.length === 0) {
+              app.notify("No side branches are open.", { level: "info" })
+              return
+            }
+            await btw.closeBranch()
+            return
+          }
+          case "new": {
+            await btw.newBranch(parsed.prompt)
+            return
+          }
+          case "open": {
+            await btw.open({ initialPrompt: parsed.prompt })
+            return
+          }
+        }
+      },
+      keys: ["alt-b"],
+    },
     "session.new": {
       cmd: "new",
       desc: "Start a new session in the current workspace.",

@@ -229,6 +229,7 @@ export function mainCommand(cli = new Cli()) {
     subCommands: {
       mcp: () => import("./commands/mcp.ts").then((m) => m.mcpCommand(cli)),
       models: () => import("./commands/models.ts").then((m) => m.modelsCommand(cli)),
+      reopen: () => import("./commands/reopen.ts").then((m) => m.reopenCommand(cli)),
     },
 
     // Citty fires `run` AFTER a subcommand returns, so guard against the

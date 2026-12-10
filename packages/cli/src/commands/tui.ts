@@ -1,6 +1,7 @@
 import type { CliContext } from "../core/ctx.ts"
 
 import { App } from "../app/app.ts"
+import { captureClosedSession, recordClosedSession } from "../core/closed-sessions.ts"
 import { captureResumeHint, formatResumeHint } from "../core/resume-hint.ts"
 
 /** Default handler when no subcommand is given — launches the
@@ -11,6 +12,8 @@ export async function run(ctx: CliContext): Promise<void> {
   try {
     await App.run(ctx)
   } finally {
+    const closed = captureClosedSession(ctx)
+    if (closed) recordClosedSession(closed)
     const hint = captureResumeHint(ctx)
     if (hint) {
       ctx.onAfterCleanup(() => {

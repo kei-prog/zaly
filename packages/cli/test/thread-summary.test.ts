@@ -176,7 +176,10 @@ describe("parseAcpPlanEntries & acpAgentState plan sync", () => {
 
 describe("buildThreadSummary", () => {
   test("resolves env mode and cleans markdown noise", () => {
-    expect(resolveInitialSummaryMode({})).toBe("compact")
+    expect(resolveInitialSummaryMode({})).toBe("expanded")
+    expect(resolveInitialSummaryMode({ ZALY_SUMMARY: "compact" })).toBe("compact")
+    expect(resolveInitialSummaryMode({ ZALY_SUMMARY: "min" })).toBe("compact")
+    expect(resolveInitialSummaryMode({ ZALY_SUMMARY: "collapsed" })).toBe("compact")
     expect(resolveInitialSummaryMode({ ZALY_SUMMARY: "off" })).toBe("hidden")
     expect(resolveInitialSummaryMode({ ZALY_SUMMARY: "0" })).toBe("hidden")
     expect(resolveInitialSummaryMode({ ZALY_SUMMARY: "expanded" })).toBe("expanded")
@@ -185,7 +188,7 @@ describe("buildThreadSummary", () => {
     ).toBe("結論: PR #14051 を反映")
   })
 
-  test("returns idle snapshot for empty session", () => {
+  test("returns idle snapshot for empty session and initial bootstrap loading", () => {
     const snap = buildThreadSummary({
       cwd: "/Users/test/project",
       loading: false,
@@ -195,6 +198,14 @@ describe("buildThreadSummary", () => {
     expect(snap.badge.label).toBe("待機")
     expect(snap.nextAction).toBe("指示待ち")
     expect(snap.stats).toEqual({ activeTasks: 0, edits: 0, tools: 0, turns: 0 })
+
+    const booting = buildThreadSummary({
+      cwd: "/Users/test/project",
+      loading: true,
+      status: "loading",
+    })
+    expect(booting.phase).toBe("idle")
+    expect(booting.badge.label).toBe("待機")
   })
 
   test("summarizes completed multi-turn thread with PRs, Addness links, edits, and plan steps", () => {
@@ -436,7 +447,7 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
       },
     } as unknown as App
 
-    const hud = new ThreadSummaryController(app, "compact")
+    const hud = new ThreadSummaryController(app, resolveInitialSummaryMode({}))
     holder.hud = hud
     cleanups.push(() => hud.dispose())
 
@@ -462,14 +473,28 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     }
   }
 
-  test("stays hidden when idle, paints top-right compact pill on row 1, and toggles expanded card via Alt-s without stealing composer focus", async () => {
+  test("stays hidden when idle, opens expanded card by default on row 1, and toggles compact pill via Alt-s without stealing composer focus", async () => {
     const { agent, app, composerInput, hud, renderer, state, stdin, stdout, stopped, yanked } =
       await createHarness(100, 24)
 
-    // Hidden while session is empty/idle
+    // Defaults to expanded mode, staying hidden while session is empty/idle
+    expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(0)
 
-    // Complete a turn with plan steps
+    // Pressing Alt-s while idle force-opens the expanded card, and pressing again dismisses it
+    stdin.send("\x1bs")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(hud.mode).toBe("expanded")
+    expect(renderer.overlay.active).toHaveLength(1)
+
+    stdin.send("\x1bs")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(hud.mode).toBe("expanded")
+    expect(renderer.overlay.active).toHaveLength(0)
+
+    // Complete a turn with plan steps -> expanded card appears automatically at top-right row 1
     state.plan = [
       { content: "実測データを確認", status: "completed" },
       { content: "右上HUDを追加", status: "in_progress" },
@@ -486,27 +511,12 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     stdout.chunks.length = 0
     await renderer.render()
 
-    // Compact pill appears at top-right row 1
-    expect(renderer.overlay.active).toHaveLength(1)
-    const compactState = renderer.overlay.state[0]!
-    expect(compactState.y).toBe(1)
-    expect(compactState.height).toBe(1)
-    expect(compactState.x + compactState.width - 1).toBe(99) // x = -1 -> right edge col 99
-    expect(compactState.width).toBeLessThanOrEqual(computeCompactHudWidth(100))
-    const compactOut = stripAnsi(stdout.chunks.join(""))
-    expect(compactOut).toContain("進行中 1/2")
-    expect(compactOut).toContain("Alt-s")
-
-    // Alt-s (\x1bs) expands top-right card while keeping focus on composerInput
-    stdout.chunks.length = 0
-    stdin.send("\x1bs")
-    await new Promise((r) => setTimeout(r, 20))
-    await renderer.render()
-
     expect(hud.mode).toBe("expanded")
     expect(renderer.input.focused).toBe(composerInput)
+    expect(renderer.overlay.active).toHaveLength(1)
     const expandedState = renderer.overlay.state[0]!
     expect(expandedState.y).toBe(1)
+    expect(expandedState.x + expandedState.width - 1).toBe(99) // x = -1 -> right edge col 99
     expect(expandedState.width).toBe(computeExpandedHudWidth(100))
     expect(expandedState.height).toBeGreaterThan(5)
     const expandedOut = stripAnsi(stdout.chunks.join(""))
@@ -523,14 +533,31 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(stopped).toHaveBeenCalledTimes(1)
     expect(hud.mode).toBe("expanded")
 
-    // Alt-s again collapses back to compact pill
+    // Alt-s (\x1bs) collapses to top-right compact pill while keeping focus on composerInput
+    stdout.chunks.length = 0
     stdin.send("\x1bs")
     await new Promise((r) => setTimeout(r, 20))
     await renderer.render()
-    expect(hud.mode).toBe("compact")
-    expect(renderer.overlay.state[0]!.height).toBe(1)
 
-    // /summary commands: copy, off, on
+    expect(hud.mode).toBe("compact")
+    expect(renderer.input.focused).toBe(composerInput)
+    const compactState = renderer.overlay.state[0]!
+    expect(compactState.y).toBe(1)
+    expect(compactState.height).toBe(1)
+    expect(compactState.x + compactState.width - 1).toBe(99)
+    expect(compactState.width).toBeLessThanOrEqual(computeCompactHudWidth(100))
+    const compactOut = stripAnsi(stdout.chunks.join(""))
+    expect(compactOut).toContain("進行中 1/2")
+    expect(compactOut).toContain("Alt-s")
+
+    // Alt-s again expands back to expanded card
+    stdin.send("\x1bs")
+    await new Promise((r) => setTimeout(r, 20))
+    await renderer.render()
+    expect(hud.mode).toBe("expanded")
+    expect(renderer.overlay.state[0]!.height).toBeGreaterThan(5)
+
+    // /summary commands: copy, compact, off, on
     renderer.actions.dispatch("app.summary", {
       args: { _: ["copy"], mode: "copy" } as never,
       source: "programmatic",
@@ -539,6 +566,14 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(yanked).toHaveLength(1)
     expect(yanked[0]!.label).toBe("thread summary")
     expect(yanked[0]!.text).toContain("Zalyの右上に会話サマリーを追加したい")
+
+    renderer.actions.dispatch("app.summary", {
+      args: { _: ["compact"], mode: "compact" } as never,
+      source: "programmatic",
+    })
+    await renderer.render()
+    expect(hud.mode).toBe("compact")
+    expect(renderer.overlay.state[0]!.height).toBe(1)
 
     renderer.actions.dispatch("app.summary", {
       args: { _: ["off"], mode: "off" } as never,
@@ -553,8 +588,9 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
       source: "programmatic",
     })
     await renderer.render()
-    expect(hud.mode).toBe("compact")
+    expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
+    expect(renderer.overlay.state[0]!.height).toBeGreaterThan(5)
 
     // Streaming token deltas do not spam summary rebuilds; flush() updates once at step-end
     const spy = vi.spyOn(hud, "snapshot")
@@ -571,7 +607,7 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(spy.mock.calls.length).toBeGreaterThan(callsAfterFirst)
   })
 
-  test("auto-hides compact pill on narrow terminals, yields to interactive modals without breaking their Esc close, and toggles on mouse click", async () => {
+  test("auto-hides expanded card on narrow terminals, yields to interactive modals without breaking their Esc close, and toggles on mouse click", async () => {
     const { app, composerInput, hud, renderer, stdin, stdout } = await createHarness(100, 24)
 
     for (const entry of messageWidgets(
@@ -584,9 +620,11 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
       for (const make of entry.widgets) renderer.stream.append(make)
     }
     await renderer.render()
+    expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
+    expect(renderer.overlay.state[0]!.height).toBeGreaterThan(5)
 
-    // 1. Narrow terminal hides compact pill automatically, but Alt-s still opens expanded card
+    // 1. Narrow terminal hides default expanded card automatically, but Alt-s still opens/dismisses it
     stdout.resize(56, 20)
     await renderer.render()
     expect(renderer.overlay.active).toHaveLength(0)
@@ -597,10 +635,16 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
 
-    // Restore wide width and collapse
-    stdout.resize(100, 24)
-    hud.setMode("compact")
+    stdin.send("\x1bs")
+    await new Promise((r) => setTimeout(r, 20))
     await renderer.render()
+    expect(hud.mode).toBe("expanded")
+    expect(renderer.overlay.active).toHaveLength(0)
+
+    // Restoring wide width brings the default expanded card back automatically
+    stdout.resize(100, 24)
+    await renderer.render()
+    expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
 
     // 2. Yields when copy-hints modal takes focus, and its Esc still works properly
@@ -628,9 +672,9 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     await renderer.render()
     expect(renderer.overlay.active).toEqual([hud.node])
 
-    // 4. Left-click inside HUD bounds toggles compact <-> expanded
-    const boxState = renderer.overlay.state.find((s) => s.node === hud.node)!
-    expect(boxState).toBeDefined()
+    // 4. Left-click inside HUD bounds toggles expanded <-> compact
+    const expandedBox = renderer.overlay.state.find((s) => s.node === hud.node)!
+    expect(expandedBox).toBeDefined()
     renderer.input.dispatch({
       alt: false,
       button: "left",
@@ -639,8 +683,24 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
       meta: false,
       shift: false,
       type: "mouse",
-      x: boxState.x + 1,
-      y: boxState.y,
+      x: expandedBox.x + 1,
+      y: expandedBox.y,
+    })
+    await renderer.render()
+    expect(hud.mode).toBe("compact")
+
+    const compactBox = renderer.overlay.state.find((s) => s.node === hud.node)!
+    expect(compactBox).toBeDefined()
+    renderer.input.dispatch({
+      alt: false,
+      button: "left",
+      ctrl: false,
+      kind: "down",
+      meta: false,
+      shift: false,
+      type: "mouse",
+      x: compactBox.x + 1,
+      y: compactBox.y,
     })
     await renderer.render()
     expect(hud.mode).toBe("expanded")

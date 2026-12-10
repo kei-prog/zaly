@@ -1,0 +1,538 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+
+const packages = ["shared", "ai", "tui", "config", "plugin", "agent"]
+for (const pkg of packages) await import(`@zaly/${pkg}`)
+
+const { loadCatalog, reasoningLevels, resolveReasoning } = await import("@zaly/ai")
+const catalog = await loadCatalog()
+assert(Object.keys(catalog.$).length > 0, "Catalog asset is empty")
+assert(
+  catalog.provider("anthropic")?.models?.some((model) => model.reasoning_options?.length),
+  "Reasoning metadata is missing from the packed catalog"
+)
+const reasoningModel = {
+  id: "packed-test",
+  reasoning: true,
+  reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+}
+assert.deepEqual(reasoningLevels(reasoningModel), ["low", "medium", "high"])
+assert.equal(resolveReasoning(reasoningModel, "off"), "low")
+
+const { WidgetCollection } = await import("@zaly/plugin/widgets")
+const { loadTheme, themeRegistry, ThemeCollection } = await import("@zaly/tui/themes")
+for (const id of themeRegistry.keys()) {
+  const theme = await loadTheme(id)
+  assert.equal(theme.id, id, `Packed theme failed to load: ${id}`)
+}
+
+const profile = join(process.cwd(), "test-profile")
+for (const key of ["CONFIG", "STATE", "CACHE", "DATA", "LOG", "TMP"]) {
+  process.env[`ZALY_${key}`] = join(profile, key.toLowerCase())
+  mkdirSync(process.env[`ZALY_${key}`], { recursive: true })
+}
+mkdirSync(join(process.cwd(), ".zaly"), { recursive: true })
+writeFileSync(
+  join(profile, "config/config.json"),
+  JSON.stringify({
+    bash: { env: { ZALY_TEST_KEY: "$ZALY_TEST_KEY" } },
+    keymap: { test: "A" },
+    ui: { shiki: "auto" },
+  })
+)
+writeFileSync(
+  join(profile, "config/models.json"),
+  JSON.stringify({ local: { models: [{ id: "test", input: ["text"] }] } })
+)
+writeFileSync(join(profile, "state/state.json"), JSON.stringify({ lastModel: "local/test" }))
+const { dotenv } = await import("@zaly/shared/paths")
+writeFileSync(join(profile, "config/.env"), "ZALY_TEST_KEY=packed-env\n")
+const loadedEnv = await dotenv(join(profile, "config"), { apply: true })
+assert.equal(loadedEnv.ZALY_TEST_KEY, "packed-env")
+const { loadConfig } = await import("@zaly/config")
+const { Logger } = await import("@zaly/shared/logger")
+const config = await loadConfig({ cwd: process.cwd(), logger: new Logger() })
+assert.equal(config.$.keymap.test, "shift-a", "Packed config did not normalize keymaps")
+assert.equal(config.$.ui.shiki, "auto")
+assert.equal(config.$.bash.env.ZALY_TEST_KEY, "packed-env")
+assert.equal(config.models.$.local.models[0].id, "test", "Packed model validation failed")
+assert.equal(config.state.$.lastModel, "local/test", "Packed state validation failed")
+
+const { toolRegistry } = await import("@zaly/agent")
+const fetchTool = await toolRegistry.load("fetch")
+const webpage = `<html><head><title>Packed fetch</title></head><body><main><h1>Documentation</h1><a href="https://example.com/guide">Guide</a><table><tr><th>A</th></tr><tr><td>B</td></tr></table></main></body></html>`
+const server = createServer((_req, res) => {
+  res.writeHead(200, { "Content-Type": "text/html" })
+  res.end(webpage)
+})
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+const { runTool } = await import("@zaly/ai")
+const { BUILTIN_STATE, Session } = await import("@zaly/agent/session")
+const timelinePath = join(mkdtempSync(join(profile, "custom-entry-")), "session.jsonl")
+const timeline = await Session.load({ path: timelinePath })
+await timeline.start({ modelId: "packed/search-model" })
+const stateId = await timeline.setState("packed-state", { count: 42 })
+await timeline.add({ role: "user", content: "before custom data" })
+const customId = await timeline.addCustom({
+  kind: "packed-report",
+  data: { passed: 42, labels: ["node", "bun"] },
+})
+assert.equal(timeline.head, customId)
+assert.equal(timeline.messages.length, 1, "Custom node entered model context")
+await timeline.close()
+const restoredTimeline = await Session.load({ path: timelinePath })
+try {
+  assert.equal(restoredTimeline.head, customId)
+  assert.equal(restoredTimeline.messages.length, 1)
+  assert.deepEqual(restoredTimeline.getState("packed-state"), { count: 42 })
+  const storedCustom = []
+  for (const node of await restoredTimeline.nodes({ scope: "full" }))
+    if (node.type === "custom") storedCustom.push(node)
+  assert.equal(storedCustom.length, 1)
+  assert.deepEqual(storedCustom[0].data, { passed: 42, labels: ["node", "bun"] })
+  assert.equal(storedCustom[0].kind, "packed-report")
+  assert.equal(storedCustom[0].v, 3)
+  assert.equal("settings" in storedCustom[0], false)
+  const compactId = await restoredTimeline.compact({
+    summary: { role: "system", kind: "compaction-summary", content: "packed summary" },
+    tail: 0,
+  })
+  const compacts = await restoredTimeline.nodes({
+    filter: (node) => node.type === "compact",
+    limit: 1,
+  })
+  assert.equal(compacts.length, 1)
+  assert.equal(compacts[0].uuid, compactId)
+  assert.equal(compacts[0].type, "compact", "Session.nodes projected a compaction as a message")
+  assert.equal(compacts[0].summary.content, "packed summary")
+  assert.equal(compacts[0].v, 3)
+  assert.equal("settings" in compacts[0], false)
+  assert.equal(restoredTimeline.messages[0].content, "packed summary")
+  assert.equal(compacts[0].state.find((node) => node.kind === "packed-state").uuid, stateId)
+  assert.deepEqual(restoredTimeline.getState("packed-state"), { count: 42 })
+  const physicalState = await restoredTimeline.nodes({
+    scope: "full",
+    filter: (node) => node.type === "state" && node.kind === "packed-state",
+  })
+  assert.equal(physicalState.length, 1)
+  const reloaded = await Session.load({ path: timelinePath })
+  try {
+    assert.deepEqual(reloaded.getState("packed-state"), { count: 42 })
+    assert.equal(reloaded.settings.modelId, "packed/search-model")
+  } finally {
+    await reloaded.close()
+  }
+} finally {
+  await restoredTimeline.close()
+}
+let fetched
+try {
+  fetched = await runTool(fetchTool, { url: `http://127.0.0.1:${server.address().port}/` }, {})
+} finally {
+  server.closeAllConnections()
+  await new Promise((resolve) => server.close(resolve))
+}
+assert.equal(fetched.isError, false, JSON.stringify(fetched.error))
+assert.equal(fetched.meta.kind, "fetch", "Packed fetch lost sidecar metadata")
+assert.equal(fetched.meta.format, "markdown")
+const markdown = fetched.content.find((part) => part.type === "text")
+assert.equal(markdown.format, "markdown")
+assert(markdown.text.includes("# Documentation"), "Packed fetch lost Markdown headings")
+assert(markdown.text.includes("[Guide](https://example.com/guide)"), "Packed fetch lost hyperlinks")
+assert(/\| A\s*\|/.test(markdown.text), "Packed fetch lost table conversion")
+
+const { createCtx, effect, signal } = await import("@zaly/tui")
+const { diff } = await import("@zaly/tui/widgets/diff")
+const editPath = join(profile, "patch-edit.txt")
+const editOriginal = `${Array.from({ length: 100 }, (_, i) => `line ${i}`).join("\r\n")}\r\n`
+writeFileSync(editPath, editOriginal)
+const edited = await runTool(
+  await toolRegistry.load("edit"),
+  {
+    path: editPath,
+    edits: [{ oldText: "line 50", newText: "patched 😀" }],
+  },
+  {}
+)
+assert.equal(edited.isError, false)
+assert.equal(typeof edited.meta.patch, "string", "Packed edits did not emit a patch")
+assert.equal(edited.meta.content, undefined)
+const patchDiff = diff({ original: edited.meta.original, patch: edited.meta.patch })
+const fullDiff = diff({ original: editOriginal, modified: readFileSync(editPath, "utf8") })
+assert.deepEqual(patchDiff.input, fullDiff.input, "Packed patch reconstruction lost content")
+const editCtx = await createCtx({ width: 80 })
+assert.deepEqual(await patchDiff.render(editCtx), await fullDiff.render(editCtx))
+patchDiff.unmount()
+fullDiff.unmount()
+const { input } = await import("@zaly/tui/widgets/input")
+const { Emitter } = await import("@zaly/shared")
+const { loadPlugin } = await import("@zaly/plugin/host")
+const pluginRequire = createRequire(import.meta.resolve("@zaly/plugin"))
+const { Type } = pluginRequire("typebox")
+const { Check } = pluginRequire("typebox/value")
+const pluginDir = mkdtempSync(join(tmpdir(), "zaly-packed-plugin-"))
+try {
+  // Deliberately shadow the host with an incompatible plugin-local installation.
+  const local = join(pluginDir, "node_modules/@zaly/tui")
+  mkdirSync(local, { recursive: true })
+  writeFileSync(
+    join(local, "package.json"),
+    JSON.stringify({
+      name: "@zaly/tui",
+      type: "module",
+      exports: { ".": "./index.mjs" },
+    })
+  )
+  writeFileSync(join(local, "index.mjs"), "throw new Error('plugin-local runtime must not load')")
+  const localTypeBox = join(pluginDir, "node_modules/typebox")
+  mkdirSync(localTypeBox, { recursive: true })
+  writeFileSync(
+    join(localTypeBox, "package.json"),
+    JSON.stringify({
+      name: "typebox",
+      type: "module",
+      exports: { ".": "./index.mjs" },
+    })
+  )
+  writeFileSync(
+    join(localTypeBox, "index.mjs"),
+    "throw new Error('plugin-local TypeBox must not load')"
+  )
+  const path = join(pluginDir, "plugin.ts")
+  for (const type of ["commonjs", "module"]) {
+    writeFileSync(join(pluginDir, "package.json"), JSON.stringify({ type }))
+    for (const version of [1, 2]) {
+      writeFileSync(join(pluginDir, "helper.ts"), `export const value: number = ${version}`)
+      writeFileSync(
+        path,
+        `
+      import { signal, effect } from '@zaly/tui'
+      import { themeRegistry } from '@zaly/tui/themes'
+      import { input } from '@zaly/tui/widgets/input'
+      import { toolRegistry } from '@zaly/agent'
+      import { runTool } from '@zaly/ai'
+      import { Emitter } from '@zaly/shared'
+      import { loadPlugin } from '@zaly/plugin/host'
+      import { WidgetCollection } from '@zaly/plugin/widgets'
+      import type { CustomMessage } from '@zaly/plugin'
+      import { Type } from 'typebox'
+      import { Check } from 'typebox/value'
+      import { value } from './helper.ts'
+      export default async (api: any) => {
+        api.ui.themes.register({ id: 'packed-plugin-probe', fg: '#ffffff', bg: '#000000' })
+        api.ui.registerWidget({ type: 'footer', kind: 'packed-widget', render: () => 'widget-${version}' })
+        api.agent.send([
+          { kind: 'build-report', content: 'passed', meta: { data: { passed: ${version} } } } satisfies CustomMessage,
+          { role: 'user', kind: 'explicit-user', content: 'user input' },
+        ], { run: false })
+        api.agent.notify('probe', {
+          version: ${version}, value, signal, effect, themeRegistry, input,
+          toolRegistry, runTool, Emitter, loadPlugin, WidgetCollection, Type, Check,
+          registered: (await api.ui.themes.list()).some(theme => theme.id === 'packed-plugin-probe'),
+        })
+      }
+    `
+      )
+      let captured
+      let sent
+      const facadeSession = await Session.load({ defaults: { workspace: process.cwd() } })
+      const themes = new ThemeCollection()
+      const widgets = new WidgetCollection()
+      const result = await loadPlugin(path, {
+        config,
+        themes,
+        widgets,
+        logger: new Logger(),
+        agent: {
+          session: facadeSession,
+          ctx: {
+            session: facadeSession,
+            agent: {
+              send: (messages) => {
+                sent = messages
+              },
+              notify: (_name, data) => {
+                captured = data
+              },
+            },
+          },
+        },
+      })
+      if (!result.ok) throw result.error
+      try {
+        const sessionApi = result.plugin.api.session
+        assert.equal(sessionApi.id, facadeSession.id)
+        assert.equal(sessionApi.workspace, process.cwd())
+        await sessionApi.setState("packed-shared-state", { version })
+        assert.deepEqual(facadeSession.getState("packed-shared-state"), { version })
+        assert.deepEqual(sessionApi.getState("packed-shared-state"), { version })
+        await assert.rejects(
+          sessionApi.setState(BUILTIN_STATE.settings, {}),
+          /built-in session state/
+        )
+        await sessionApi.addCustom({ kind: BUILTIN_STATE.settings, data: { annotation: true } })
+        const sessionNodes = await sessionApi.nodes()
+        assert(
+          sessionNodes.some(
+            (node) => node.type === "custom" && node.kind === BUILTIN_STATE.settings
+          )
+        )
+        assert(
+          sessionNodes.some((node) => node.type === "state" && node.kind === "packed-shared-state")
+        )
+        assert.deepEqual(
+          sent,
+          [
+            {
+              role: "system",
+              kind: "build-report",
+              content: "passed",
+              meta: { data: { passed: version }, source: "plugin:plugin" },
+            },
+            {
+              role: "user",
+              kind: "explicit-user",
+              content: "user input",
+              meta: { source: "plugin:plugin" },
+            },
+          ],
+          "Packed plugin messages were not normalized at the API boundary"
+        )
+        assert.equal(captured.version, version, "Plugin entry did not reload")
+        assert.equal(captured.value, version, "Plugin helper did not reload")
+        for (const [name, expected] of Object.entries({
+          signal,
+          effect,
+          themeRegistry,
+          input,
+          toolRegistry,
+          runTool,
+          Emitter,
+          loadPlugin,
+          WidgetCollection,
+          Type,
+          Check,
+        })) {
+          assert.equal(captured[name], expected, `Plugin has a separate instance of ${name}`)
+        }
+        const registeredWidget = widgets.get("footer", "packed-widget")
+        assert(registeredWidget, "Plugin widget registration did not reach host")
+        assert.equal(registeredWidget.render({}, {}), `widget-${version}`)
+        assert(captured.registered, "Plugin cannot see the host's theme registration")
+        assert(themes.registered.some((theme) => theme.id === "packed-plugin-probe"))
+        const hostSignal = signal(0)
+        const pluginSignal = captured.signal(0)
+        const hostValues = []
+        const pluginValues = []
+        const stopHost = effect(() => {
+          hostValues.push(pluginSignal.get())
+        })
+        const stopPlugin = captured.effect(() => {
+          pluginValues.push(hostSignal.get())
+        })
+        try {
+          pluginSignal.set(1)
+          hostSignal.set(2)
+          assert.deepEqual(hostValues, [0, 1], "Host effect did not track plugin signal")
+          assert.deepEqual(pluginValues, [0, 2], "Plugin effect did not track host signal")
+        } finally {
+          stopHost()
+          stopPlugin()
+        }
+      } finally {
+        await result.plugin.dispose()
+        await facadeSession.close()
+      }
+      assert.equal(themes.registered.length, 0, "Plugin theme cleanup did not reach host")
+      assert.deepEqual(widgets.list(), [], "Plugin widget cleanup did not reach host")
+    }
+  }
+
+  const eventReceiverPath = join(pluginDir, "event-receiver.ts")
+  const eventSenderPath = join(pluginDir, "event-sender.ts")
+  writeFileSync(
+    eventReceiverPath,
+    `export default (api: any) => {
+    api.events.on('custom:packed-bus', async (event: any) => {
+      api.agent.notify('packed-bus', event.data)
+    })
+    api.events.on('session:node', (event: any) => {
+      api.agent.notify('session-node', event.node.kind)
+    })
+  }`
+  )
+  writeFileSync(
+    eventSenderPath,
+    `export default async (api: any) => {
+    await api.events.emit('custom:packed-bus', { shared: true })
+  }`
+  )
+  const customNotifications = []
+  const sessionNotifications = []
+  const eventHost = {
+    logger: new Logger(),
+    ctx: Object.assign(new Emitter(), {
+      session: new Emitter(),
+      agent: Object.assign(new Emitter(), {
+        tasks: new Emitter(),
+        notify: (name, data) => {
+          if (name === "session-node") sessionNotifications.push(data)
+          else customNotifications.push(data)
+        },
+      }),
+    }),
+  }
+  eventHost.agent = Object.assign(eventHost.ctx.agent, { ctx: eventHost.ctx })
+  const receiver = await loadPlugin(eventReceiverPath, eventHost)
+  if (!receiver.ok) throw receiver.error
+  try {
+    const sender = await loadPlugin(eventSenderPath, eventHost)
+    if (!sender.ok) throw sender.error
+    try {
+      assert.deepEqual(
+        customNotifications,
+        [{ shared: true }],
+        "Plugins did not share the custom event bus"
+      )
+      const previousSession = eventHost.ctx.session
+      await previousSession.emit("node", { node: { kind: "before" } })
+      const nextSession = new Emitter()
+      eventHost.ctx.session = nextSession
+      await eventHost.ctx.emit("session", { prev: previousSession, session: nextSession })
+      await previousSession.emit("node", { node: { kind: "detached" } })
+      await nextSession.emit("node", { node: { kind: "after" } })
+      assert.deepEqual(
+        sessionNotifications,
+        ["before", "after"],
+        "Session event source did not rebind"
+      )
+      await receiver.plugin.dispose()
+      await nextSession.emit("node", { node: { kind: "disposed" } })
+      assert.equal(sessionNotifications.length, 2, "Disposed plugin retained session subscriptions")
+      await sender.plugin.api.events.emit("custom:packed-bus", { shared: false })
+      assert.equal(
+        customNotifications.length,
+        1,
+        "Disposed plugin retained a custom event listener"
+      )
+    } finally {
+      await sender.plugin.dispose()
+    }
+  } finally {
+    await receiver.plugin.dispose()
+  }
+
+  const pluginManifest = pluginRequire("@zaly/plugin/package.json")
+  const hostPackages = [
+    "@zaly/plugin",
+    ...Object.keys(pluginManifest.dependencies).filter((id) => id.startsWith("@zaly/")),
+    "typebox",
+  ]
+  const ids = hostPackages.flatMap((name) => {
+    const manifest =
+      name === "typebox"
+        ? JSON.parse(
+            readFileSync(join(dirname(pluginRequire.resolve(name)), "../package.json"), "utf8")
+          )
+        : pluginRequire(`${name}/package.json`)
+    return Object.keys(manifest.exports)
+      .filter((key) => key !== "./package.json")
+      .map((key) => (key === "." ? name : name + key.slice(1)))
+  })
+  writeFileSync(
+    path,
+    `
+    ${ids.map((id, i) => `import * as m${i} from ${JSON.stringify(id)}`).join("\n")}
+    export default (api: any) => api.agent.notify('exports', [${ids.map((_, i) => `m${i}`).join(",")}])
+  `
+  )
+  let publicModules
+  const allExports = await loadPlugin(path, {
+    logger: new Logger(),
+    agent: {
+      ctx: {
+        agent: {
+          notify: (_name, modules) => {
+            publicModules = modules
+          },
+        },
+      },
+    },
+  })
+  if (!allExports.ok) throw allExports.error
+  try {
+    assert.equal(publicModules.length, ids.length)
+    for (const [i, id] of ids.entries()) {
+      const expected = pluginRequire(id)
+      for (const key of Object.keys(expected)) {
+        assert.equal(
+          publicModules[i][key],
+          expected[key],
+          `Host export identity differs: ${id}.${key}`
+        )
+      }
+    }
+  } finally {
+    await allExports.plugin.dispose()
+  }
+} finally {
+  rmSync(pluginDir, { recursive: true, force: true })
+}
+
+const { markdown: mathMarkdown } = await import("@zaly/tui/widgets/markdown")
+let mathBytes = ""
+const mathNode = mathMarkdown(
+  String.raw`$$\frac{1}{${process.pid}} + \mathbb{R} + \begin{cases}0 & x < 0 \\ 1 & x \ge 0\end{cases}$$`
+)
+mathNode.mount({
+  input: {
+    blur() {},
+    queries: { xtVersion: async () => ({ name: "kitty", version: "0" }) },
+  },
+  surface: "history",
+})
+try {
+  const rows = await mathNode.render(
+    await createCtx({
+      transmit: (seq) => {
+        mathBytes += seq
+      },
+      width: 40,
+    })
+  )
+  assert(mathBytes.includes("\x1b_Ga=t,"), "Packed math did not transmit a generated image")
+  assert(rows.join("\n").includes("\u{10eeee}"), "Packed math lost image placement")
+} finally {
+  mathNode.unmount()
+}
+
+// An active app handle lets the intentionally unreferenced worker finish its request.
+const keepAlive = setInterval(() => {}, 1000)
+try {
+  const { codeToAnsi, shikiTheme } = await import("@zaly/tui")
+  const code = "const answer = 42"
+  const highlighted = await codeToAnsi(code, "typescript")
+  assert(highlighted.includes("\u001b["), "Shiki worker did not highlight the code")
+  const system = await loadTheme("system")
+  const generated = await codeToAnsi('"hello"', "typescript", { theme: shikiTheme(system) })
+  assert(generated.includes("\u001b[32m"), "Generated theme lost its terminal ANSI colors")
+  assert(!generated.includes("38;2;"), "Generated ANSI theme invented RGB colors")
+} finally {
+  clearInterval(keepAlive)
+}
+
+const cli = JSON.parse(readFileSync("node_modules/@zaly/cli/package.json", "utf8"))
+const entry = typeof cli.bin === "string" ? cli.bin : cli.bin.zaly
+const version = execFileSync(process.execPath, [`node_modules/@zaly/cli/${entry}`, "--version"], {
+  encoding: "utf8",
+  timeout: 15_000,
+}).trim()
+assert.equal(version, cli.version)
+console.log(
+  `${process.versions.bun ? "Bun" : "Node"}: packed exports, catalog, theme, Shiki worker, and CLI version passed`
+)

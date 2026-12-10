@@ -43,6 +43,10 @@ export class Decoder {
   // go into this buffer verbatim until we see `\x1b[201~`.
   #paste: string | undefined
 
+  get pasting(): boolean {
+    return this.#paste !== undefined
+  }
+
   feed(chunk: string): InputEvent[] {
     const out: InputEvent[] = []
     let buf = this.#pending + chunk
@@ -52,9 +56,13 @@ export class Decoder {
       if (this.#paste !== undefined) {
         const end = buf.indexOf(PASTE_END)
         if (end === -1) {
-          this.#paste += buf
-          buf = ""
-          continue
+          // Hold only a possible prefix of the terminator for the next chunk.
+          const start = buf.lastIndexOf("\x1b")
+          if (start !== -1 && PASTE_END.startsWith(buf.slice(start))) {
+            this.#pending = buf.slice(start)
+            this.#paste += buf.slice(0, start)
+          } else this.#paste += buf
+          return out
         }
         this.#paste += buf.slice(0, end)
         out.push({ text: this.#paste, type: "paste" })
@@ -84,14 +92,28 @@ export class Decoder {
     return out
   }
 
+  /** Finish an unterminated paste after stdin goes idle, without replaying it as keys. */
+  flushPaste(): InputEvent[] {
+    const text = this.#paste
+    if (text === undefined) return []
+    // A partial terminator is framing, not text to insert into the input.
+    this.reset()
+    return text ? [{ text, type: "paste" }] : []
+  }
+
+  reset(): void {
+    this.#pending = ""
+    this.#paste = undefined
+  }
+
   /**
-   * Force-emit any state we've been holding. Currently only the bare-ESC
-   * case: if `feed` ended on a lone `\x1b` we hold it in case `a` follows
+   * Flush a standalone ESC key:
+   * if `feed` ended on a lone `\x1b` we hold it in case `a` follows
    * (alt+a); call `flush` after a short idle timeout to commit it as an
    * `esc` key press.
    */
   flush(): InputEvent[] {
-    if (this.#pending === "\x1b") {
+    if (!this.pasting && this.#pending === "\x1b") {
       this.#pending = ""
       return [key({ name: "esc" })]
     }
@@ -217,10 +239,15 @@ const TILDE_NAMES: Partial<Record<string, string>> = {
   "8": "end",
 }
 
+const CSI_FUNCTION_NAMES: Partial<Record<string, string>> = { P: "f1", Q: "f2", S: "f4" }
 const SS3_NAMES: Partial<Record<string, string>> = { P: "f1", Q: "f2", R: "f3", S: "f4" }
 
 function isTerminalCsiResponse(params: string, final: string): boolean {
-  return final === "c" && (params.startsWith("?") || params.startsWith(">"))
+  return (
+    (final === "c" && (params.startsWith("?") || params.startsWith(">"))) ||
+    (final === "n" && /^\?997(?:;[012])?$/.test(params)) ||
+    (final === "u" && /^\?\d+$/.test(params))
+  )
 }
 
 function handleCsi(params: string, final: string, out: InputEvent[]): void {
@@ -229,26 +256,109 @@ function handleCsi(params: string, final: string, out: InputEvent[]): void {
     return
   }
 
-  const parts = params.length === 0 ? [] : params.split(";")
+  if (final === "u") {
+    handleKittyKey(params, out)
+    return
+  }
 
-  const arrow = ARROW_NAMES[final]
-  if (arrow !== undefined) {
+  if (final === "Z" && params === "") {
+    out.push(key({ name: "tab", shift: true }))
+    return
+  }
+
+  const parts = params.length === 0 ? [] : params.split(";")
+  const mod = parts.length === 2 ? Number.parseInt(parts[1], 10) : 1
+  if (hasHyper(mod)) return
+
+  const named = ARROW_NAMES[final] ?? (parts[0] === "1" ? CSI_FUNCTION_NAMES[final] : undefined)
+  if (named !== undefined) {
     // Form is either `A` (no params) or `1;<mod>A` (modified).
-    const mod = parts.length === 2 ? Number.parseInt(parts[1], 10) : 1
-    out.push(key({ name: arrow, ...modBits(mod) }))
+    out.push(key({ name: named, ...modBits(mod) }))
     return
   }
 
   if (final === "~") {
+    // Decode modifyOtherKeys reports if the terminal already sends them; don't enable it.
+    const modified = /^27;(\d+);(\d+)$/.exec(params)
+    if (modified) {
+      pushModifiedKey(out, Number(modified[2]), Number(modified[1]))
+      return
+    }
     const code = parts[0] ?? ""
     const name = TILDE_NAMES[code]
     if (name === undefined) return
-    const mod = parts.length === 2 ? Number.parseInt(parts[1], 10) : 1
     out.push(key({ name, ...modBits(mod) }))
     return
   }
 
   // Unrecognized CSI — drop. (Cursor-position responses, etc.)
+}
+
+function handleKittyKey(params: string, out: InputEvent[]): void {
+  const match = /^(\d+)(?::(\d*)(?::\d+)?)?(?:;(\d+)(?::([123]))?)?$/.exec(params)
+  if (!match) return
+  const [, keyCode, shifted, modifier = "1", event] = match
+  if (event === "3") return // Release reports aren't keystrokes.
+  pushModifiedKey(out, Number(keyCode), Number(modifier), Number(shifted))
+}
+
+function pushModifiedKey(
+  out: InputEvent[],
+  code: number,
+  modifiers: number,
+  shifted?: number
+): void {
+  if (!Number.isSafeInteger(modifiers) || modifiers < 1 || hasHyper(modifiers)) return
+  const mods = modBits(modifiers)
+  mods.meta ||= ((modifiers - 1) & 32) !== 0 // Kitty Meta, in addition to Super.
+  const name = KITTY_NAMED_KEYS[code]
+  if (name) {
+    out.push(key({ ...mods, name }))
+    return
+  }
+  // Disambiguation leaves most functional keys in their legacy CSI forms.
+  // Don't insert unsupported private-use key codes as text.
+  const ch = printableCodePoint(code)
+  if (ch === undefined) return
+  const text =
+    mods.ctrl || mods.alt || mods.meta
+      ? undefined
+      : ((mods.shift && shifted !== undefined ? printableCodePoint(shifted) : undefined) ?? ch)
+  out.push(key({ ...mods, name: ch === " " ? "space" : ch, text }))
+}
+
+// There is no Hyper binding. Don't turn its chords into text or other actions.
+function hasHyper(modifiers: number): boolean {
+  return ((modifiers - 1) & 16) !== 0
+}
+
+function printableCodePoint(code: number): string | undefined {
+  if (
+    Number.isInteger(code) &&
+    code >= 32 &&
+    !(code >= 127 && code < 160) &&
+    !(code >= 55_296 && code <= 63_743) && // Surrogates and private-use key codes.
+    code <= 1_114_111
+  )
+    return String.fromCodePoint(code)
+}
+
+const KITTY_NAMED_KEYS: Partial<Record<number, string>> = {
+  127: "backspace",
+  13: "enter",
+  27: "esc",
+  57_414: "enter",
+  57_417: "left",
+  57_418: "right",
+  57_419: "up",
+  57_420: "down",
+  57_421: "pageup",
+  57_422: "pagedown",
+  57_423: "home",
+  57_424: "end",
+  57_425: "insert",
+  57_426: "delete",
+  9: "tab",
 }
 
 function handleMouse(params: string, final: string, out: InputEvent[]): void {

@@ -2,14 +2,14 @@ import type { Message, StreamEvent } from "@zaly/ai"
 import type { Envelope } from "@zaly/shared"
 import type { AgentEvents, AgentStopKind } from "../src/events.ts"
 
-import { defineTool } from "@zaly/ai"
+import { defineTool, justText } from "@zaly/ai"
 import { Type } from "typebox"
 import { describe, expect, test } from "vitest"
 import { Session } from "../src/session/index.ts"
 import { loadAgent, mockModel, pendingModel } from "./helpers.ts"
 
 const Add = defineTool({
-  call: ({ a, b }) => a + b,
+  call: ({ a, b }) => ({ content: [{ format: "json", text: String(a + b), type: "text" }] }),
   name: "add",
   params: Type.Object({ a: Type.Number(), b: Type.Number() }),
 })
@@ -22,8 +22,8 @@ function okStop(): StreamEvent[] {
   ]
 }
 
-describe("Agent — send/inject queueing", () => {
-  test("send() during a running turn queues, drains after natural stop", async () => {
+describe("Agent — inject/append queueing", () => {
+  test("send() during streaming waits for the response before continuing", async () => {
     const m = pendingModel()
     const agent = await loadAgent({
       messages: [{ content: "first", role: "user" }],
@@ -34,7 +34,7 @@ describe("Agent — send/inject queueing", () => {
     // Wait for the agent to actually be streaming the first turn.
     while (m.pending === 0) await tick()
 
-    // Send a follow-up while the first turn is in flight.
+    // Queue an injection without interrupting the in-flight response.
     agent.send({ content: "second", role: "user" })
 
     // Finish the first turn naturally — the loop should pick up the
@@ -49,7 +49,7 @@ describe("Agent — send/inject queueing", () => {
     expect(agent.steps).toBe(2)
   })
 
-  test("inject() during a running turn lands before the next step", async () => {
+  test("send() defaults to injecting before the next tool-loop step", async () => {
     const m = pendingModel()
     const agent = await loadAgent({
       messages: [{ content: "first", role: "user" }],
@@ -88,6 +88,230 @@ describe("Agent — send/inject queueing", () => {
     const reason = await agent.run()
     expect(reason).toBe("natural")
     expect(agent.messages.map((m) => m.role)).toEqual(["user", "assistant"])
+  })
+})
+
+describe("Agent — append delivery", () => {
+  test("append waits through tool steps and keeps a single submission's messages together", async () => {
+    const m = pendingModel()
+    const agent = await loadAgent({
+      messages: [{ content: "first", role: "user" }],
+      model: m.model,
+      tools: [Add],
+    })
+    const run = agent.run()
+    while (m.pending === 0) await tick()
+
+    agent.send(
+      [
+        { content: "follow-up one", role: "user" },
+        { content: "follow-up two", role: "user" },
+      ],
+      { mode: "append" }
+    )
+    m.release([
+      { params: { a: 1, b: 2 }, id: "c1", name: "add", type: "tool-call" },
+      { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+    ])
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+    ])
+    m.release(okStop())
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.map((msg) => msg.role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+      "user",
+      "user",
+    ])
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "follow-up one",
+      "follow-up two",
+    ])
+    m.release(okStop())
+    expect(await run).toBe("natural")
+    expect(agent.steps).toBe(3)
+  })
+
+  test("separate append submissions wait for each preceding turn to finish naturally", async () => {
+    const m = pendingModel()
+    const agent = await loadAgent({
+      messages: [{ content: "first", role: "user" }],
+      model: m.model,
+      tools: [Add],
+    })
+    const run = agent.run()
+    while (m.pending === 0) await tick()
+
+    agent.send({ content: "follow-up one", role: "user" }, { mode: "append" })
+    agent.send({ content: "follow-up two", role: "user" }, { mode: "append" })
+    m.release(okStop())
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "follow-up one",
+    ])
+    m.release([
+      { params: { a: 1, b: 2 }, id: "c1", name: "add", type: "tool-call" },
+      { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+    ])
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "follow-up one",
+    ])
+    m.release(okStop())
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.map((msg) => msg.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+      "user",
+    ])
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "follow-up one",
+      "follow-up two",
+    ])
+    m.release(okStop())
+    expect(await run).toBe("natural")
+    expect(agent.steps).toBe(4)
+  })
+
+  test("inject takes priority over append until the injected work finishes naturally", async () => {
+    const m = pendingModel()
+    const agent = await loadAgent({
+      messages: [{ content: "first", role: "user" }],
+      model: m.model,
+      tools: [Add],
+    })
+    const run = agent.run()
+    while (m.pending === 0) await tick()
+
+    agent.send({ content: "later", role: "user" }, { mode: "append" })
+    agent.send(
+      [
+        { content: "steer one", role: "user" },
+        { content: "steer two", role: "user" },
+      ],
+      { mode: "inject" }
+    )
+    m.release(okStop())
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "steer one",
+      "steer two",
+    ])
+    m.release([
+      { params: { a: 1, b: 2 }, id: "c1", name: "add", type: "tool-call" },
+      { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+    ])
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "steer one",
+      "steer two",
+    ])
+    m.release(okStop())
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "steer one",
+      "steer two",
+      "later",
+    ])
+    m.release(okStop())
+    expect(await run).toBe("natural")
+    expect(agent.steps).toBe(4)
+  })
+
+  test("append-only send starts an idle agent without an empty model step", async () => {
+    const agent = await loadAgent({ model: mockModel([okStop()]) })
+    agent.send({ content: "follow-up", role: "user" }, { mode: "append" })
+    expect(await agent.run()).toBe("natural")
+    expect(agent.messages.map((msg) => [msg.role, msg.content])).toEqual([
+      ["user", "follow-up"],
+      ["assistant", [{ type: "text", text: "ok" }]],
+    ])
+    expect(agent.steps).toBe(1)
+  })
+
+  test("run: false defers startup and inject wins over append on the first turn", async () => {
+    const m = pendingModel()
+    const agent = await loadAgent({ model: m.model })
+    agent.send({ content: "later", role: "user" }, { mode: "append", run: false })
+    agent.send({ content: "first", role: "user" }, { run: false })
+    expect(agent.status).toBe("idle")
+    expect(m.pending).toBe(0)
+    expect(agent.messages).toEqual([])
+
+    const run = agent.run()
+    while (m.pending === 0) await tick()
+    expect(agent.messages.map((msg) => msg.content)).toEqual(["first"])
+    m.release(okStop())
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "later",
+    ])
+    m.release(okStop())
+    expect(await run).toBe("natural")
+  })
+
+  test("pause preserves both queues and resume still handles inject before append", async () => {
+    const m = pendingModel()
+    const agent = await loadAgent({
+      messages: [{ content: "first", role: "user" }],
+      model: m.model,
+      tools: [Add],
+    })
+    const run = agent.run()
+    while (m.pending === 0) await tick()
+    agent.send({ content: "later", role: "user" }, { mode: "append" })
+    agent.send({ content: "steer", role: "user" })
+    agent.stop({ abort: false })
+    m.release([
+      { params: { a: 1, b: 2 }, id: "c1", name: "add", type: "tool-call" },
+      { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+    ])
+    expect(await run).toBe("paused")
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+    ])
+
+    const resumed = agent.run()
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "steer",
+    ])
+    m.release(okStop())
+
+    while (m.pending === 0) await tick()
+    expect(agent.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([
+      "first",
+      "steer",
+      "later",
+    ])
+    m.release(okStop())
+    expect(await resumed).toBe("natural")
   })
 })
 
@@ -233,7 +457,7 @@ describe("Agent — emitted events", () => {
       ]),
       tools: [Add],
     })
-    agent.on("tool-call", (e) => calls.push(e.call.name))
+    agent.on("tool-call", (e) => calls.push(e.name))
     agent.on("tool-result", (e) => {
       const c = e.result.content
       const text =
@@ -244,6 +468,254 @@ describe("Agent — emitted events", () => {
     expect(calls).toEqual(["add"])
     expect(results).toEqual(["5"])
   })
+
+  test("structured results survive result hooks and transcript persistence", async () => {
+    const tool = defineTool({
+      call: () => ({ result: { count: 1 }, meta: { path: "file" } }),
+      name: "structured",
+      params: Type.Object({}),
+    })
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: {}, id: "c1", name: "structured", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+      ]),
+      tools: [tool],
+    })
+    agent.on("tool-result-before", (event) => {
+      expect(event.result.result).toEqual({ count: 1 })
+      event.result = { content: "changed", result: { count: 2 }, meta: { path: "other" } }
+    })
+    agent.on("tool-result", ({ result }) => {
+      expect(result.result).toEqual({ count: 2 })
+    })
+    await agent.step()
+    const message = agent.messages.find((m) => m.role === "tool")
+    expect(message?.content[0]).toMatchObject({
+      content: "changed",
+      meta: { path: "other" },
+      result: { count: 2 },
+    })
+    const stored = agent.session.messages.find((m) => m.role === "tool")
+    expect(stored?.content[0]).toMatchObject({ result: { count: 2 } })
+    const assistant = agent.session.messages.find((m) => m.role === "assistant")
+    const call = Array.isArray(assistant?.content)
+      ? assistant.content.find((p) => p.type === "tool-call")
+      : undefined
+    expect(call?.taskId).toBeTypeOf("string")
+    expect(stored?.content[0].taskId).toBe(call?.taskId)
+    expect(agent.tasks.get(call!.taskId!)?.callId).toBe("c1")
+  })
+
+  test("poll freshness uses the pre-hook background snapshot", async () => {
+    const finish = Promise.withResolvers<void>()
+    const tool = defineTool({
+      name: "background",
+      params: Type.Object({}),
+      call: async (_args, ctx) => {
+        ctx.update?.("original snapshot")
+        await finish.promise
+        return "final"
+      },
+    })
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: {}, id: "c1", name: "background", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+      ]),
+      tools: [tool],
+    })
+    agent.tasks.graceMs = 1
+    agent.on("tool-result-before", (event) => {
+      event.result.content = "transformed for model"
+    })
+    try {
+      await agent.step()
+      const task = agent.tasks.running()[0]
+      expect(agent.tasks.hasNewResult(task.id)).toBe(false)
+      expect(agent.tasks.pollOutput(task.id).content).toBe("No updates.")
+    } finally {
+      finish.resolve()
+      await agent.dispose()
+    }
+  })
+
+  test("background completion messages use the poll projection rather than canonical renderer output", async () => {
+    const finish = Promise.withResolvers<void>()
+    let polls = 0
+    const tool = defineTool({
+      name: "background",
+      params: Type.Object({}),
+      call: async (_args, ctx) => {
+        ctx.onPoll?.(() => `model delivery ${++polls}`)
+        ctx.update?.("canonical live output")
+        await finish.promise
+        return "canonical full output"
+      },
+    })
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: {}, id: "c1", name: "background", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+        okStop(),
+      ]),
+      tools: [tool],
+    })
+    agent.tasks.graceMs = 1
+    try {
+      await agent.step()
+      const task = agent.tasks.running()[0]!
+      finish.resolve()
+      await agent.tasks.killAll()
+      await agent.step()
+      const message = agent.session.messages.find((entry) => entry.kind === "task")
+      expect(message).toBeDefined()
+      expect(justText(message!.content)).toBe("model delivery 2")
+      const completed = agent.tasks.get(task.id)
+      if (completed?.status !== "done") throw new Error("Expected task completion")
+      expect(completed.result.content).toBe("canonical full output")
+    } finally {
+      finish.resolve()
+      await agent.dispose()
+    }
+  })
+
+  test("a result hook crossing the task grace window is awaited and emitted once", async () => {
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const order: string[] = []
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: { a: 2, b: 3 }, id: "c1", name: "add", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+      ]),
+      tools: [Add],
+    })
+    agent.tasks.graceMs = 1
+    agent.on("tool-result-before", async (event) => {
+      order.push("hook")
+      entered.resolve()
+      await release.promise
+      event.result = { content: "replaced", isError: false }
+    })
+    agent.on("tool-result", ({ result }) => {
+      expect(result.content).toBe("replaced")
+      order.push("notify")
+    })
+    agent.session.on("node", ({ node }) => {
+      if (node.type !== "message" || node.message.role !== "tool") return
+      expect(node.message.content[0]?.content).toBe("replaced")
+      order.push("persist")
+    })
+    const step = agent.step()
+    await entered.promise
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(order).toEqual(["hook"])
+    release.resolve()
+    await step
+    expect(order).toEqual(["hook", "notify", "persist"])
+  })
+
+  test("tool-call hooks see defaults and persist changed params before execution", async () => {
+    const order: string[] = []
+    const tool = defineTool({
+      name: "search",
+      params: Type.Object({
+        query: Type.String(),
+        limit: Type.Optional(Type.Integer({ default: 10 })),
+      }),
+      preflight: ({ limit }) => {
+        order.push(`preflight:${limit}`)
+      },
+      call: (args) => {
+        order.push(`call:${args.limit}`)
+        return { result: args }
+      },
+    })
+    const agent = await loadAgent({
+      messages: [{ content: "go", role: "user" }],
+      model: mockModel([
+        [
+          { params: { query: "x" }, id: "c1", name: "search", type: "tool-call" },
+          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+        ],
+        okStop(),
+      ]),
+      tools: [tool],
+    })
+    agent.on("tool-call", async (event) => {
+      expect(event.params).toEqual({ query: "x", limit: 10 })
+      await Promise.resolve()
+      const params = event.params as { limit: number }
+      params.limit = 5
+      order.push("hook")
+    })
+    agent.session.on("node", ({ node }) => {
+      if (node.type !== "message" || typeof node.message.content === "string") return
+      const call = node.message.content.find((p) => p.type === "tool-call")
+      if (!call) return
+      expect(call.params).toEqual({ query: "x", limit: 5 })
+      expect(call.originalParams).toEqual({ query: "x" })
+      order.push("persist")
+    })
+    await agent.run()
+    expect(order).toEqual(["hook", "persist", "preflight:5", "call:5"])
+  })
+
+  test.each([undefined, "", "blocked"])(
+    "tool-call abort persists and skips execution (%j)",
+    async (reason) => {
+      let ran = false
+      const agent = await loadAgent({
+        messages: [{ content: "go", role: "user" }],
+        model: mockModel([
+          [
+            { params: { a: 2, b: 3 }, id: "c1", name: "add", type: "tool-call" },
+            { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+          ],
+          okStop(),
+        ]),
+        tools: [
+          {
+            ...Add,
+            call: async () => {
+              ran = true
+              return { content: [{ format: "json", text: "5", type: "text" }] }
+            },
+          },
+        ],
+      })
+      agent.on("tool-call", (event, _, ctx) => {
+        event.reason = reason
+        ctx.abort(reason)
+      })
+      const later = () => {
+        throw new Error("must not run after abort")
+      }
+      agent.on("tool-call", later)
+      await agent.run()
+      const call = agent.messages
+        .flatMap((m) => (m.role === "assistant" && typeof m.content !== "string" ? m.content : []))
+        .find((p) => p.type === "tool-call")
+      expect(call?.type === "tool-call" && call.aborted).toBe(reason ?? true)
+      expect(call?.type === "tool-call" && call.originalParams).toBeUndefined()
+      expect(ran).toBe(false)
+      const result = agent.messages.flatMap((m) => (m.role === "tool" ? m.content : [])).at(0)
+      expect(result?.error?.code).toBe("TOOL_CALL_ABORTED")
+    }
+  )
 
   test("session emits a node event for the assistant reply committed by the agent", async () => {
     // session-start + initialMessages fire synchronously inside the Agent
@@ -291,8 +763,8 @@ describe("Agent — persistence integration", () => {
   })
 })
 
-describe("Agent — mutable prompt + tools", () => {
-  test("prompt setter applies to the next step's request", async () => {
+describe("Agent — dynamic prompt + tools", () => {
+  test("prompt getter applies updates to the next step's request", async () => {
     let lastPrompt: string[] | undefined
     const recordingModel = {
       id: "mock/x",
@@ -322,27 +794,29 @@ describe("Agent — mutable prompt + tools", () => {
         }
       },
     } as never
-    const agent = await loadAgent({ model: recordingModel, prompt: ["original"] })
+    let prompt = ["original"]
+    const agent = await loadAgent({ model: recordingModel, prompt: async () => prompt })
     expect(agent.model?.id).toBe("mock/x")
-    expect(agent.prompt).toEqual(["original"])
-    expect(agent.ctx.prompt).toEqual(["original"])
+    expect(await agent.prompt()).toEqual(["original"])
+    expect(await agent.ctx.prompt()).toEqual(["original"])
     agent.send({ content: "go", role: "user" })
     await agent.run()
     expect(lastPrompt).toEqual(["original"])
 
-    agent.ctx.prompt = ["updated"]
+    prompt = ["updated"]
     agent.send({ content: "again", role: "user" })
     await agent.run()
     expect(lastPrompt).toEqual(["updated"])
-    expect(agent.prompt).toEqual(["updated"])
+    expect(await agent.prompt()).toEqual(["updated"])
   })
 
-  test("tools setter rebuilds the dispatch table", async () => {
+  test("tools getter updates the dispatch table", async () => {
     const Sub = defineTool({
-      call: ({ a, b }) => a - b,
+      call: ({ a, b }) => ({ content: [{ format: "json", text: String(a - b), type: "text" }] }),
       name: "sub",
       params: Type.Object({ a: Type.Number(), b: Type.Number() }),
     })
+    let available = [Add]
     const agent = await loadAgent({
       model: mockModel([
         [
@@ -351,11 +825,11 @@ describe("Agent — mutable prompt + tools", () => {
         ],
         okStop(),
       ]),
-      tools: [Add],
+      tools: async () => available,
     })
     // Swap the available set before the call lands so "sub" can dispatch.
-    agent.ctx.tools = [Sub]
-    const tools = agent.tools
+    available = [Sub]
+    const tools = await agent.tools()
     expect(tools.map((t) => t.name)).toEqual(["sub"])
     agent.send({ content: "go", role: "user" })
     await agent.run()

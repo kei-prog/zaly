@@ -34,7 +34,7 @@ export type BaseEvents = {
  * Concrete subclasses implement the protected `_render(ctx)` hook; the public
  * `render` is the caching wrapper around it.
  *
- * State is a `createStore` proxy: reads inside `_render` track per-field;
+ * State is a `createStore` proxy: reads inside `_render` or `layout` track per-field;
  * mutating a read field invalidates this node. Three write forms:
  *
  *   - `n.state.field = value`               (direct assignment)
@@ -48,7 +48,8 @@ export abstract class Node<T extends object = object, E extends {} = {}> extends
   BaseEvents,
   E
 > {
-  #cache?: { rows: string[]; version: number; width: number }
+  #cache?: { version: number; widths: Map<number, string[]> }
+  #layoutCache?: { version: number; widths: Map<number, Layout | undefined> }
   #parent?: Node
   #rendering: Promise<string[]> | undefined
   /** Bumped on every `invalidate()`. Captured at the start of a render
@@ -185,9 +186,24 @@ export abstract class Node<T extends object = object, E extends {} = {}> extends
     return this
   }
 
+  /** Cache intrinsic sizing independently of painted rows. Measurement tracks
+   *  this node's dependencies even when called from a parent's layout pass. */
   async getLayout(ctx: RenderCtx): Promise<Layout | undefined> {
     if (!this.layout) return
-    return this.layout(ctx)
+    return this.with(async () => {
+      const widths =
+        this.#layoutCache?.version === ctx.version ? this.#layoutCache.widths : undefined
+      if (widths?.has(ctx.width)) return widths.get(ctx.width)
+      const stamp = this.#invalidations
+      const layout = await this.layout!(ctx)
+      if (this.#invalidations === stamp) {
+        const cache = widths ?? new Map<number, Layout | undefined>()
+        if (cache.size === 2 && !cache.has(ctx.width)) cache.delete(cache.keys().next().value!)
+        cache.set(ctx.width, layout)
+        this.#layoutCache = { version: ctx.version, widths: cache }
+      }
+      return layout
+    })
   }
 
   get layoutNodes(): readonly Node[] {
@@ -213,6 +229,7 @@ export abstract class Node<T extends object = object, E extends {} = {}> extends
 
   invalidate(): this {
     this.#cache = undefined
+    this.#layoutCache = undefined
     // Suppress only when this invalidate originates from *inside this
     // node's own render call stack* — e.g. Markdown mutating its child
     // Text inside its own `_render`. The active render observes the
@@ -266,22 +283,18 @@ export abstract class Node<T extends object = object, E extends {} = {}> extends
   }
 
   async #render(ctx: RenderCtx): Promise<string[]> {
-    // Cache the hidden result too, so a later `invalidate()` sees
-    // `hadCache === true` and cascades up — otherwise a toggleable
-    // panel (autocomplete, modal) whose first paint happened while
-    // hidden would swallow the flip-to-visible invalidate.
     if (!(unwrap(this.state.visible) ?? true)) {
-      this.#cache = { rows: [], version: ctx.version, width: ctx.width }
-      return this.#cache.rows
+      this.#cache = undefined
+      return []
     }
     // Cache key includes `ctx.width` because rendered output is
     // width-dependent. `version` alone catches state/theme mutations
     // (top-level bumps version on theme change), but a parent passing
     // a different `width` to the same node — common in flex
     // measure-then-allocate passes — needs a fresh render.
-    if (this.#cache?.version === ctx.version && this.#cache.width === ctx.width) {
-      return this.#cache.rows
-    }
+    const widths = this.#cache?.version === ctx.version ? this.#cache.widths : undefined
+    const cached = widths?.get(ctx.width)
+    if (cached !== undefined) return cached
     // Capture the invalidation count *before* awaiting `_render`. If
     // it bumps mid-render, the rows we get back are based on stale
     // state — the external mutation that bumped it has already emitted
@@ -291,7 +304,11 @@ export abstract class Node<T extends object = object, E extends {} = {}> extends
     try {
       const rows = await this._render(ctx)
       if (this.#invalidations === stamp) {
-        this.#cache = { rows, version: ctx.version, width: ctx.width }
+        const cache = widths ?? new Map<number, string[]>()
+        // Keep both the measurement and paint widths, without accumulating resize history.
+        if (cache.size === 2) cache.delete(cache.keys().next().value!)
+        cache.set(ctx.width, rows)
+        this.#cache = { version: ctx.version, widths: cache }
       }
       return rows
     } catch (error) {

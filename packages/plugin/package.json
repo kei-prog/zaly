@@ -1,6 +1,6 @@
 {
   "name": "@zaly/plugin",
-  "version": "0.0.4",
+  "version": "0.6.0",
   "description": "Plugin-facing API and loader helpers for zaly.",
   "keywords": [
     "api",
@@ -27,11 +27,21 @@
       "bun": "./src/index.ts",
       "default": "./dist/index.mjs"
     },
+    "./host": {
+      "bun": "./src/host/index.ts",
+      "default": "./dist/host.mjs"
+    },
+    "./widgets": {
+      "bun": "./src/widgets.ts",
+      "default": "./dist/widgets.mjs"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {
     "exports": {
       ".": "./dist/index.mjs",
+      "./host": "./dist/host.mjs",
+      "./widgets": "./dist/widgets.mjs",
       "./package.json": "./package.json"
     },
     "access": "public"
@@ -44,6 +54,7 @@
   "dependencies": {
     "@zaly/agent": "workspace:*",
     "@zaly/ai": "workspace:*",
+    "@zaly/config": "workspace:*",
     "@zaly/shared": "workspace:*",
     "@zaly/tui": "workspace:*"
   },
@@ -51,11 +62,11 @@
     "jiti": "^2.7.0"
   },
   "peerDependencies": {
-    "typebox": "^1.3.6"
+    "typebox": "^1.4.8"
   },
   "engines": {
     "bun": ">=1.2",
-    "node": ">=22.11"
+    "node": ">=22.18.0"
   },
   "inlinedDependencies": {
     "jiti": "2.7.0"

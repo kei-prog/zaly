@@ -1,6 +1,9 @@
 import type { Node } from "../core/node.ts"
+import type { Reactive } from "../core/reactive.ts"
+import type { Text, TextCtx } from "./text.ts"
 
-import { createNode } from "../core/reactive.ts"
+import { createNode, memo, onCleanup, unwrap } from "../core/reactive.ts"
+import { text } from "./text.ts"
 
 export type Props = Record<string, unknown>
 
@@ -16,38 +19,64 @@ export type Props = Record<string, unknown>
  */
 export type Widget<A extends unknown[] = never[], N extends Node = Node> = (...args: A) => N
 
-/**
- * Type helper for declaring widgets — runtime identity, just `return fn`.
- *
- * Three things it earns:
- *   1. Inference at the declaration site: TS infers `S` from the function
- *      parameter and enforces it on every call site.
- *   2. A consistent grep target: every component reads as
- *      `export const foo = widget((props) => …)`.
- *   3. A future seam for instrumentation, lifecycle wrappers, devtools.
- *
- * The factory body runs **once** at construction. Reactive content lives
- * in leaf thunks (`text(({ style }) => …)`), not by re-running the body
- * — this is the Solid model, not React's. `ctx` is therefore unavailable
- * inside the factory; reach for it inside leaf thunks where it belongs.
- *
- * ```ts
- * const status = widget((props: { level: "ok" | "warn"; msg: string }) =>
- *   text(({ style }) => `${style.bold[props.level]("●")} ${style.dim(props.msg)}`),
- * )
- *
- * status({ level: "ok", msg: "all systems nominal" })
- * ```
- */
-/**
- * Call-site args derived from `S`:
- *   - If `S` declares `children`, `children` is injected from rest args;
- *     state at the call site has `children` omitted, then `...children`.
- *   - Otherwise, no rest is allowed.
- *   - Either way, the state arg is optional when every field of the
- *     resolved state is optional (so bare `widget()` works).
- */
+export type WidgetFactory<P extends Props = {}, N extends Node = Node> =
+  | {
+      widget: Widget<[Readonly<P>], N>
+      render?: never
+    }
+  | {
+      widget?: never
+      render: (props: Readonly<P>, ctx: TextCtx) => string
+      visible?: (props: Readonly<P>) => Reactive<boolean>
+      dispose?: (props: Readonly<P>) => void
+    }
+  | Widget<[Readonly<P>], N>
 
-export function widget<T extends Widget>(fn: T): T {
-  return ((...args: Parameters<T>) => createNode(() => fn(...args))) as T
+export type PropsOf<T> = T extends { widget: infer W }
+  ? PropsOf<W>
+  : T extends { render: infer R }
+    ? PropsOf<R>
+    : T extends (props: infer P, ...args: never[]) => unknown
+      ? P
+      : never
+
+// Existing function form—including generic functions.
+// Object form producing a node: preserve its exact factory type.
+export function widget<T extends Widget>(factory: T | { widget: T; render?: never }): T
+
+// Render shorthand always produces Text.
+export function widget<P extends Props>(factory: {
+  widget?: never
+  render: (props: Readonly<P>, ctx: TextCtx) => string
+  visible?: (props: Readonly<P>) => Reactive<boolean>
+  dispose?: (props: Readonly<P>) => void
+}): Widget<[Readonly<P>], Text>
+
+// A factory whose branch isn't known statically.
+export function widget<P extends Props, N extends Node>(
+  factory: WidgetFactory<P, N>
+): Widget<[Readonly<P>], N | Text>
+
+// Heterogeneous factory unions may return different concrete node types.
+export function widget<P extends Props>(factory: WidgetFactory<P>): Widget<[Readonly<P>]>
+
+export function widget(input: Widget | WidgetFactory<never>): Widget {
+  let factory: Widget
+
+  if (typeof input === "function") {
+    factory = input
+  } else if (input.widget) {
+    factory = input.widget
+  } else {
+    const render = input.render
+    const visible = input.visible
+    factory = (props: never) => {
+      if (input.dispose) onCleanup(() => input.dispose?.(props))
+      return text((ctx) => render(props, ctx), {
+        visible: visible ? memo(() => unwrap(visible(props))) : undefined,
+      })
+    }
+  }
+
+  return (...args: never[]) => createNode(() => factory(...args))
 }

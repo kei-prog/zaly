@@ -1,0 +1,94 @@
+import type { FileTool } from "@zaly/agent"
+import type { Tool } from "@zaly/ai"
+import type { AnyStyle, ShikiLanguage } from "@zaly/tui"
+import type { WrapMode } from "@zaly/tui/text"
+import type { LogState } from "@zaly/tui/widgets/log"
+import type { ToolView } from "../tool.ts"
+import type { ToolRenderOpts } from "./registry.ts"
+
+import { stringifyContent } from "@zaly/ai"
+import { prettyPath } from "@zaly/shared"
+import { memo } from "@zaly/tui"
+import { box } from "@zaly/tui/widgets/box"
+import { code } from "@zaly/tui/widgets/code"
+import { log } from "@zaly/tui/widgets/log"
+import { markdown } from "@zaly/tui/widgets/markdown"
+import { show } from "@zaly/tui/widgets/show"
+import { toolPreview } from "../params.ts"
+
+const PREVIEW_LINE_LIMIT = 10
+
+/// Show the pretty printed file path in the call preview.
+export function fileCall(props: Readonly<ToolView<FileTool>>) {
+  const path = memo(() => {
+    const p = props.result?.meta?.path
+    return { path: p ? prettyPath(p) : (props.params.path ?? "") }
+  })
+  return toolPreview(props.name, path)
+}
+
+export function genericRenderer<T extends Tool = Tool>(
+  opts: {
+    limit?: number
+    lang?: ShikiLanguage
+    wrap?: WrapMode
+    header?: (view: Readonly<ToolView<T>>) => LogState | undefined
+    content?: (view: Readonly<ToolView<T>>) => string | undefined
+    style?: AnyStyle
+  } = {}
+) {
+  return {
+    call(this: void, ctx: Readonly<ToolView<T>>) {
+      return toolPreview(
+        ctx.name,
+        memo(() => ctx.params)
+      )
+    },
+    result(this: void, ctx: Readonly<ToolView<T>>, renderOpts?: ToolRenderOpts) {
+      const full = renderOpts?.full === true
+      const limit = full ? undefined : (opts.limit ?? PREVIEW_LINE_LIMIT)
+      const style = opts.style ?? { dim: opts.lang === undefined && !full, style: "code" }
+      const wrap = opts.wrap ?? "word"
+
+      const header = memo(() => opts.header?.(ctx))
+
+      const content = memo(() => {
+        const r = ctx.result
+        if (r === undefined) return ""
+        return (
+          opts.content?.(ctx) ?? stringifyContent(r.content, { markdown: opts.lang === "markdown" })
+        )
+      })
+
+      return [
+        show({ children: () => log(header()!), when: header }),
+        box(
+          { flexDirection: "column", padding: [0, 1], style, width: full ? "fill" : "fit" },
+          show(
+            { guard: content },
+            {
+              children: () => markdown(content, { cwd: ctx.cwd, limit, wrap }),
+              fallback: () =>
+                code({
+                  code: content,
+                  lang: opts.lang,
+                  limit,
+                  more: (_more, msg) => `${msg} lines`,
+                  numbered: false,
+                  style: false,
+                  wrap,
+                }),
+              when: opts.lang === "markdown",
+            }
+          )
+        ),
+      ]
+    },
+  }
+}
+
+/** Generic fallback renderer — dim text preview of the result content,
+ *  truncated to 500 chars. Used for any tool that doesn't have a
+ *  specialised renderer registered. Mirrors the behaviour the inline
+ *  result preview had before tool-renderer dispatch. */
+export const defaultRenderer = genericRenderer()

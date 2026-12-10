@@ -3,6 +3,7 @@ import type { Node } from "../core/node.ts"
 import type { Owner, Reactive } from "../core/reactive.ts"
 import type { ActionDef } from "../input/actions.ts"
 import type { TuiReporterOpts } from "../services/logger.ts"
+import type { Style } from "../style/types.ts"
 import type { Theme } from "../themes/types.ts"
 import type { RenderFrame } from "./frame.ts"
 import type { Surface } from "./surface.ts"
@@ -14,6 +15,7 @@ import { Logger } from "@zaly/shared/logger"
 import { createCtx } from "../core/ctx.ts"
 import {
   createRoot,
+  effect,
   memo,
   peek,
   provideContext,
@@ -24,13 +26,17 @@ import {
 } from "../core/reactive.ts"
 import { RenderContext } from "../core/render.ts"
 import { Actions } from "../input/actions.ts"
+import { ColorsWatcher } from "../input/colors.ts"
 import { Decoder } from "../input/decoder.ts"
 import { defaultActions } from "../input/defaults.ts"
 import { TerminalQueries } from "../input/queries.ts"
 import { InputRouter } from "../input/router.ts"
 import { TuiReporter } from "../services/logger.ts"
+import { RESET } from "../style/ansi.ts"
 import { styleBuilder as buildStyle } from "../style/builder.ts"
+import { openStyle } from "../style/style.ts"
 import { defaultTheme } from "../themes/registry.ts"
+import { updateSystemTheme } from "../themes/system.ts"
 import { Frame } from "./frame.ts"
 import { OverlaySurface } from "./overlay.ts"
 import { SelectionLayer } from "./selection.ts"
@@ -43,6 +49,9 @@ export interface RendererOptions {
   stdout?: TerminalWriter
   images?: Reactive<boolean>
   theme?: Theme
+  transparent?: Reactive<boolean>
+  /** Base colors for painted rows and cleared cells, resolved against the theme. */
+  defaultStyle?: Pick<Style, "fg" | "bg">
   /** Baseline footer height in rows — the size the footer occupies in
    *  "steady state" (no autocomplete, no transient widget growth).
    *  Stream uses `terminal.rows - fixedFooterHeight` as its commit
@@ -67,6 +76,7 @@ export type RenderEvents = {
   start: {}
   stop: {}
   dirty: {}
+  "system-theme": { theme: Theme }
 }
 
 export type SurfaceType = "stream" | "ui" | "overlay"
@@ -120,8 +130,12 @@ export class Renderer extends Emitter<RenderEvents> {
 
   readonly #decoder = new Decoder()
   readonly #stdin: TerminalReader & { setEncoding?: (enc: string) => void }
+  readonly #onUnhandledRejection = (reason: unknown): void => {
+    this.logger.child("unhandledRejection").error("Unhandled Rejection:", reason)
+  }
 
-  #theme = signal<Theme | undefined>(undefined)
+  #theme = signal<Theme>(defaultTheme)
+  readonly #transparent = signal<Reactive<boolean>>(false)
 
   /** Root Owner — every surface's function-shape `add` / `append` runs
    *  its child under this Owner via `withOwner(#rootOwner, …)`, so
@@ -129,7 +143,11 @@ export class Renderer extends Emitter<RenderEvents> {
    *  scopes) are visible to every widget body in the tree. */
   readonly #rootOwner: Owner
   #running = false
-  #escTimer: ReturnType<typeof setTimeout> | undefined
+  #terminalReleased = false
+  #colorsWatcher: ColorsWatcher | undefined
+  readonly #canQueryTerminal: boolean
+  #keyboardProbe?: AbortController
+  #inputTimer: ReturnType<typeof setTimeout> | undefined
   #rendering?: Promise<void>
   #dirty = false
   #debug = false
@@ -161,6 +179,9 @@ export class Renderer extends Emitter<RenderEvents> {
 
   constructor(opts: RendererOptions = {}) {
     super()
+    this.#canQueryTerminal = !!(
+      (opts.stdout ?? process.stdout).isTTY && (opts.stdin ?? process.stdin).isTTY
+    )
     this.terminal = new Terminal({
       altScreen: opts.altScreen,
       hookSignals: opts.hookSignals,
@@ -171,6 +192,7 @@ export class Renderer extends Emitter<RenderEvents> {
     this.frame = new Frame(this.terminal)
 
     if (opts.theme) this.#theme.set(opts.theme)
+    this.#transparent.set(() => opts.transparent ?? false)
 
     this.ui = new UI(this)
     this.stream = new Stream(this, {
@@ -194,13 +216,26 @@ export class Renderer extends Emitter<RenderEvents> {
       provideContext(RenderContext, {
         images: memo(() => unwrap(opts.images) ?? true),
         queries: this.queries,
-        style: memo(() => buildStyle(this.#theme.get())),
+        style: memo(() => buildStyle(this.theme)),
         theme: this.#theme.get,
+      })
+      effect(() => {
+        const theme = this.theme
+        const transparent = this.transparent
+        const previous = this.frame.defaultStyle
+        this.frame.setDefaultStyle(
+          openStyle({ fg: opts.defaultStyle?.fg }, theme),
+          openStyle({ bg: transparent ? undefined : opts.defaultStyle?.bg }, theme)
+        )
+        if (this.frame.defaultStyle !== previous) untrack(() => this.#schedule())
       })
       return useActiveOwner() as Owner
     })
 
-    const reporter = new TuiReporter(opts.reporter)
+    const reporter = new TuiReporter({
+      ...opts.reporter,
+      defaultStyle: { bullet: true, ...opts.reporter?.defaultStyle },
+    })
     reporter.attach({ append: (node) => this.stream.append(node) })
 
     this.logger.attach("tui", reporter)
@@ -245,26 +280,7 @@ export class Renderer extends Emitter<RenderEvents> {
     //      (`onResize`). Node state is preserved — we still have every
     //      stream node — so the re-render just replays them from
     //      scratch at the new geometry.
-    this.terminal.onResize(() => {
-      this.#ctxVersion++
-      this.#ctx = undefined
-      this.terminal.sync(() => {
-        // Drop DECSTBM so ED clears the entire display (some terminals
-        // honour the region for ED; full reset avoids ambiguity), wipe
-        // the screen, then reissue DECSTBM against the NEW row count
-        // if a footer is reserved. `setReserveBottom` would early-return
-        // (the stored `#reserveBottom` hasn't changed), so we bypass it
-        // and talk to `setScrollRegion` directly.
-        this.terminal.clearScrollRegion()
-        this.terminal.write(`${this.terminal.moveTo(1, 1)}\x1b[2J`)
-        if (this.terminal.reserveBottom > 0) {
-          this.terminal.setScrollRegion(1, this.terminal.scrollBottom)
-        }
-      })
-      this.frame.reset()
-      this.stream.onResize()
-      this.ui.onResize()
-    })
+    this.terminal.onResize(() => this.#resetPaint())
 
     this.#stdin = (opts.stdin ?? (process.stdin as unknown as TerminalReader)) as TerminalReader & {
       setEncoding?: (enc: string) => void
@@ -333,6 +349,7 @@ export class Renderer extends Emitter<RenderEvents> {
    *  bump that already happens elsewhere on theme-driven invalidation. */
   set theme(theme: Theme) {
     this.#theme.set(theme)
+    this.#syncSystemTheme()
     this.#ctxVersion++
     this.stream.invalidate()
     this.ui.invalidate()
@@ -342,7 +359,39 @@ export class Renderer extends Emitter<RenderEvents> {
 
   /** Get the current theme. (tracked) */
   get theme(): Theme {
-    return this.#theme.get() ?? defaultTheme
+    return this.#theme.get()
+  }
+
+  #syncSystemTheme() {
+    if (!this.#running || this.#terminalReleased || !this.#canQueryTerminal) {
+      this.#colorsWatcher?.stop()
+      this.#colorsWatcher = undefined
+      return
+    }
+    // Once requested, keep the palette current even while previewing another theme.
+    if (peek(this.#theme.get).id !== "system") return
+    this.#colorsWatcher ??= new ColorsWatcher(
+      this.queries,
+      this.input,
+      (sequence) => this.terminal.write(sequence),
+      (snapshot) => {
+        const theme = updateSystemTheme(snapshot)
+        const current = peek(this.#theme.get)
+        if (current.id === "system")
+          this.theme = current.shiki === "auto" ? theme : { ...theme, shiki: current.shiki }
+        void this.emit("system-theme", { theme })
+      }
+    )
+  }
+
+  /** Inherit the terminal background instead of painting the base background. */
+  set transparent(transparent: boolean) {
+    this.#transparent.set(transparent)
+  }
+
+  /** Current transparency setting. (tracked) */
+  get transparent(): boolean {
+    return unwrap(this.#transparent.get()) || this.theme.id === "system"
   }
 
   start(): void {
@@ -350,8 +399,8 @@ export class Renderer extends Emitter<RenderEvents> {
     this.#running = true
     this.terminal.start()
     this.#stdin.setEncoding?.("utf8")
-    this.#stdin.on("data", this.#onData)
-    this.#stdin.resume?.()
+    this.#attachInput()
+    this.#syncSystemTheme()
     // Mount every surface's tracked tree. Build one MountCtx per
     // surface; each shares the same underlying services (router,
     // overlay, tree walk), only the `surface` tag differs.
@@ -363,9 +412,7 @@ export class Renderer extends Emitter<RenderEvents> {
     // setInterval(() => {
     //   console.log(this.stats.get())
     // }, 5000)
-    process.on("unhandledRejection", (reason) =>
-      this.logger.child("unhandledRejection").error("Unhandled Rejection:", reason)
-    )
+    process.on("unhandledRejection", this.#onUnhandledRejection)
   }
 
   stop(): void {
@@ -375,13 +422,83 @@ export class Renderer extends Emitter<RenderEvents> {
     // chance to run before their last render.
     void this.emit("stop")
     this.#running = false
+    this.#syncSystemTheme()
+    this.#detachInput()
+    process.off("unhandledRejection", this.#onUnhandledRejection)
+    this.terminal.stop()
+  }
+
+  #attachInput(): void {
+    this.#stdin.on("data", this.#onData)
+    this.#stdin.resume?.()
+    if (!this.#canQueryTerminal) return
+    const probe = new AbortController()
+    this.#keyboardProbe = probe
+    void this.queries
+      .keyboardFlags({ signal: probe.signal })
+      .then((flags) => {
+        if (flags !== undefined && !probe.signal.aborted) this.terminal.enableKittyKeyboard()
+      })
+      .catch((error) => this.logger.child("input").debug("Kitty keyboard probe failed:", error))
+  }
+
+  #detachInput(): void {
+    this.#keyboardProbe?.abort()
+    this.#keyboardProbe = undefined
     this.#stdin.off("data", this.#onData)
     this.#stdin.pause?.()
-    if (this.#escTimer !== undefined) {
-      clearTimeout(this.#escTimer)
-      this.#escTimer = undefined
+    this.#decoder.reset()
+    if (this.#inputTimer !== undefined) {
+      clearTimeout(this.#inputTimer)
+      this.#inputTimer = undefined
     }
-    this.terminal.stop()
+  }
+
+  /** Hand the terminal to a foreground program without unmounting the UI. */
+  async withTerminal<T>(fn: () => Promise<T>): Promise<T> {
+    if (!this.#running || this.#terminalReleased) throw new Error("Terminal is not available")
+    this.#terminalReleased = true
+    this.#detachInput()
+    this.#syncSystemTheme()
+    try {
+      await this.#rendering
+      this.terminal.stop({ preserveImageData: true })
+      return await fn()
+    } finally {
+      this.#terminalReleased = false
+      if (this.running) {
+        this.terminal.start()
+        this.#attachInput()
+        this.#syncSystemTheme()
+        this.#resetPaint()
+        this.overlay.invalidate()
+        this.#schedule()
+      }
+    }
+  }
+
+  #resetPaint(): void {
+    this.#ctxVersion++
+    this.#ctx = undefined
+    this.terminal.sync(() => {
+      // Drop DECSTBM so ED clears the entire display (some terminals
+      // honour the region for ED; full reset avoids ambiguity), wipe
+      // the screen, then reissue DECSTBM against the NEW row count
+      // if a footer is reserved. `setReserveBottom` would early-return
+      // (the stored `#reserveBottom` hasn't changed), so we bypass it
+      // and talk to `setScrollRegion` directly.
+      this.terminal.clearScrollRegion()
+      const defaults = this.frame.defaultStyle
+      this.terminal.write(
+        `${defaults ? RESET + defaults : ""}${this.terminal.moveTo(1, 1)}\x1b[2J${defaults ? RESET : ""}`
+      )
+      if (this.terminal.reserveBottom > 0) {
+        this.terminal.setScrollRegion(1, this.terminal.scrollBottom)
+      }
+    })
+    this.frame.reset()
+    this.stream.onResize()
+    this.ui.onResize()
   }
 
   /** Look up a node by its `id`. Returns `undefined` if nothing matches. */
@@ -470,7 +587,7 @@ export class Renderer extends Emitter<RenderEvents> {
     // Nothing to paint until the renderer is actually running.
     // Tracked `#dirty` is preserved so `start()` picks it up via the
     // initial mount-triggered flush (or the first invalidate after).
-    if (!this.#running) return
+    if (!this.#running || this.#terminalReleased) return
     if (this.#rendering !== undefined) return
 
     this.#rendering = (async () => {
@@ -480,7 +597,7 @@ export class Renderer extends Emitter<RenderEvents> {
         // may or may not happen early enough for synchronous follow-up
         // invalidates to land in the same pass.
         await Promise.resolve()
-        while (this.#dirty && this.#running) {
+        while (this.#dirty && this.#running && !this.#terminalReleased) {
           this.#dirty = false
           try {
             this.stats.inc("render")
@@ -564,15 +681,23 @@ export class Renderer extends Emitter<RenderEvents> {
   readonly #onData = (chunk: unknown): void => {
     // stdin may deliver strings (when setEncoding was called) or Buffers.
     const text = typeof chunk === "string" ? chunk : String(chunk)
-    for (const ev of this.#decoder.feed(text)) this.input.dispatch(ev)
-    // Any pending `\x1b` will hang in the decoder until more bytes
-    // arrive. Schedule a short timer so a lone ESC keypress commits as
-    // an `esc` event rather than waiting indefinitely.
-    if (this.#escTimer !== undefined) clearTimeout(this.#escTimer)
-    this.#escTimer = setTimeout(() => {
-      this.#escTimer = undefined
-      for (const ev of this.#decoder.flush()) this.input.dispatch(ev)
-    }, 25)
-    this.#escTimer.unref()
+    for (const ev of this.#decoder.feed(text)) {
+      if (this.#terminalReleased) return
+      this.input.dispatch(ev)
+    }
+    if (this.#terminalReleased) return
+    // A paste may span many chunks; only recover once stdin goes idle.
+    // Standalone Escape needs a much shorter delay to stay responsive.
+    const pasting = this.#decoder.pasting
+    if (this.#inputTimer !== undefined) clearTimeout(this.#inputTimer)
+    this.#inputTimer = setTimeout(
+      () => {
+        this.#inputTimer = undefined
+        const events = pasting ? this.#decoder.flushPaste() : this.#decoder.flush()
+        for (const ev of events) this.input.dispatch(ev)
+      },
+      pasting ? 1000 : 25
+    )
+    this.#inputTimer.unref()
   }
 }

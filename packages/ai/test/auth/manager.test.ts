@@ -2,7 +2,7 @@ import type { Logger } from "@zaly/shared/logger"
 import type { AuthSecrets } from "../../src/auth/manager.ts"
 import type { ModelProvider, ModelSpec, ProviderOptions } from "../../src/types.ts"
 
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, test, vi } from "vitest"
@@ -105,6 +105,26 @@ describe("AuthManager store", () => {
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({})
   })
 
+  test.skipIf(process.platform === "win32")(
+    "keeps credentials private on create, refresh, and update",
+    async () => {
+      const path = authPath()
+      const auth = await AuthManager.load(path)
+      const mode = () => statSync(path).mode & 0o777
+
+      await auth.set("mock", { key: "stored", type: "api-key" })
+      expect(mode()).toBe(0o600)
+
+      chmodSync(path, 0o644)
+      const reloaded = await AuthManager.load(path)
+      expect(mode()).toBe(0o600)
+      expect(reloaded.get("mock")).toEqual({ key: "stored", type: "api-key" })
+
+      await reloaded.delete("mock")
+      expect(mode()).toBe(0o600)
+    }
+  )
+
   test("set/delete/login require a JSON store", async () => {
     const auth = AuthManager.basic()
     await expect(auth.set("mock", { key: "x", type: "api-key" })).rejects.toThrow("JSON store")
@@ -183,6 +203,65 @@ describe("AuthManager resolution", () => {
     })
   })
 
+  test("separate managers refresh a shared OAuth token only once", async () => {
+    const path = authPath()
+    const first = await AuthManager.load(path)
+    await first.set("mock", {
+      key: "expired",
+      token: { access: "expired", expires: 0, refresh: "single-use" },
+      type: "oauth",
+    })
+    const second = await AuthManager.load(path)
+    await second.set("other", { key: "keep", type: "api-key" })
+    const p = provider({
+      oauth: {
+        apiKey: (token) => ({ key: token.access, source: "oauth" }),
+        clientId: "client",
+        name: "Mock OAuth",
+        tokenUrl: "https://example.com/token",
+      },
+    })
+    const request = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () =>
+        Response.json({ access_token: "new-access", expires_in: 30, refresh_token: "new-refresh" })
+      )
+
+    const expected = { key: "new-access", source: "oauth" }
+    await expect(Promise.all([first.getAuth(p), second.getAuth(p)])).resolves.toEqual([
+      expected,
+      expected,
+    ])
+    expect(request).toHaveBeenCalledTimes(1)
+    const stored = await AuthManager.load(path)
+    expect(stored.get("mock")).toMatchObject({ token: { refresh: "new-refresh" } })
+    expect(stored.get("other")).toEqual({ key: "keep", type: "api-key" })
+  })
+
+  test("never refreshes a stale cached token after another manager logs out", async () => {
+    const path = authPath()
+    const first = await AuthManager.load(path)
+    await first.set("mock", {
+      key: "expired",
+      token: { access: "expired", expires: 0, refresh: "single-use" },
+      type: "oauth",
+    })
+    const second = await AuthManager.load(path)
+    await second.delete("mock")
+    const p = provider({
+      oauth: {
+        apiKey: (token) => ({ key: token.access, source: "oauth" }),
+        clientId: "client",
+        name: "Mock OAuth",
+        tokenUrl: "https://example.com/token",
+      },
+    })
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected refresh"))
+    await expect(first.getAuth(p)).resolves.toBeUndefined()
+    expect(first.get("mock")).toBeUndefined()
+    expect(request).not.toHaveBeenCalled()
+  })
+
   test("model apiKey object preserves headers", async () => {
     const auth = AuthManager.basic()
     const p = provider()
@@ -199,6 +278,38 @@ describe("AuthManager resolution", () => {
 })
 
 describe("AuthManager secret resolution", () => {
+  test("getSecret resolves configured, stored, and environment keys in order", async () => {
+    setEnv("TEST_SEARCH_KEY", "env-key")
+    setEnv("TEST_SEARCH_MISSING", undefined)
+    const auth = await AuthManager.load(authPath())
+    const id = "search:exa"
+    const env = ["TEST_SEARCH_KEY"]
+    await auth.set(id, { key: "stored-key", type: "api-key" })
+    await expect(auth.getSecret(id, { apiKey: "$TEST_SEARCH_KEY", env })).resolves.toEqual({
+      key: "env-key",
+      source: "config",
+    })
+    await expect(auth.getSecret(id, { apiKey: "$TEST_SEARCH_MISSING", env })).resolves.toEqual({
+      key: "stored-key",
+      source: "store",
+    })
+    await auth.delete(id)
+    await expect(auth.getSecret(id, { env })).resolves.toEqual({
+      details: "TEST_SEARCH_KEY",
+      key: "env-key",
+      source: "env",
+    })
+  })
+
+  test("getSecret can inspect credential sources without executing commands", async () => {
+    const auth = await AuthManager.load(authPath())
+    const key = "!printf resolved"
+    await auth.set("search:exa", { key, type: "api-key" })
+    await expect(auth.getSecret("search:exa", { resolve: false })).resolves.toMatchObject({
+      key,
+      source: "store",
+    })
+  })
   test("resolve expands env references and warns on missing variables", async () => {
     setEnv("TOKEN_A", "a")
     setEnv("TOKEN_B", "b")
@@ -208,28 +319,28 @@ describe("AuthManager secret resolution", () => {
     const auth = await AuthManager.load(authPath(), { logger })
 
     const secret = ["pre-$TOKEN_A-", "{TOKEN_B}"].join("$")
-    await expect(auth.resolve(secret, provider())).resolves.toBe("pre-a-b")
-    await expect(auth.resolve("$MISSING_TOKEN", provider())).resolves.toBeUndefined()
+    await expect(auth.resolve(secret, "test-secret")).resolves.toBe("pre-a-b")
+    await expect(auth.resolve("$MISSING_TOKEN", "test-secret")).resolves.toBeUndefined()
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Missing env API key"))
   })
 
   test("resolve can leave env references untouched when env is disabled", async () => {
     setEnv("TOKEN_A", "a")
     const auth = await AuthManager.load(authPath(), { env: false })
-    await expect(auth.resolve("$TOKEN_A", provider())).resolves.toBe("$TOKEN_A")
+    await expect(auth.resolve("$TOKEN_A", "test-secret")).resolves.toBe("$TOKEN_A")
   })
 
-  test("resolve runs and caches bash secrets when env resolution is disabled", async () => {
-    const auth = await AuthManager.load(authPath(), { env: false })
-    await expect(auth.resolve("!printf secret", provider())).resolves.toBe("secret")
-    await expect(auth.resolve("!printf secret", provider())).resolves.toBe("secret")
+  test("resolve runs and caches bash secrets with default options", async () => {
+    const auth = await AuthManager.load(authPath())
+    await expect(auth.resolve("!printf secret", "test-secret")).resolves.toBe("secret")
+    await expect(auth.resolve("!printf secret", "test-secret")).resolves.toBe("secret")
   })
 
   test("resolve warns and returns undefined for empty bash output", async () => {
     const warn = vi.fn()
     const logger = { warn } as unknown as Logger
     const auth = await AuthManager.load(authPath(), { env: false, logger })
-    await expect(auth.resolve("!printf ''", provider())).resolves.toBeUndefined()
+    await expect(auth.resolve("!printf ''", "test-secret")).resolves.toBeUndefined()
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Empty bash API key"))
   })
 })

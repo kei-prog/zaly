@@ -30,7 +30,8 @@ import { BaseCollection } from "@zaly/shared/collection"
 import { AuthManager } from "./auth/manager.ts"
 import { attachmentToMeta } from "./content/compose.ts"
 import { createTransform } from "./content/transform.ts"
-import { getModel, loadCatalog } from "./models/catalog.ts"
+import { getModel, loadCatalog, parseModelId } from "./models/catalog.ts"
+import { resolveReasoning } from "./models/reasoning.ts"
 import { collect } from "./provider.ts"
 import { providerRegistry } from "./providers/registry.ts"
 import { pairedToolIds } from "./tools.ts"
@@ -38,8 +39,10 @@ import { withRetry } from "./utils/retry.ts"
 
 const ATTACHMENT_KINDS: readonly Attachment["type"][] = ["image", "pdf", "audio", "video"]
 
+type AssistantMeta = NonNullable<Message<"assistant">["meta"]>
+
 export type AssistantMessage = Omit<Message<"assistant">, "meta"> & {
-  meta: Required<NonNullable<Message<"assistant">["meta"]>>
+  meta: AssistantMeta & Required<Pick<AssistantMeta, "finishReason" | "usage" | "modelId">>
 }
 
 export type ModelStreamOptions = Omit<StreamOptions, "model" | "quirks"> & CollectOptions
@@ -82,14 +85,18 @@ export class Model<T extends AnyProvider = string> {
       .map("tool-result", (part) => (toolIds.has(part.id) ? part : undefined))
       .map("tool-call", (part) => (toolIds.has(part.id) ? part : undefined))
     const ret: Message[] = []
-    const reasoning = opts.reasoning && opts.reasoning.effort !== "off"
+    const reasoning = this.spec.reasoning === true && opts.reasoning !== "off"
     for (const m of messages) {
       let mct = ct
       // Drop reasoning if model ids don't match or reasoning is disabled
-      if (m.role === "assistant" && (!reasoning || m.meta?.modelId !== this.id))
-        mct = mct.drop("reasoning")
+      if (m.role === "assistant") {
+        if (!reasoning || m.meta?.modelId !== this.id) mct = mct.drop("reasoning")
+        if (m.meta?.modelId !== this.id)
+          mct = mct.map("tool-call", ({ wire: _wire, ...part }) => part)
+      }
       const t = mct.runMessageSync(m)
-      if (t !== undefined) ret.push(t)
+      // These stages only drop parts or replace them with parts valid for the same role.
+      if (t !== undefined) ret.push(t as Message)
     }
     return ret
   }
@@ -111,7 +118,7 @@ export class Model<T extends AnyProvider = string> {
       ...opts,
       caching: opts.caching ?? true,
       maxTokens: opts.maxTokens ? Math.min(opts.maxTokens, this.spec.maxTokens) : undefined,
-      reasoning: this.spec.reasoning ? opts.reasoning : undefined,
+      reasoning: resolveReasoning(this.spec, opts.reasoning),
     }
 
     /** Apply the model-level transform to every message's content. No-op
@@ -215,8 +222,10 @@ class ModelCollection extends BaseCollection<
 > {
   #auth?: AuthManager
   #logger?: Logger
-  #catalog?: ModelCatalog
+  #catalog?: Promise<ModelCatalog>
   #json?: JsonFile<ModelsJson, ModelsJson>
+  #refreshJson = true
+  #jsonRefresh?: Promise<void>
 
   constructor(opts: ModelCtx = {}) {
     super(undefined)
@@ -227,26 +236,52 @@ class ModelCollection extends BaseCollection<
     this.on("unregister", () => this.refresh())
   }
 
-  async catalog() {
-    if (this.#catalog) return this.#catalog
-    const overrides = [...this.registered]
-    if (this.#json) {
-      try {
-        await this.#json.refresh()
-        for (const [pid, p] of Object.entries(this.#json.$))
-          overrides.push({ id: pid, ...p, source: "models.json" })
-      } catch (error) {
-        const path = prettyPath(this.#json.path)
-        this.#logger?.error(`Failed to refresh \`${path}\`:`, error)
-      }
+  async #overrides(): Promise<ProviderOverride[]> {
+    const ret = [...this.registered]
+    const json = this.#json
+    if (!json) return ret
+
+    if (this.#refreshJson) {
+      this.#refreshJson = false
+      // A new invalidation may arrive during a read. Queue it without letting
+      // two reads mutate the same JsonFile concurrently.
+      const pending = (this.#jsonRefresh ?? Promise.resolve())
+        .then(async () => {
+          try {
+            await json.refresh()
+          } catch (error) {
+            this.#logger?.error(`Failed to refresh \`${prettyPath(json.path)}\`:`, error)
+          }
+        })
+        .finally(() => {
+          if (this.#jsonRefresh === pending) this.#jsonRefresh = undefined
+        })
+      this.#jsonRefresh = pending
     }
+    await this.#jsonRefresh
+    for (const [id, provider] of Object.entries(json.$))
+      ret.push({ id, ...provider, source: "models.json" })
+    return ret
+  }
+
+  catalog(): Promise<ModelCatalog> {
+    if (this.#catalog) return this.#catalog
+    const pending = this.#buildCatalog().catch((error: unknown) => {
+      if (this.#catalog === pending) this.#catalog = undefined
+      throw error
+    })
+    return (this.#catalog = pending)
+  }
+
+  async #buildCatalog(): Promise<ModelCatalog> {
+    const overrides = await this.#overrides()
     const cat = await loadCatalog()
-    this.#catalog = await cat.fork(overrides, { logger: this.#logger })
-    return this.#catalog
+    return cat.fork(overrides, { logger: this.#logger })
   }
 
   refresh(): void {
     this.#catalog = undefined
+    this.#refreshJson = true
   }
 
   async providers(): Promise<readonly ModelProvider<true>[]> {
@@ -255,6 +290,17 @@ class ModelCollection extends BaseCollection<
   }
 
   async get(id: string): Promise<ModelSpec | undefined> {
+    const [pid] = parseModelId(id)
+    const overrides = await this.#overrides()
+    const hasOverrides = overrides.some((p) => p.id === pid)
+
+    if (!hasOverrides) {
+      // PERF: fast-path for models without provider overrides
+      const builtin = await loadCatalog()
+      const ret = builtin.get(id)
+      if (ret) return ret
+    }
+
     const cat = await this.catalog()
     return cat.get(id)
   }

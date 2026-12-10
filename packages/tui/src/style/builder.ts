@@ -1,35 +1,51 @@
 import type { Theme } from "../themes/types.ts"
-import type { AnsiColorName, BrightAnsiColorName, Color, Style } from "./types.ts"
+import type { IconName } from "./icons.ts"
+import type {
+  AnsiColorName,
+  AnyStyle,
+  BrightAnsiColorName,
+  Color,
+  Style,
+  ThemeKey,
+} from "./types.ts"
 
 import { defaultTheme } from "../themes/registry.ts"
 import { reapplyStyle, RESET } from "./ansi.ts"
+import { Icons } from "./icons.ts"
 import { openStyle, resolveStyle } from "./style.ts"
 
 type AttrName = "bold" | "dim" | "italic" | "underline" | "inverse" | "strikethrough"
 
-type AnyThemeKey = Exclude<keyof Theme, "shiki" | "$schema"> | (string & {})
-
 // Theme color slots that can chain as fg/bg. `fg`/`bg` become setter methods
 // below, so exclude them here to avoid naming collisions. `dim` is an attr on
 // the chain; users wanting theme-slot-dim for fg use `.fg("dim")`.
-type ChainSlot = Exclude<keyof Theme, "fg" | "bg" | AttrName>
+type ChainSlot<Ansi extends boolean = true> =
+  | Exclude<ThemeKey, "fg" | "bg" | AttrName>
+  | (Ansi extends true ? AnsiColorName : never)
+  | (Ansi extends true ? BrightAnsiColorName : never)
 
-type FgChainKey = AnsiColorName | BrightAnsiColorName | ChainSlot
-type BgChainKey = `bg${Capitalize<FgChainKey>}`
-type FgExtractKey = `fg${Capitalize<FgChainKey>}`
-
-export type StyleBuilder = {
+export type StyleBuilder<Ansi extends boolean = false> = {
   theme: Theme
+  readonly icons: Icons
+  icon: (name: IconName, style?: AnyStyle | false) => string
   (text: string): string
-  fg: (color: Color) => StyleBuilder
-  bg: (color: Color) => StyleBuilder
-  add: (slot?: AnyThemeKey | Style) => StyleBuilder
-  lighten: (n: number) => StyleBuilder
-  darken: (n: number) => StyleBuilder
+  fg: (color: Color<Ansi>) => StyleBuilder<Ansi>
+  bg: (color: Color<Ansi>) => StyleBuilder<Ansi>
+  add: (slot?: ThemeKey | AnyStyle) => StyleBuilder<Ansi>
+  lighten: (n: number) => StyleBuilder<Ansi>
+  darken: (n: number) => StyleBuilder<Ansi>
   // oxlint-disable-next-line typescript/consistent-indexed-object-style -- mapped over a key union, not an open string index
 } & {
-  readonly [K in AttrName | FgChainKey | BgChainKey | FgExtractKey]: StyleBuilder
+  readonly [
+    K in
+      | AttrName
+      | ChainSlot<Ansi>
+      | `bg${Capitalize<ChainSlot<Ansi>>}`
+      | `fg${Capitalize<ChainSlot<Ansi>>}`
+  ]: StyleBuilder<Ansi>
 }
+
+const defaultIcons = new Icons()
 
 /**
  * Build styled strings via chainable property access.
@@ -53,12 +69,16 @@ export type StyleBuilder = {
  *
  * Calling an empty builder is a no-op: `styleBuilder()("x")` returns `"x"` unchanged.
  */
-export function styleBuilder(theme: Theme | false = defaultTheme): StyleBuilder {
+export function styleBuilder<Ansi extends boolean = false>(
+  theme: Theme | false = defaultTheme,
+  icons = defaultIcons
+): StyleBuilder<Ansi> {
   return build({
     current: {},
+    icons,
     last: undefined,
     theme: theme === false ? { ...defaultTheme, enabled: false } : theme,
-  })
+  }) as StyleBuilder<Ansi>
 }
 
 const ATTRS = new Set<string>(["bold", "dim", "italic", "underline", "inverse", "strikethrough"])
@@ -76,6 +96,7 @@ type PendingOp = "fg" | "bg" | "darken" | "add" | "lighten"
  *  and `.alpha()`), `theme` is the resolved theme, `pending` is set
  *  on parked arg-taking chains. */
 interface BuilderState {
+  icons: Icons
   current: Style
   last: "fg" | "bg" | undefined
   theme: Theme & { enabled?: boolean }
@@ -117,31 +138,31 @@ function applyOp(fn: BuilderFn, arg: Color | number | Style | undefined): StyleB
 /** Turn a parked chain + its arg into the real child chain. */
 function fulfill(state: BuilderState, arg: unknown): StyleBuilder {
   const { current, last, theme, pending } = state
+  const nextState = { ...state, pending: undefined }
   switch (pending) {
     case "fg": {
-      return build({ current: { ...current, fg: arg as Color }, last: "fg", theme })
+      return build({ ...nextState, current: { ...current, fg: arg as Color }, last: "fg" })
     }
     case "bg": {
-      return build({ current: { ...current, bg: arg as Color }, last: "bg", theme })
+      return build({ ...nextState, current: { ...current, bg: arg as Color }, last: "bg" })
     }
     case "lighten":
     case "darken": {
-      if (last === undefined) return build({ current, last, theme })
+      if (last === undefined) return build(nextState)
       const existing = current[last]
       if (typeof existing !== "string" || existing === "inherit") {
-        return build({ current, last, theme })
+        return build(nextState)
       }
       const stripped = existing.replace(/[+-]\d+$/, "")
       const n = Math.abs(arg as number)
       const next = `${stripped}${pending === "lighten" ? "+" : "-"}${n}` as Color
-      return build({ current: { ...current, [last]: next }, last, theme })
+      return build({ ...nextState, current: { ...current, [last]: next }, last })
     }
     default: {
       // "add" — no pending pending? defaults to rebuild with undef arg.
       return build({
+        ...nextState,
         current: { ...current, ...resolveStyle(arg as string | Style | undefined, theme) },
-        last,
-        theme,
       })
     }
   }
@@ -149,30 +170,30 @@ function fulfill(state: BuilderState, arg: unknown): StyleBuilder {
 
 /** Resolve a single property access on a chain to its child chain. */
 function compileKey(state: BuilderState, key: string): StyleBuilder | undefined {
-  const { current, last, theme } = state
+  const { current, theme } = state
 
   // Arg-taking ops come back as chains parked in the `pending` state.
   if (key === "fg" || key === "bg" || key === "lighten" || key === "darken" || key === "add") {
-    return build({ current, last, pending: key, theme })
+    return build({ ...state, pending: key })
   }
 
-  if (ATTRS.has(key)) return build({ current: { ...current, [key]: true }, last, theme })
+  if (ATTRS.has(key)) return build({ ...state, current: { ...current, [key]: true } })
 
   // `bgFoo` / `fgFoo` → set the channel to the color at slot `foo`.
   // When the slot is a Style, `colorParams` extracts that channel.
   if (key.startsWith("bg") && key.length > 2 && key[2] === key[2].toUpperCase()) {
     const color = (key[2].toLowerCase() + key.slice(3)) as Color
-    return build({ current: { ...current, bg: color }, last: "bg", theme })
+    return build({ ...state, current: { ...current, bg: color }, last: "bg" })
   }
   if (key.startsWith("fg") && key.length > 2 && key[2] === key[2].toUpperCase()) {
     const color = (key[2].toLowerCase() + key.slice(3)) as Color
-    return build({ current: { ...current, fg: color }, last: "fg", theme })
+    return build({ ...state, current: { ...current, fg: color }, last: "fg" })
   }
 
   // Style-valued theme slot → merge its fields into the chain.
   // Anything else (ANSI color names, hex, unresolved slot refs) is
   // treated as a fg color by `colorParams` downstream.
-  return build({ current: { ...current, ...resolveStyle(key, theme) }, last: "fg", theme })
+  return build({ ...state, current: { ...current, ...resolveStyle(key, theme) }, last: "fg" })
 }
 
 /** Shared Proxy handler — one instance, used by every chain. Reads
@@ -185,6 +206,19 @@ const proxyHandler: ProxyHandler<BuilderFn> = {
     if (cached !== undefined) return cached
     // Parked chains can't be chained further — they're waiting for a call.
     if (target.state.pending !== undefined) return undefined
+    if (key === "icons") return target.state.icons
+    if (key === "icon") {
+      const { state } = target
+      const icon = (name: IconName, style?: AnyStyle | false) => {
+        const entry = state.icons.get(name)
+        if (!entry) return ""
+        if (style === false) return entry.symbol
+        const extra = resolveStyle(style ?? entry.style, state.theme)
+        return applyStyle({ ...state, current: { ...state.current, ...extra } }, entry.symbol)
+      }
+      Reflect.defineProperty(target, key, { value: icon })
+      return icon
+    }
     const child = compileKey(target.state, key)
     if (child === undefined) return undefined
     Reflect.defineProperty(target, key, { configurable: false, value: child, writable: false })

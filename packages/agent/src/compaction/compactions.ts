@@ -1,5 +1,6 @@
 import type { Message, ReasoningEffort } from "@zaly/ai"
 import type { Agent } from "../agent.ts"
+import type { AgentEvents } from "../events.ts"
 import type { ContextPressure } from "../types.ts"
 import type { ToolStatOptions } from "./utils.ts"
 
@@ -17,6 +18,9 @@ import {
 export type CompactionOptions = {
   enabled: boolean
   threshold?: number
+  /** Prepare and apply automatic compaction without pausing the foreground loop. */
+  backgroundEnabled?: boolean
+  backgroundThreshold?: number
   /** Existing messages up to this many tokens will be preserved in the context */
   keepTokens: number
   maxToolResultLen: number
@@ -26,9 +30,12 @@ export type CompactionOptions = {
   signal?: AbortSignal
   reasoning?: ReasoningEffort
   trigger?: "manual" | "auto"
+  background?: boolean
 }
 
 const defaults: CompactionOptions = {
+  backgroundEnabled: true,
+  backgroundThreshold: 0.9,
   bash: { limit: 50, minCount: 2, minScore: 0.5, sort: "score" },
   enabled: true,
   files: { limit: 50, minCount: 1, minScore: 0.5, sort: "score" },
@@ -48,40 +55,105 @@ export class Compaction {
     this.#opts = { ...defaults, ...opts }
   }
 
-  async compact(pressure: ContextPressure): Promise<void> {
-    const { session } = this.#agent
+  async #setup(session: Agent["session"], pressure: ContextPressure) {
+    const snapshot = [...session.messages]
+    if (!snapshot.length) return
+
+    const nodes = await session.nodes()
+    const messageIds = new Set(snapshot.map((m) => m.id).filter((id): id is string => !!id))
 
     const masker = await this.#agent.ctx.masker()
+    this.#opts.signal?.throwIfAborted()
+    const masked = masker ? await masker.mask(snapshot, pressure) : snapshot
+    this.#opts.signal?.throwIfAborted()
 
-    const messages = masker ? await masker.mask(session.messages, pressure) : session.messages
+    const tail = messageTail(masked, { keepTokens: this.#opts.keepTokens })
+    const prefix = [...structuredClone(tail.length > 0 ? masked.slice(0, -tail.length) : masked)]
+    let prefixSnapshot = snapshot.slice(0, prefix.length)
 
-    const now = performance.now()
-
-    const tail = messageTail(messages, { keepTokens: this.#opts.keepTokens })
-    const older = tail.length > 0 ? messages.slice(0, -tail.length) : messages
-
-    if (older.length === 0) return
-
-    const conversation = extractConversation(
-      // Conversation summary is based on the older messages, not the tail — the tail is what we keep
-      older,
-      { maxToolResultLen: this.#opts.maxToolResultLen }
-    )
-
-    const bashUsage = formatBashUsage(extractBashUsage(messages, this.#opts.bash))
-    const fileUsage = formatFileUsage(extractFileUsage(messages, this.#opts.files))
-
-    const request: Message<"user"> = {
-      content: [
-        { text: conversation, type: "text" },
-        { text: fileUsage, type: "text" },
-        { text: bashUsage, type: "text" },
-        { text: SUMMARY_PROMPT, type: "text" },
-      ],
-      role: "user",
+    const event: AgentEvents["compact-before"] = {
+      active: structuredClone(snapshot),
+      background: this.#opts.background ?? false,
+      bashUsage: extractBashUsage(prefixSnapshot, this.#opts.bash),
+      contextSize: pressure.used,
+      fileUsage: extractFileUsage(prefixSnapshot, this.#opts.files),
+      messages: prefix,
+      nodes: structuredClone(nodes),
+      signal: this.#opts.signal,
+      trigger: this.#opts.trigger ?? "manual",
     }
 
-    const summary = await this.#summarize(request)
+    if (!(await this.#agent.emitSerial("compact-before", event))) return
+    this.#opts.signal?.throwIfAborted()
+
+    if (event.messages.length === 0) return
+
+    const to =
+      event.messages.findLast((m) => messageIds.has(m.id ?? ""))?.id ?? prefixSnapshot.at(-1)?.id
+    if (!to) return
+    const from = snapshot[0]?.id
+    if (!from) throw new Error("Compaction snapshot messages must have IDs")
+
+    prefixSnapshot = []
+    for (const m of snapshot) {
+      prefixSnapshot.push(m)
+      if (m.id === to) break
+    }
+
+    return {
+      bashUsage: extractBashUsage(prefixSnapshot, this.#opts.bash),
+      contextSize: event.contextSize,
+      fileUsage: extractFileUsage(prefixSnapshot, this.#opts.files),
+      from,
+      instructions: event.instructions,
+      messages: event.messages,
+      summary: event.summary,
+      to,
+    }
+  }
+
+  async compact(pressure: ContextPressure): Promise<void> {
+    const now = performance.now()
+    const { model, session } = this.#agent
+    if (!model) throw new Error("model must be loaded to compact")
+
+    const input = await this.#setup(session, pressure)
+    if (!input) return
+
+    const bashUsage = formatBashUsage(input.bashUsage)
+    const fileUsage = formatFileUsage(input.fileUsage)
+
+    let summary = input.summary
+
+    if (!summary) {
+      // Conversation summary is based on the older messages, not the tail — the tail is what we keep
+      const conversation = extractConversation(input.messages, {
+        maxToolResultLen: this.#opts.maxToolResultLen,
+      })
+
+      const instructions = input.instructions?.trim()
+      const request: Message<"user"> = {
+        content: [
+          { text: conversation, type: "text" },
+          { text: fileUsage, type: "text" },
+          { text: bashUsage, type: "text" },
+          ...(instructions
+            ? [
+                {
+                  text: `Additional compaction instructions:\n${instructions}`,
+                  type: "text" as const,
+                },
+              ]
+            : []),
+          { text: SUMMARY_PROMPT, type: "text" },
+        ],
+        role: "user",
+      }
+
+      summary = await this.#summarize(request, model, session.id)
+      this.#opts.signal?.throwIfAborted()
+    }
+
     // The bash + file usage tables are deterministic, ground-truth signals
     // — pricier to ask the model to reproduce than to copy verbatim. Carry
     // them through to the resumed agent so it has the same working-set
@@ -93,31 +165,39 @@ export class Compaction {
         { text: fileUsage, type: "text" },
         { text: bashUsage, type: "text" },
       ],
-      meta: { kind: "compaction-summary" },
+      kind: "compaction-summary",
       role: "system",
     }
+
+    if (this.#agent.session !== session) throw new Error("Compaction session changed")
     await session.compact({
       durationMs: Math.round(performance.now() - now),
-      preTokens: this.#agent.contextSize,
+      from: input.from,
+      preTokens: input.contextSize,
+      signal: this.#opts.signal,
       summary: summaryMessage,
-      tail: tail.length,
+      to: input.to,
       trigger: this.#opts.trigger,
     })
+    const masker = await this.#agent.ctx.masker()
     masker?.reset()
   }
 
-  async #summarize(message: Message<"user">): Promise<string> {
-    const model = this.#agent.model
-    if (!model) throw new Error("model must be loaded to compact")
+  async #summarize(
+    message: Message<"user">,
+    model: NonNullable<Agent["model"]>,
+    sessionId: string
+  ): Promise<string> {
     const m = await model.stream(
       {
         messages: [message],
         prompt: [SYSTEM_PROMPT],
+        sessionId,
       },
       {
         caching: false,
         maxTokens: this.#opts.summaryTokens,
-        reasoning: this.#opts.reasoning ? { effort: this.#opts.reasoning } : undefined,
+        reasoning: this.#opts.reasoning,
         signal: this.#opts.signal,
       }
     )

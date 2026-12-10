@@ -49,7 +49,7 @@ export function formatText(
       const stripped = stripAnsi(line)
 
       // Long line that ends in (ansi) whitespace, so just strip
-      if (stripped.slice(opts.width).trim() === "") {
+      if (stringWidth(stripped.trimEnd()) <= opts.width) {
         ret.push(sliceAnsi(line, 0, opts.width))
         continue
       }
@@ -63,8 +63,11 @@ export function formatText(
       // * preserve indentation when enabled
       // * pad wrapped lines with bg color if padding is enabled and the line is short
       for (let r = 0; r < wrapped.length; r++) {
-        let row = r > 0 && wrapped[r].startsWith(" ") ? wrapped[r].slice(1) : wrapped[r]
-        if (row === "" && r > 0 && r < wrapped.length - 1) continue
+        let row = wrapped[r]
+        if (r > 0) {
+          if (stripAnsi(row).startsWith(" ")) row = sliceAnsi(row, 1)
+          if (r < wrapped.length - 1 && stripAnsi(row) === "") continue
+        }
         if (indent) row = `${indent}${row}`
         if (opts.wrapBg) {
           const rowWidth = stringWidth(row)
@@ -109,18 +112,22 @@ export function formatLines(
     numberOffset?: number
     maxLineLength?: number
     offset?: number
+    /** Positive selects the head; negative selects the tail after applying offset. */
     limit?: number
     more?: false | ((more: number, msg: string) => string)
     style?: StyleBuilder
   } = {}
 ): string[] {
-  const lines = (typeof text === "string" ? splitAnsi(text) : text).map((line) => expandTabs(line))
-  const offset = clamp(opts.offset ?? 0, 0, lines.length - 1)
-  const limit = clamp(opts.limit ?? lines.length, 1, lines.length - offset)
+  const lines = typeof text === "string" ? splitAnsi(text) : text
+  const tail = (opts.limit ?? 0) < 0
+  let offset = clamp(opts.offset ?? 0, 0, Math.max(0, lines.length - 1))
+  const limit = clamp(Math.abs(opts.limit ?? lines.length), 1, lines.length - offset)
+  if (tail) offset = lines.length - limit
   const ellipsis = opts.style?.(ELLIPSIS) ?? ELLIPSIS
-  let slice = lines
-    .slice(offset, offset + limit)
-    .map((line) => (opts.maxLineLength ? truncateAnsi(line, opts.maxLineLength, ellipsis) : line))
+  let slice = lines.slice(offset, offset + limit).map((line) => {
+    line = expandTabs(line)
+    return opts.maxLineLength ? truncateAnsi(line, opts.maxLineLength, ellipsis) : line
+  })
 
   const numberOffset = opts.numberOffset ?? offset + 1
   const gutterWidth = String(numberOffset + slice.length - 1).length + 2
@@ -139,15 +146,46 @@ export function formatLines(
     more = opts.more?.(moreN, more) ?? more
     if (opts.numbered) {
       const moreGutter = `${"…".padStart(gutterWidth - 2)} │`
-      slice.push(`${opts.style?.(moreGutter) ?? moreGutter} ${opts.style?.(more) ?? more}`)
-    } else slice.push(opts.style?.(more) ?? more)
+      more = `${opts.style?.(moreGutter) ?? moreGutter} ${opts.style?.(more) ?? more}`
+    } else more = opts.style?.(more) ?? more
+    if (tail) slice.unshift(more)
+    else slice.push(more)
   }
 
   return slice
 }
 
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+
 function maxContent(text: string): number {
   return text.split("\n").reduce((m, line) => Math.max(m, stringWidth(line)), 0)
+}
+
+function minWordWidth(text: string): number {
+  const plain = hasAnsi(text) ? stripAnsi(text) : text
+  // Fast path for pure ASCII: words only break on whitespace.
+  if (!/[^\x00-\x7f]/.test(plain)) {
+    return plain.split(/\s+/).reduce((m, word) => Math.max(m, word.length), 0)
+  }
+  // Wide graphemes (CJK, fullwidth punctuation, emoji) can break on either side,
+  // while narrow non-whitespace runs stay together as a single word.
+  let max = 0
+  let run = 0
+  for (const { segment } of graphemeSegmenter.segment(plain)) {
+    if (/\s/.test(segment)) {
+      run = 0
+      continue
+    }
+    const w = stringWidth(segment)
+    if (w > 1) {
+      run = 0
+      if (w > max) max = w
+    } else if (w > 0) {
+      run += w
+      if (run > max) max = run
+    }
+  }
+  return max
 }
 
 function minContent(text: string, mode: WrapMode): number | undefined {
@@ -160,7 +198,7 @@ function minContent(text: string, mode: WrapMode): number | undefined {
     } // can break anywhere → 1cell floor
     case "word": {
       // longest unbreakable run
-      return text.split(/\s+/).reduce((m, word) => Math.max(m, stringWidth(word)), 0)
+      return minWordWidth(text)
     }
     default: {
       mode satisfies never // future modes get caught at type-check time
@@ -176,16 +214,6 @@ export function calcLayout(text: string, opts: { wrap?: WrapMode } = {}): Layout
     minWidth: minContent(text, opts.wrap ?? "word") ?? width,
     width,
   }
-}
-
-export function countLines(text: string): number {
-  let count = 0
-  let pos = text.indexOf("\n")
-  while (pos !== -1) {
-    count++
-    pos = text.indexOf("\n", pos + 1)
-  }
-  return count
 }
 
 export function capitalize(s: string): string {

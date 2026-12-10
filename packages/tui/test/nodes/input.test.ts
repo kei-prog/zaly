@@ -1,5 +1,6 @@
 import type { RoutedKey, RoutedPaste } from "../../src/input/router.ts"
 
+import { stripAnsi } from "@zaly/shared/ansi"
 import { describe, expect, test } from "vitest"
 import { createCtx } from "../../src/core/ctx.ts"
 import { Actions } from "../../src/input/actions.ts"
@@ -44,6 +45,65 @@ function cursorCtx(width = 40) {
     s === " " ? "█" : s.toUpperCase()
   return ret
 }
+
+const clusters = [
+  { name: "surrogate pair", text: "😀", width: 2 },
+  { name: "ZWJ emoji", text: "👩‍💻", width: 2 },
+  { name: "variation-selector emoji", text: "❤️", width: 2 },
+  { name: "skin-tone emoji", text: "👍🏽", width: 2 },
+  { name: "flag", text: "🇰🇷", width: 2 },
+  { name: "combining mark", text: "e\u0301", width: 1 },
+]
+
+function markedCursorCtx(width = 40) {
+  const ret = ctx(width)
+  ;(ret.style as { inverse: (s: string) => string }).inverse = (s: string) => `<${s}>`
+  return ret
+}
+
+describe("Input — grapheme editing", () => {
+  test.each(clusters)("moves over a complete $name", ({ text }) => {
+    const n = input({ value: `a${text}b`, cursor: 1 })
+    n.actions["input.cursorRight"]()
+    expect(n.state.cursor).toBe(1 + text.length)
+    n.actions["input.cursorLeft"]()
+    expect(n.state.cursor).toBe(1)
+  })
+
+  test.each(clusters)("deletes a complete $name in either direction", ({ text }) => {
+    const back = input({ value: `a${text}b`, cursor: 1 + text.length })
+    back.actions["input.deleteCharBack"]()
+    expect(back.state.value).toBe("ab")
+    expect(back.state.cursor).toBe(1)
+    const forward = input({ value: `a${text}b`, cursor: 1 })
+    forward.actions["input.deleteCharForward"]()
+    expect(forward.state.value).toBe("ab")
+    expect(forward.state.cursor).toBe(1)
+  })
+
+  test.each(clusters)("snaps an interior $name cursor before inserting", ({ text }) => {
+    const n = input({ value: `a${text}b`, cursor: 2 })
+    n.insert("x")
+    expect(n.state.value).toBe(`ax${text}b`)
+    expect(n.state.cursor).toBe(2)
+  })
+
+  test.each(clusters)("word deletion keeps $name intact at its boundary", ({ text }) => {
+    const n = input({ value: `${text} word`, cursor: text.length + 5 })
+    n.actions["input.deleteWordBack"]()
+    expect(n.state.value).toBe(`${text} `)
+    expect(n.state.cursor).toBe(text.length + 1)
+    n.actions["input.deleteWordBack"]()
+    expect(n.state.value).toBe("")
+  })
+
+  test("insertion that joins the next combining mark leaves the cursor at a boundary", () => {
+    const n = input({ value: "\u0301x", cursor: 0 })
+    n.insert("e")
+    expect(n.state.value).toBe("e\u0301x")
+    expect(n.state.cursor).toBe(2)
+  })
+})
 
 describe("Input — initial state", () => {
   test("defaults to empty value and cursor=0", () => {
@@ -123,6 +183,47 @@ describe("Input.actions — cursor motion", () => {
     expect(n.state.cursor).toBe(2)
   })
 
+  test("cursorUp preserves the visual column across a double-width character", () => {
+    const n = input({ cursor: 5, value: "가x\nabc" })
+    n.actions["input.cursorUp"]()
+    expect(n.state.cursor).toBe(1)
+  })
+
+  test.each(clusters)("cursorUp lands after a complete $name", ({ text, width }) => {
+    const value = `${text}x\nabc`
+    const n = input({ cursor: text.length + 2 + width, value })
+    n.actions["input.cursorUp"]()
+    expect(n.state.cursor).toBe(text.length)
+  })
+
+  test.each(clusters)("cursorDown lands after a complete $name", ({ text, width }) => {
+    const n = input({ cursor: width, value: `abc\n${text}x` })
+    n.actions["input.cursorDown"]()
+    expect(n.state.cursor).toBe(4 + text.length)
+  })
+
+  test.each(clusters.filter(({ width }) => width === 2))(
+    "vertical movement never lands inside a $name",
+    ({ text }) => {
+      const n = input({ cursor: 1, value: `abc\n${text}x` })
+      n.actions["input.cursorDown"]()
+      expect(n.state.cursor).toBe(4)
+      n.actions["input.cursorUp"]()
+      expect(n.state.cursor).toBe(1)
+    }
+  )
+
+  test.each(clusters)(
+    "preserves the preferred column from a $name across a short line",
+    ({ text, width }) => {
+      const n = input({ cursor: text.length, value: `${text}x\nq\nabc` })
+      n.actions["input.cursorDown"]()
+      expect(n.state.cursor).toBe(text.length + 3)
+      n.actions["input.cursorDown"]()
+      expect(n.state.cursor).toBe(text.length + 4 + width)
+    }
+  )
+
   test("cursorUp clamps to end of prev line when col exceeds it", () => {
     const n = input({ cursor: 9, value: "ab\nlonger" })
     n.actions["input.cursorUp"]()
@@ -139,6 +240,12 @@ describe("Input.actions — cursor motion", () => {
     const n = input({ cursor: 1, value: "abcd\nefgh" })
     n.actions["input.cursorDown"]()
     expect(n.state.cursor).toBe(6)
+  })
+
+  test("cursorDown preserves the visual column across a double-width character", () => {
+    const n = input({ cursor: 2, value: "abc\n가x" })
+    n.actions["input.cursorDown"]()
+    expect(n.state.cursor).toBe(5)
   })
 
   test("cursorDown on the last line is a no-op", () => {
@@ -279,6 +386,79 @@ describe("Input.actions — word deletion", () => {
     n.actions["input.deleteCharForward"]()
     expect(n.state.value).toBe("x")
     expect(n.state.cursor).toBe(1)
+  })
+})
+
+describe("Input.paste", () => {
+  const text = "a\nb\nc\nd\ne\nf"
+
+  test("pasting the same text after its marker expands it in place", () => {
+    const n = input({ cursor: 1, value: "xy" })
+    n.paste(text)
+    expect(n.state.value).toBe("x[Pasted text #1 +6 lines]y")
+    n.paste(text)
+    expect(n.state.value).toBe(`x${text}y`)
+    expect(n.state.cursor).toBe(1 + text.length)
+    expect(n.consume()).toEqual({ attachments: [], value: `x${text}y` })
+  })
+
+  test("pasting elsewhere or with different text inserts a new marker", () => {
+    const n = input()
+    const other = text.toUpperCase()
+    n.paste(text)
+    const afterFirst = n.state.cursor
+    n.paste(other)
+    n.state.cursor = 0
+    n.paste(text)
+    expect(n.state.value).toBe(
+      "[Pasted text #3 +6 lines][Pasted text #1 +6 lines][Pasted text #2 +6 lines]"
+    )
+    n.state.cursor! += afterFirst!
+    n.paste(text)
+    n.paste(other)
+    expect(n.state.value).toBe(
+      `[Pasted text #3 +6 lines]${text}[Pasted text #4 +6 lines][Pasted text #2 +6 lines]`
+    )
+    expect(n.consume().value).toBe(text + text + other + other)
+  })
+})
+
+describe("Input.edit", () => {
+  test("expands pasted text, preserves retained attachments, and does not submit", async () => {
+    const pasted = "a\nb\nc\nd\ne\nf $&"
+    const seen: string[] = []
+    const n = input()
+    const kept = {
+      data: new Uint8Array(),
+      format: "plain",
+      path: "/tmp/keep.txt",
+      type: "text",
+    } as const
+    n.paste(pasted)
+    n.attach(kept)
+    n.attach({ data: new Uint8Array(), format: "png", path: "/tmp/drop.png", type: "image" })
+    const submitted: string[] = []
+    n.on("submit", ({ value }) => submitted.push(value))
+    await n.edit(async (draft) => {
+      seen.push(draft)
+      return `Edited: ${draft.replace("[Image #3]", "")}`
+    })
+    expect(seen).toEqual([`${pasted}[Text #2 keep.txt][Image #3]`])
+    expect(n.state.cursor).toBe(n.state.value?.length)
+    expect(submitted).toEqual([])
+    expect(n.consume()).toMatchObject({
+      attachments: [kept],
+      value: `Edited: ${pasted}[Text #2 keep.txt]`,
+    })
+  })
+
+  test("leaves the original draft and staged paste untouched when editing is cancelled", async () => {
+    const n = input()
+    const pasted = "a\nb\nc\nd\ne\nf"
+    n.paste(pasted)
+    await n.edit(() => undefined)
+    expect(n.state.value).toBe("[Pasted text #1 +6 lines]")
+    expect(n.consume().value).toBe(pasted)
   })
 })
 
@@ -508,6 +688,23 @@ describe("Input — render", () => {
     expect(rows).toEqual(["asdasdaddd", "sdss", "█", "sss kkkdddd"])
   })
 
+  test("renders the cursor after a double-width character", async () => {
+    const n = input({ cursor: 1, value: "가a" })
+    n.mount(mockMountCtx("ui"))
+    void n.emit("focus")
+
+    const rows = await n.render(markedCursorCtx(20))
+
+    expect(rows).toEqual(["가<a>"])
+  })
+
+  test.each(clusters)("renders the cursor after a complete $name", async ({ text }) => {
+    const n = input({ cursor: text.length, value: `${text}a` })
+    n.mount(mockMountCtx("ui"))
+    void n.emit("focus")
+    expect(await n.render(markedCursorCtx(20))).toEqual([`${text}<a>`])
+  })
+
   test("cursorLeft from the end of a multiline input visibly moves onto the last char", async () => {
     const value = "one\ntwo\nthree\nfour"
     const n = input({ cursor: value.length, value })
@@ -553,6 +750,63 @@ describe("Input — render", () => {
     expect(rows.length).toBeGreaterThan(1)
     expect(rows.join("")).toContain("hello")
     expect(rows.join("")).toContain("world")
+  })
+
+  test("a long draft stays intact and scrolls to keep the cursor in view", async () => {
+    const value = "one\ntwo\nthree\nfour\nfive"
+    const n = input({ maxHeight: 3, value })
+    n.mount(mockMountCtx("ui"))
+    void n.emit("focus")
+    const renderCtx = cursorCtx(20)
+    const visible = async () => {
+      const rows = await n.render(renderCtx)
+      return rows.map((row) => stripAnsi(row))
+    }
+    expect(await visible()).toEqual(["four", "five█", "↑ 3"])
+    n.state.cursor = 0
+    expect(await visible()).toEqual(["One", "two", "↓ 3"])
+    n.actions["input.cursorDown"]()
+    n.actions["input.cursorDown"]()
+    expect(await visible()).toEqual(["two", "Three", "↑ 1  ↓ 2"])
+    expect(n.consume().value).toBe(value)
+  })
+
+  test("vertical movement follows soft wraps before recalling history", async () => {
+    const n = input({ cursor: 13, history: ["previous"], maxHeight: 2, value: "hello world again" })
+    await n.render(ctx(6))
+    n.actions["input.cursorUp"]()
+    expect(n.state.cursor).toBe(7)
+    n.actions["input.cursorUp"]()
+    expect(n.state.cursor).toBe(1)
+    n.actions["input.cursorDown"]()
+    expect(n.state.cursor).toBe(7)
+    await n.render(ctx(40))
+    n.actions["input.cursorUp"]()
+    expect(n.state.value).toBe("previous")
+  })
+
+  test("styled wrapping uses the same rows as cursor navigation", async () => {
+    const n = input({
+      cursor: 6,
+      format: (value) => `\x1b[1m${value}\x1b[22m`,
+      value: "hello world",
+    })
+    n.mount(mockMountCtx("ui"))
+    void n.emit("focus")
+    const rows = await n.render(cursorCtx(5))
+    expect(rows.map((row) => stripAnsi(row))).toEqual(["hello", "World"])
+    n.actions["input.cursorUp"]()
+    expect(n.state.cursor).toBe(0)
+  })
+
+  test("a one-row viewport keeps the cursor visible without an overflow indicator", async () => {
+    const n = input({ cursor: 0, maxHeight: 1, value: "one\ntwo" })
+    n.mount(mockMountCtx("ui"))
+    void n.emit("focus")
+    const renderCtx = cursorCtx(20)
+    expect(await n.render(renderCtx)).toEqual(["One"])
+    n.actions["input.cursorDown"]()
+    expect(await n.render(renderCtx)).toEqual(["Two"])
   })
 
   test("row width matches ctx width (padded)", async () => {

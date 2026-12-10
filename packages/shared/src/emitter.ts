@@ -72,10 +72,10 @@ const ANY = Symbol("any")
  *  Listener throws are caught and surfaced via `onEmitError` (silent
  *  if unset) so a buggy subscriber never takes down the emitter loop.
  *
- *  Wildcard subscriptions go through `.onAny(fn)` — those receive a
- *  synthesized `{ type, ...payload }` envelope and fire *before* typed
- *  listeners on every emit, in registration order within the wildcard
- *  bucket. */
+ *  Wildcard subscriptions go through `.onAny(fn)` — those receive the
+ *  same payload object, tagged with `type`, and run after typed listeners
+ *  in registration order within each bucket. Serial emission awaits all
+ *  typed listeners before running wildcard listeners. Payload getters survive. */
 class BaseEmitter<T extends EventMap = EventMap> {
   readonly #listeners = new Map<string | symbol, Set<AnyListener>>()
   readonly #wrappers = new WeakMap<AnyListener, AnyListener>()
@@ -131,8 +131,8 @@ class BaseEmitter<T extends EventMap = EventMap> {
     return this.#delete(type, fn as AnyListener)
   }
 
-  /** Subscribe to every event. The listener receives a tagged-union
-   *  `{ type, ...payload }` envelope synthesized at dispatch time.
+  /** Subscribe to every event. Receives the original payload tagged with
+   *  `type`, preserving getters and identity across typed/wildcard listeners.
    *  Useful for logging, replay, or policy state machines that switch
    *  on `event.type`. */
   onAny(fn: Listener<Envelope<T>, this>, opts?: ListenerOpts): this {
@@ -161,13 +161,13 @@ class BaseEmitter<T extends EventMap = EventMap> {
     opts: { serial?: boolean } = {},
     ...args: EmitArgs<T[K]>
   ): Promise<boolean> {
-    const todo = [...(this.#listeners.get(ANY) ?? []), ...(this.#listeners.get(type) ?? [])]
-    if (!todo.length) return true
+    const todo = [...(this.#listeners.get(type) ?? []), ...(this.#listeners.get(ANY) ?? [])]
 
     const event = (args[0] ?? {}) as T[K] as EventOf<T, K>
     event.type = type
     const outer = (event as { signal?: AbortSignal }).signal
     if (outer?.aborted) return false
+    if (!todo.length) return true
 
     const ctrl = new AbortController()
     const signal = outer ? AbortSignal.any([outer, ctrl.signal]) : ctrl.signal

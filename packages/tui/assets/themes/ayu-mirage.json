@@ -1,0 +1,106 @@
+{
+  "$schema": "https://raw.githubusercontent.com/folke/zaly/main/packages/tui/assets/schemas/theme.schema.json",
+  "id": "ayu-mirage",
+  "name": "Ayu Mirage",
+  "shiki": "ayu-mirage",
+  "bg": "#1f2430",
+  "fg": "#cccac2",
+  "primary": "#ffcc66",
+  "accent": "#ffcc66",
+  "success": "#87d96c",
+  "info": "#93e2c8",
+  "warn": "#ffcc66",
+  "error": "#ff6666",
+  "selection": {
+    "bg": "#274364"
+  },
+  "diffAdd": {
+    "bg": "#2c3a37"
+  },
+  "diffDel": {
+    "bg": "#392e3a"
+  },
+  "syntaxBoolean": {
+    "fg": "#dfbfff"
+  },
+  "syntaxBracket": {
+    "fg": "#cccac2"
+  },
+  "syntaxConstant": {
+    "fg": "#cccac2"
+  },
+  "syntaxDelimiter": {
+    "fg": "#989996"
+  },
+  "syntaxField": {
+    "fg": "#cccac2"
+  },
+  "syntaxFunction": {
+    "fg": "#ffcd66"
+  },
+  "syntaxNumber": {
+    "fg": "#dfbfff"
+  },
+  "syntaxSpecial": {
+    "fg": "#ffa659"
+  },
+  "syntaxString": {
+    "fg": "#d5ff80"
+  },
+  "border": "#171b24",
+  "comment": {
+    "fg": "#6e7c8f",
+    "italic": true
+  },
+  "mdHeading": {
+    "bold": true,
+    "fg": "#d5ff80"
+  },
+  "mdHeading1": {
+    "bold": true,
+    "fg": "#d5ff80"
+  },
+  "mdHeading2": {
+    "bold": true,
+    "fg": "#d5ff80"
+  },
+  "mdHeading3": {
+    "bold": true,
+    "fg": "#d5ff80"
+  },
+  "mdHeading4": {
+    "bold": true,
+    "fg": "#d5ff80"
+  },
+  "mdHeading5": {
+    "bold": true,
+    "fg": "#d5ff80"
+  },
+  "mdHeading6": {
+    "bold": true,
+    "fg": "#d5ff80"
+  },
+  "mdBold": {
+    "bold": true,
+    "fg": "#f28779"
+  },
+  "mdItalic": {
+    "fg": "#f28779",
+    "italic": true
+  },
+  "mdLink": {
+    "fg": "#5ccfe6"
+  },
+  "mdQuote": {
+    "fg": "#95e6cb",
+    "italic": true
+  },
+  "mdListBullet": {
+    "fg": "#ffcd66"
+  },
+  "mdHr": {
+    "bold": true,
+    "fg": "#6e7c8f",
+    "bg": "#292e39"
+  }
+}

@@ -1,53 +1,55 @@
-import type { Session, SessionInfo, SessionNode } from "@zaly/agent/session"
+import type { SessionInfo, SessionNode } from "@zaly/agent/session"
 import type { Message, TextPart, Usage } from "@zaly/ai"
 import type { AnyStyle, RenderCtx } from "@zaly/tui"
 import type { Option } from "@zaly/tui/widgets/select"
 import type { TreeItem } from "@zaly/tui/widgets/tree"
-import type { Flags } from "../types.ts"
 import type { App } from "./app.ts"
 
-import { loadSession, resumeSession } from "@zaly/agent/session"
-import { formatNumber, normPath, prettyPath, safeStatAsync } from "@zaly/shared"
-import { toolParams } from "../widgets/params.ts"
-
-export async function bootstrapSession(flags: Flags): Promise<Session> {
-  const filter = flags.session ?? normPath()
-
-  if (flags.new) return await loadSession()
-
-  const s = flags.session ? await safeStatAsync(flags.session) : undefined
-
-  if (s?.isFile()) {
-    const path = flags.session!
-
-    if (isClaudePath(path)) {
-      const { loadClaudeSession } = await import("@zaly/agent/session/claude")
-      const loaded = await loadClaudeSession(path)
-      const session = await loadSession()
-      // oxlint-disable-next-line no-await-in-loop
-      for (const m of loaded.messages) await session.add(m)
-      return session
-    }
-
-    return await loadSession({ path })
-  }
-
-  const session = await resumeSession(filter)
-
-  if (!session && flags.session) throw new Error(`No session found for \`${flags.session}\``)
-
-  return session ?? (await loadSession())
-}
-
-function isClaudePath(p: string): boolean {
-  // `~/.claude/projects/<encoded>/<id>.jsonl` is Claude Code's layout.
-  return /(?:^|\/)\.claude\/projects\//.test(p)
-}
+import { Session } from "@zaly/agent/session"
+import { formatNumber, normPath, prettyPath } from "@zaly/shared"
+import { switchSession } from "../core/session.ts"
+import { toolParams } from "./widgets/params.ts"
 
 type SessionItem = Option & { value: SessionInfo }
 
 export async function pickSession(app: App) {
-  const { listSessions, Session } = await import("@zaly/agent/session")
+  const acp = app.acp
+  if (acp) {
+    if (!acp.supportsListSessions || !acp.supportsLoadSession) {
+      app.notify(`\`${acp.agent.label}\` does not support listing/resuming sessions via ACP.`, {
+        level: "info",
+      })
+      return
+    }
+    const { formatRelativeTime } = await import("@zaly/shared")
+    const sessions = await app.withLoading(() => acp.listSessions())
+    if (sessions.length === 0) {
+      app.ctx.info("No ACP sessions found in this workspace.")
+      return
+    }
+    const items = sessions.map((s) => {
+      const ts = s.updatedAt ? Date.parse(s.updatedAt) : Number.NaN
+      const when = Number.isFinite(ts) ? formatRelativeTime(ts) : undefined
+      return {
+        desc: [when, s.sessionId.slice(0, 8)].filter(Boolean).join(" · "),
+        sessionId: s.sessionId,
+        text: (s.title?.trim() ?? "") !== "" ? s.title!.trim() : s.sessionId,
+        title: s.title,
+      }
+    })
+    const active = items.findIndex((i) => i.sessionId === acp.sessionId)
+    const ret = await app.pick({
+      active: active !== -1 ? active : undefined,
+      items,
+      sort: false,
+      title: `Resume session (${acp.agent.label})`,
+    })
+    if (!ret) return
+    await app.withLoading(() => acp.loadSession(ret.sessionId, { title: ret.title }))
+    return
+  }
+
+  const { listSessions } = await import("@zaly/agent/session")
   const { stringifyContent } = await import("@zaly/ai")
   const { formatRelativeTime, formatSize } = await import("@zaly/shared")
   const sessions = await listSessions({
@@ -72,18 +74,7 @@ export async function pickSession(app: App) {
   })
   const ret = await app.pick({ items, sort: true })
   if (!ret) return
-  await switchSession(ret.value, app)
-}
-
-export async function switchSession(opts: SessionInfo | undefined, app: App) {
-  const { replay } = await import("./replay.ts")
-  const s = await loadSession(opts)
-  app.renderer.stream.reset()
-  await Promise.all([replay(s, app), app.agent.ctx.useSession(s)])
-}
-
-export async function newSession(app: App) {
-  return await switchSession(undefined, app)
+  await switchSession(ret.value, app.ctx)
 }
 
 export type SessionTreeFilter = "assistant" | "reasoning" | "tools" | "system" | "fallback"
@@ -110,11 +101,11 @@ const icons = {
 }
 
 const roleStyles = {
-  assistant: { role: "success", text: "text" },
+  assistant: { role: "success", text: "fg" },
   reasoning: { role: "quiet", text: "quiet" },
   system: { role: "quiet", text: "quiet" },
-  tool: { role: "info", text: "text" },
-  user: { role: "primary", text: "text" },
+  tool: { role: "info", text: "fg" },
+  user: { role: "primary", text: "fg" },
 } as const satisfies Record<string, { text: AnyStyle; role: AnyStyle }>
 
 function clean(s: string): string {
@@ -204,15 +195,16 @@ export async function sessionTree(app: App, opts: SessionTreeOpts = {}) {
   const root: Node = { root: true, text: "root" }
   const sessionNodes = new Map<string, SessionNode>()
   const now = performance.now()
-  const all = await Array.fromAsync(session.nodes())
-  for (const node of all.toReversed()) sessionNodes.set(node.uuid, node)
+  // oxlint-disable-next-line unicorn/no-array-reverse
+  const all = [...(await session.nodes({ scope: "full" }))].reverse()
+  for (const node of all) sessionNodes.set(node.uuid, node)
   const diff = performance.now() - now
   app.notify(`Loaded ${sessionNodes.size} session nodes in ${diff.toFixed(2)}ms`)
 
   const sessionHead = session.messages.at(-1)?.id ?? session.head
 
   const active = new Set<string>()
-  for (let node = session.head ? sessionNodes.get(session.head) : undefined; node; ) {
+  for (let node = session.head ? sessionNodes.get(session.head) : undefined; node;) {
     active.add(node.uuid)
     node = node.parentUuid ? sessionNodes.get(node.parentUuid) : undefined
   }
@@ -319,13 +311,14 @@ export async function sessionTree(app: App, opts: SessionTreeOpts = {}) {
     },
     title: "Session Tree",
     tree: root,
+    whichKey: {
+      id: /^select\.(accept|close)$/,
+      labels: { "select.accept": "Resume from here" },
+    },
   })
 
   if (!node?.node) return
-  await session.checkout(node.node.uuid)
-  const { replay } = await import("./replay.ts")
-  app.renderer.stream.reset()
-  await Promise.all([replay(session, app), app.agent.ctx.useSession(session)])
+  await switchSession(session, app.ctx, { head: node.node.uuid })
 }
 
 function usageStats(usage: Usage): Record<string, number> {
@@ -341,6 +334,11 @@ function usageStats(usage: Usage): Record<string, number> {
 }
 
 export async function sessionInfo(app: App) {
+  if (app.acp) {
+    app.ctx.info(app.acp.sessionSummary())
+    return
+  }
+
   const session = app.agent.session
   const info: string[] = ["## Current session"]
 

@@ -1,6 +1,6 @@
 {
   "name": "@zaly/shared",
-  "version": "0.0.4",
+  "version": "0.6.0",
   "description": "Shared utilities used across zaly packages.",
   "keywords": [
     "ansi",
@@ -125,6 +125,16 @@
     "./package.json": "./package.json"
   },
   "publishConfig": {
+    "imports": {
+      "#ansi": {
+        "bun": "./dist/ansi.bun.mjs",
+        "default": "./dist/ansi.node.mjs"
+      },
+      "#glob": {
+        "bun": "./dist/glob.bun.mjs",
+        "default": "./dist/glob.node.mjs"
+      }
+    },
     "exports": {
       ".": "./dist/index.mjs",
       "./ansi": "./dist/ansi.mjs",
@@ -166,38 +176,40 @@
     "@types/picomatch": "^4.0.3",
     "@types/proper-lockfile": "^4.1.4",
     "@types/shell-quote": "^1.7.5",
-    "ignore": "^7.0.5",
-    "image-meta": "^0.2.2",
-    "js-yaml": "^5.2.1",
-    "picomatch": "^4.0.5",
-    "shell-quote": "^1.9.0",
-    "slice-ansi": "^9.0.0",
-    "string-width": "^8.2.2",
-    "wrap-ansi": "^10.0.0"
+    "ignore": "^7.0.17",
+    "image-meta": "^0.3.1",
+    "js-yaml": "^5.5.0",
+    "picomatch": "^4.0.7",
+    "shell-quote": "^1.12.0",
+    "slice-ansi": "^10.0.1",
+    "string-width": "^9.0.0",
+    "wrap-ansi": "^10.0.2"
   },
   "optionalDependencies": {
-    "sharp": "^0.35.3"
+    "sharp": "^0.35.6"
   },
   "engines": {
     "bun": ">=1.2",
-    "node": ">=22.11"
+    "node": ">=22.18.0"
   },
   "inlinedDependencies": {
-    "ansi-regex": "6.2.2",
-    "ansi-styles": "6.2.3",
-    "get-east-asian-width": "1.5.0",
-    "ignore": "7.0.5",
-    "image-meta": "0.2.2",
-    "is-fullwidth-code-point": "5.1.0",
-    "js-yaml": "5.2.1",
-    "picomatch": "4.0.5",
-    "shell-quote": "1.9.0",
-    "slice-ansi": "9.0.0",
+    "ansi-regex": "6.6.0",
+    "ansi-styles": [
+      "6.2.3",
+      "7.0.0"
+    ],
+    "get-east-asian-width": "1.7.0",
+    "ignore": "7.0.17",
+    "image-meta": "0.3.1",
+    "js-yaml": "5.5.0",
+    "picomatch": "4.0.7",
+    "shell-quote": "1.12.0",
+    "slice-ansi": "10.0.1",
     "string-width": [
-      "8.2.0",
-      "8.2.2"
+      "8.3.0",
+      "9.0.0"
     ],
     "strip-ansi": "7.2.0",
-    "wrap-ansi": "10.0.0"
+    "wrap-ansi": "10.0.2"
   }
 }

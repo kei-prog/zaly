@@ -1,4 +1,4 @@
-# @zaly/agent/session (22)
+# @zaly/agent/session (25)
 
 ## Classes (4)
 
@@ -14,8 +14,14 @@
 - resumeSession
 - sessionInfo
 
-## Types (14)
+## Constants (1)
 
+- BUILTIN_STATE
+
+## Types (16)
+
+- CustomEntry
+- MaskCheckpoint
 - PartialNode
 - SessionEvents
 - SessionFilter

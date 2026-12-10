@@ -1,30 +1,97 @@
-import type { Attachment, MetaPart, TextPart } from "@zaly/ai"
+import type { Attachment, MetaPart, TextPart, ToolContext } from "@zaly/ai"
 
-import { defineTool, toAttachment } from "@zaly/ai"
+import { defineTool, toAttachment, zalyUserAgent } from "@zaly/ai"
+import { randomHash } from "@zaly/shared"
+import { mkdir, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "pathe"
 import { Type } from "typebox"
+import { fetchDestination } from "../permissions/hosts.ts"
+import { truncate } from "../utils/truncate.ts"
 
-const DEFAULT_MAX_BODY_BYTES = 256 * 1024 // 256 KB — generous for APIs, caps runaway HTML pages
+async function fetchWithPermissions(
+  url: URL,
+  opts: RequestInit & { headers: Headers },
+  authorize?: (url: URL) => Promise<void>
+): Promise<Response> {
+  if (!authorize) return fetch(url, opts)
+  const approved = new Set<string>()
+  const { headers } = opts
+  let { body, method } = opts
+  // Each response determines the next destination, which must be approved before sending.
+  /* oxlint-disable no-await-in-loop */
+  for (let redirects = 0; ; redirects++) {
+    const destination = fetchDestination(url)
+    opts.signal?.throwIfAborted()
+    if (!approved.has(destination)) {
+      await authorize(url)
+      approved.add(destination)
+    }
+    const res = await fetch(url, { ...opts, body, method, redirect: "manual" })
+    const location = res.headers.get("location")
+    if (location === null || ![301, 302, 303, 307, 308].includes(res.status)) return res
+    await res.body?.cancel()
+    if (redirects === 20) throw new Error("Too many HTTP redirects")
+    const next = new URL(location, url)
+    if (
+      !next.hostname ||
+      !["http:", "https:"].includes(next.protocol) ||
+      next.username ||
+      next.password
+    ) {
+      throw new Error("Invalid HTTP redirect destination")
+    }
+    if (
+      ((res.status === 301 || res.status === 302) && method === "POST") ||
+      (res.status === 303 && method !== "GET" && method !== "HEAD")
+    ) {
+      method = "GET"
+      body = undefined
+      for (const name of [
+        "content-encoding",
+        "content-language",
+        "content-length",
+        "content-location",
+        "content-type",
+      ])
+        headers.delete(name)
+    }
+    if (url.origin !== next.origin) {
+      for (const name of ["authorization", "cookie", "host", "proxy-authorization"])
+        headers.delete(name)
+    }
+    url = next
+  }
+  /* oxlint-enable no-await-in-loop */
+}
+
+export type FetchTool = typeof fetchTool
+export type FetchToolMeta = {
+  kind: "fetch"
+  url: string
+  type: "text" | Attachment["type"]
+  format?: string
+  title?: string
+  status: number
+  statusText: string
+  ok: boolean
+  contentType?: string
+  durationMs: number
+  warning?: string
+  truncated?: { fullOutputPath: string; totalBytes: number; totalLines: number }
+}
 
 /**
- * Fetch a URL and return the response — JSON when the server speaks JSON,
- * raw text otherwise. Optional `jsonpath` filters the parsed JSON to a
- * subset, which keeps tokens down on chatty APIs.
- *
- * Scope: API endpoints. For HTML pages (browsing, content extraction),
- * the optional `@zaly/browser` package provides browser-backed tools that
- * return a structured a11y tree — much better than raw HTML through this
- * tool. Pointing this at an HTML URL works but the response is a string
- * blob the model has to slog through.
- *
- * Permissions: routes through the `fetch` scope when the agent wires up
- * tool-side permission checks. Until then, callers should restrict via
- * a wrapping permission layer (rule-based or explicit allowlist).
+ * Fetch APIs or static pages. HTML becomes readable Markdown; raw mode
+ * preserves the response text. Conversion never runs page scripts.
+ * Truncated text is saved in full alongside the session, like bash output.
  */
 // oxlint-disable-next-line sort-keys
 export const fetchTool = defineTool({
   desc:
-    `Fetch a URL and return the response. JSON responses are parsed; use \`jsonpath\` (e.g. \`$.items[*].name\`) to extract a subset and minimise tokens.` +
-    `Image & PDF are returned as attachments. Best for APIs — for web pages, use the browser tool.`,
+    `Fetch a URL and return the response. JSON responses are parsed; use \`jsonpath\` (e.g. \`$.items[*].name\`) to extract a subset and minimise tokens. ` +
+    `HTML pages are converted to readable Markdown without executing JavaScript; use a browser for interactive pages. ` +
+    `Images & PDFs are returned as attachments. Truncated text is saved in full; read \`truncated.fullOutputPath\` to inspect it.`,
   name: "fetch",
   parallel: true,
 
@@ -60,6 +127,21 @@ export const fetchTool = defineTool({
           "set `headers: { 'Content-Type': 'application/json' }`.",
       })
     ),
+    format: Type.Optional(
+      Type.Union([Type.Literal("auto"), Type.Literal("markdown"), Type.Literal("raw")], {
+        default: "auto",
+        description:
+          "auto converts HTML to Markdown and parses JSON. markdown also treats unrecognized text as HTML. raw returns original text without conversion or JSON parsing. Attachments are unchanged.",
+      })
+    ),
+    limit: Type.Optional(
+      Type.Integer({
+        default: 2000,
+        description:
+          "Maximum lines to keep inline, split between head and tail. Full output is saved when truncated.",
+        minimum: 1,
+      })
+    ),
     jsonpath: Type.Optional(
       Type.String({
         description:
@@ -68,28 +150,46 @@ export const fetchTool = defineTool({
       })
     ),
   }),
-  async call(args): Promise<(Attachment | MetaPart | TextPart)[]> {
+  async call(
+    args,
+    ctx: ToolContext
+  ): Promise<{ content: (Attachment | MetaPart | TextPart)[]; meta: FetchToolMeta }> {
+    if (args.format === "raw" && args.jsonpath !== undefined)
+      throw new Error("jsonpath cannot be combined with format: raw")
     const t0 = Date.now()
     const url = new URL(args.url)
+    if (!url.hostname || !["http:", "https:"].includes(url.protocol)) {
+      throw new Error("fetch requires an HTTP or HTTPS URL")
+    }
     if (args.query) {
       for (const [k, v] of Object.entries(args.query)) url.searchParams.set(k, v)
     }
 
-    const res = await fetch(url, {
-      body: args.body,
-      headers: args.headers,
-      method: args.method,
-    })
+    const headers = new Headers(args.headers)
+    if (!headers.has("user-agent")) headers.set("User-Agent", zalyUserAgent)
+    const res = await fetchWithPermissions(
+      url,
+      {
+        body: args.body,
+        headers,
+        method: args.method,
+        signal: ctx.signal,
+      },
+      ctx.permissions?.fetch
+    )
 
     const contentType = res.headers.get("content-type") ?? ""
     const bytes = new Uint8Array(await res.arrayBuffer())
 
-    const meta: Record<string, unknown> = {
+    const meta: FetchToolMeta = {
       contentType: contentType || undefined,
       durationMs: Date.now() - t0,
+      kind: "fetch",
       ok: res.ok,
       status: res.status,
       statusText: res.statusText,
+      type: "text",
+      url: res.url || url.href,
     }
 
     // Magic-byte detection on the response bytes — catches mislabeled
@@ -103,11 +203,15 @@ export const fetchTool = defineTool({
     const file = await fileDetect({
       data: bytes,
       mime: contentType || undefined,
-      url: url.toString(),
+      url: res.url || url.href,
     })
     if (file) {
       const att = await toAttachment(file)
-      if (att) return [{ data: meta, tag: "fetch", type: "meta" }, att]
+      if (att) {
+        meta.type = att.type
+        meta.durationMs = Date.now() - t0
+        return { content: [{ data: meta, tag: "fetch", type: "meta" }, att], meta }
+      }
     }
 
     const text = new TextDecoder().decode(bytes)
@@ -117,15 +221,28 @@ export const fetchTool = defineTool({
     const isJson = file?.type === "text" && file.format === "json"
 
     let body: unknown = text
-    if (isJson) {
+    let outputFormat: string | undefined
+    if (isJson && args.format !== "raw") {
       try {
         body = JSON.parse(text)
+        outputFormat = "json"
       } catch {
         // Server lied about content-type; keep as text.
       }
     }
+    if (args.format !== "raw" && !isJson && file?.type === "text") {
+      if (file.format === "html" || (args.format === "markdown" && file.format !== "markdown")) {
+        const { htmlToMarkdown } = await import("../utils/html.ts")
+        const page = htmlToMarkdown(text, res.url || url.href)
+        body = page.markdown
+        outputFormat = "markdown"
+        if (page.title) meta.title = page.title
+        if (page.warning) meta.warning = page.warning
+      } else if (file.format === "markdown") outputFormat = "markdown"
+    }
 
-    if (args.jsonpath !== undefined && body !== text) {
+    if (args.jsonpath !== undefined) {
+      if (outputFormat !== "json") throw new Error("jsonpath requires a valid JSON response")
       // Lazy-import — `jsonpath-plus` is only paid for when actually used,
       // and it bundles to a few hundred KB which we'd rather not load on
       // every fetch that doesn't filter.
@@ -138,27 +255,25 @@ export const fetchTool = defineTool({
     // used as-is.
     const bodyText = typeof body === "string" ? body : JSON.stringify(body, undefined, 2)
 
-    // Cap the body before it reaches the model. Total bytes received is
-    // surfaced via the meta so the model can decide whether to refetch
-    // with `jsonpath` or use a different tool (browser for HTML, etc.).
-    const totalBytes = Buffer.byteLength(bodyText, "utf8")
-    const truncated = totalBytes > DEFAULT_MAX_BODY_BYTES
-    const displayed = truncated ? bodyText.slice(0, DEFAULT_MAX_BODY_BYTES) : bodyText
-
-    if (truncated) {
+    meta.format = outputFormat ?? (file?.type === "text" ? file.format : "plain")
+    const summary = truncate(bodyText, { maxLines: args.limit, strategy: "head+tail" })
+    if (summary.truncated) {
+      let extension = "txt"
+      if (outputFormat === "markdown") extension = "md"
+      else if (outputFormat === "json") extension = "json"
+      const dir = ctx.sessionDir ?? join(tmpdir(), "zaly-fetch")
+      const fullOutputPath = join(dir, `fetch-${randomHash()}.${extension}`)
+      await mkdir(dir, { recursive: true })
+      await writeFile(fullOutputPath, bodyText, "utf8")
       meta.truncated = {
-        bytes: totalBytes,
-        hint:
-          args.jsonpath === undefined
-            ? "body exceeded limit; pass `jsonpath` to filter, or use the browser tool for HTML."
-            : "filtered body still exceeded limit; tighten the JSONPath expression.",
-        limit: DEFAULT_MAX_BODY_BYTES,
+        fullOutputPath,
+        totalBytes: summary.origBytes,
+        totalLines: summary.origLines,
       }
     }
-
+    meta.durationMs = Date.now() - t0
     const parts: (MetaPart | TextPart)[] = [{ data: meta, tag: "fetch", type: "meta" }]
-    if (displayed !== "")
-      parts.push({ format: isJson ? "json" : undefined, text: displayed, type: "text" })
-    return parts
+    if (summary.text !== "") parts.push({ format: outputFormat, text: summary.text, type: "text" })
+    return { content: parts, meta }
   },
 })

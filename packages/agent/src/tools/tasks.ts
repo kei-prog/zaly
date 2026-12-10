@@ -1,9 +1,17 @@
 import type { ToolContext } from "@zaly/ai"
-import type { Tasks } from "../tasks.ts"
+import type { TaskInfo, Tasks } from "../tasks.ts"
 
 import { defineTool, AiError } from "@zaly/ai"
 import { Type } from "typebox"
 import { taskInfoPart } from "../tasks.ts"
+
+export type TaskListToolMeta = {
+  tasks?: TaskInfo[]
+}
+
+export type TaskListTool = typeof taskListTool
+export type TaskPollTool = typeof taskPollTool
+export type TaskStopTool = typeof taskStopTool
 
 /**
  * Generic task management surface for the model.
@@ -38,7 +46,7 @@ export const taskListTool = defineTool({
     ),
   }),
 
-  call(args, ctx) {
+  call(args, ctx: ToolContext) {
     const tasks = requireTasks(ctx)
     // Routes through `taskInfoPart` so the `result` strip + line-per-task
     // JSON format stays consistent with heartbeat output. Done tasks
@@ -46,8 +54,11 @@ export const taskListTool = defineTool({
     // captured body.
     const info = tasks
       .info()
-      .filter((task) => (args.includeFinished ?? false) || task.status !== "done")
-    return taskInfoPart(info)
+      .filter(
+        (task) =>
+          task.id !== ctx.taskId && ((args.includeFinished ?? false) || task.status !== "done")
+      )
+    return { content: [taskInfoPart(info)], meta: { tasks: info } }
   },
 })
 
@@ -55,12 +66,11 @@ export const taskListTool = defineTool({
 export const taskPollTool = defineTool({
   name: "task_poll",
   desc:
-    "Read incremental output only when a heartbeat flagged a running task " +
-    "with `*new*`, or when the user explicitly asks for live progress. Do " +
-    "not poll merely to detect completion: final results are injected " +
-    "automatically. Returns only output since the previous poll. If completion " +
-    "races with the poll, returns a done marker without duplicating the final " +
-    "result. Errors when the task has no streaming output.",
+    "Read the latest replacement result snapshot from a running task. " +
+    "Returns 'No updates.' when unchanged since the initial response or last poll. " +
+    "Use when a heartbeat flags a task with a new result, or to inspect progress " +
+    "on a long command. Metadata-only live updates are not model output. " +
+    "Errors if the task has completed; its final result arrives automatically.",
   parallel: true,
   params: Type.Object({
     id: Type.String({ description: "Task id to poll." }),
@@ -68,12 +78,10 @@ export const taskPollTool = defineTool({
 
   call(args, ctx) {
     const tasks = requireTasks(ctx)
-    const snap = tasks.pollOutput(args.id)
-    // The snapshot's `content` already carries any streamable-emitted
-    // MetaParts (bash's `<shell>`, etc.), so the model sees status +
-    // incremental output in one go. Returning content directly avoids
-    // the JSON-stringify path normalize would take on a ToolResult shape.
-    return snap.content
+    const snap = tasks.pollOutput(args.id, { requester: ctx.taskId })
+    if (snap.error) return { error: snap.error, meta: snap.meta }
+    if (snap.result !== undefined) return { meta: snap.meta, result: snap.result }
+    return { content: snap.content, meta: snap.meta }
   },
 })
 

@@ -105,8 +105,8 @@ const TOOLS = [bashTool, taskListTool, taskPollTool, taskStopTool]
   tasks.graceMs = 500
 
   let completion: Message<"system"> | undefined
-  tasks.on("task-done", ({ task }) => {
-    completion = taskCompletionMessage(task)
+  tasks.on("task-done", ({ task, result }) => {
+    completion = taskCompletionMessage(task, result)
   })
 
   const parts = await tasks.run(
@@ -138,15 +138,15 @@ const TOOLS = [bashTool, taskListTool, taskPollTool, taskStopTool]
   tasks.graceMs = 2000
 
   let completion: Message<"system"> | undefined
-  tasks.on("task-done", ({ task }) => {
-    completion = taskCompletionMessage(task)
+  tasks.on("task-done", ({ task, result }) => {
+    completion = taskCompletionMessage(task, result)
   })
 
   // printf binary bytes: \x00 trips the BINARY_OUTPUT detector in bash.ts
   const parts = await tasks.run(
     [
       call("bash", {
-        command: "printf '\\x00\\x01\\x02hello\\x00world'",
+        command: String.raw`printf '\x00\x01\x02hello\x00world'`,
         description: "emit binary",
       }),
     ],
@@ -177,8 +177,8 @@ const TOOLS = [bashTool, taskListTool, taskPollTool, taskStopTool]
   tasks.graceMs = 400
 
   const completions: Message<"system">[] = []
-  tasks.on("task-done", ({ task }) => {
-    completions.push(taskCompletionMessage(task))
+  tasks.on("task-done", ({ task, result }) => {
+    completions.push(taskCompletionMessage(task, result))
   })
 
   // Two bash calls in one batch. The first promotes (over grace); the
@@ -241,8 +241,8 @@ const TOOLS = [bashTool, taskListTool, taskPollTool, taskStopTool]
   await sleep(600)
   console.log()
   if (captured) showHeartbeat(captured)
-  note("\n→ Each running task gets one JSON line. `hasNewOutput` flips to true")
-  note("  when the underlying streamable has bytes the model hasn't seen yet.")
+  note("\n→ Each running task gets one JSON line. `hasNewResult` flips to true")
+  note("  when the latest snapshot differs from the last one delivered to the model.")
 
   // Drain so the timer stops cleanly
   await tasks.killAll()
@@ -274,10 +274,10 @@ const TOOLS = [bashTool, taskListTool, taskPollTool, taskStopTool]
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// 7. task_poll — fetch incremental output mid-flight
+// 7. task_poll — fetch a changed snapshot mid-flight
 // ════════════════════════════════════════════════════════════════════════
 {
-  section("7. task_poll — incremental output, advances the cursor")
+  section("7. task_poll — replacement snapshots, tracks last delivery")
 
   const tasks = new Tasks()
   tasks.$tools = TOOLS
@@ -301,7 +301,7 @@ const TOOLS = [bashTool, taskListTool, taskPollTool, taskStopTool]
   await sleep(500)
   console.log()
   const polled = await tasks.run([call("task_poll", { id: taskId })], makeCtx(tasks))
-  for (const p of polled) showToolResult(p, "task_poll result (incremental)")
+  for (const p of polled) showToolResult(p, "task_poll result (latest snapshot)")
   note("\n→ Returns lines produced since the last poll. Cursor advances —")
   note("  next poll only sees what arrives after this one.")
 

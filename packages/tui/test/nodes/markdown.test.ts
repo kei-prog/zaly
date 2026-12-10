@@ -1,4 +1,5 @@
-import { RESET } from "@zaly/shared/ansi"
+import { RESET, stringWidth } from "@zaly/shared/ansi"
+import { resolve } from "node:path"
 // oxlint-disable unicorn/no-await-expression-member
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest"
 import { renderMarkdown } from "#md"
@@ -9,6 +10,7 @@ import { TerminalQueries } from "../../src/input/queries.ts"
 import { InputRouter } from "../../src/input/router.ts"
 import { createCallbacks } from "../../src/markdown/callbacks.ts"
 import { createImageCallback } from "../../src/markdown/image.ts"
+import { fileUrl } from "../../src/style/ansi.ts"
 import { openStyle, resolveStyle } from "../../src/style/style.ts"
 import { defaultTheme } from "../../src/themes/registry.ts"
 import { markdown } from "../../src/widgets/markdown.ts"
@@ -50,8 +52,8 @@ function mountMarkdown<T extends ReturnType<typeof markdown>>(
   return node
 }
 
-function render(md: string, width = 80): string {
-  return renderMarkdown(md, createCallbacks(ctx(width)))
+function render(md: string, width = 80, cwd?: string): string {
+  return renderMarkdown(md, createCallbacks({ ...ctx(width), cwd }))
 }
 
 function expectedOpen(slot: string): string {
@@ -74,6 +76,61 @@ const fakeHighlighter = (code: string) => `\x1b[33m${code}\x1b[0m`
 // Shiki returns the input unchanged when a language isn't recognized;
 // `tryHighlight` then falls through to plain styling.
 const passthroughHighlighter = (code: string) => code
+
+describe("markdown — file links", () => {
+  test("relative links resolve against cwd while preserving fragments and URL encoding", () => {
+    const cwd = resolve("project with spaces")
+    const out = render("[source](docs/a%20b%23c.md#L42)", 80, cwd)
+    expect(out).toContain(`\x1b]8;;${fileUrl("docs/a b#c.md", cwd)}#L42\x1b\\`)
+  })
+
+  test("absolute file paths are independent of cwd", () => {
+    const path = resolve("absolute-source.md")
+    const out = render(`[source](${path.replaceAll("\\", "/")})`, 80, resolve("elsewhere"))
+    expect(out).toContain(`\x1b]8;;${fileUrl(path)}\x1b\\`)
+  })
+
+  test("relative links default to process cwd", () => {
+    expect(render("[source](README.md)")).toContain(`\x1b]8;;${fileUrl("README.md")}\x1b\\`)
+  })
+
+  test.each([
+    "https://example.com/a",
+    "mailto:me@example.com",
+    "vscode://file/tmp/test.ts:42",
+    "file:///tmp/a.md",
+    "#section",
+    "//example.com/a",
+  ])("preserves existing URI or reference %s", (href) => {
+    expect(render(`[link](${href})`)).toContain(`\x1b]8;;${href}\x1b\\`)
+  })
+
+  test("the widget passes cwd through and responds to changes", async () => {
+    const cwd = resolve("first-project")
+    const node = markdown({ content: "[source](README.md)", cwd })
+    const first = await node.render(ctx())
+    expect(first.join("\n")).toContain(fileUrl("README.md", cwd))
+    const secondCwd = resolve("second-project")
+    node.state.cwd = secondCwd
+    const second = await node.render(ctx())
+    expect(second.join("\n")).toContain(fileUrl("README.md", secondCwd))
+    expect(second.join("\n")).not.toContain(fileUrl("README.md", cwd))
+  })
+})
+
+describe("markdown — CJK wrapping", () => {
+  test.each(["", "1. "])(
+    "preserves a long styled paragraph or list item (prefix=%j)",
+    async (prefix) => {
+      const source = `${prefix}**消除多余开销**：不再需要 \`struct pwm_dc_motor_config\` 这种为了通用性加的中间层，直接使用专用驱动接口。`
+      const rows = await markdown(source).render(ctx(80))
+      const expected = stripAnsi(render(source, 80)).replaceAll(/\s/g, "")
+      expect(rows.map(stripAnsi).join("").replaceAll(/\s/g, "")).toBe(expected)
+      expect(rows.length).toBeGreaterThan(1)
+      expect(rows.every((row) => stringWidth(row) <= 80)).toBe(true)
+    }
+  )
+})
 
 describe("markdown — inline callbacks", () => {
   test("strong wraps children in mdBold", async () => {
@@ -405,6 +462,62 @@ describe("markdown — table callbacks (styled borders, no alignment)", () => {
     expect(out).toContain(`${open}a${RESET}`)
     expect(out).toContain(`${open}b${RESET}`)
   })
+
+  test("wide Japanese table fits within ctx.width without wrapping borders or leaking bg", async () => {
+    const md = [
+      "| 対象 | 現状 | 判定（基準: 固定/非一覧画面に汎用一覧スケルトンが出ない） | 理想・対応 |",
+      "| --- | --- | --- | --- |",
+      "| **新しいタブ**（`+` / `/new-tab`） | 「その他」と同じ固定ランチャーなのに丸アイコン8行の一覧スケルトンが出る（枠の二重入れ子バグ付き）。先読みもなし（`InAppTabsPanel.tsx`） | 🔴 問題 | 待機面をスケルトンなしの枠へ変更＋`+`ホバー＆アイドル先読み（中の「最近見たゴール」だけ既存スケルトン維持） |",
+      "| **個人設定・組織設定**（`/my-page`・`/settings`） | 固定の左メニュー付き2カラムなのに、`routePageLoading` 未登録のためタブ遷移で丸アイコン8行の一覧スケルトンが出る（`/my-page` はその後さらに専用スケルトンへ2回化ける）（`routePageLoading.tsx`） | 🟡 注意 | 左メニューは最初から固定表示し、中身だけ専用待機にする（2回化けを解消） |",
+    ].join("\n")
+
+    for (const width of [80, 120, 338]) {
+      const rows = await markdown(md).render(ctx(width))
+      expect(rows.every((r) => stringWidth(r) <= width)).toBe(true)
+      const plain = rows.map((r) => stripAnsi(r))
+      // Top, header separator, and bottom rules must each stay on a single line.
+      expect(plain.filter((r) => r.startsWith("┌") && r.endsWith("┐"))).toHaveLength(1)
+      expect(plain.filter((r) => r.startsWith("├") && r.endsWith("┤"))).toHaveLength(1)
+      expect(plain.filter((r) => r.startsWith("└") && r.endsWith("┘"))).toHaveLength(1)
+      // Must not misparse mdTable fg rgb(255,158,100) as SGR 100 gray background.
+      expect(rows.some((r) => r.includes("\x1b[100m"))).toBe(false)
+    }
+  })
+
+  test("table with long unbroken URLs shrinks to fit ctx.width while keeping short columns intact", async () => {
+    const md = [
+      "| Status | URL |",
+      "| --- | --- |",
+      "| OK | https://example.com/very/long/path/without/any/spaces/at/all/index.html |",
+    ].join("\n")
+    const rows = await markdown(md).render(ctx(40))
+    expect(rows.every((r) => stringWidth(r) <= 40)).toBe(true)
+    const plain = rows.map((r) => stripAnsi(r))
+    expect(plain.some((r) => r.includes("│ Status │"))).toBe(true)
+    expect(plain.filter((r) => r.startsWith("┌") && r.endsWith("┐"))).toHaveLength(1)
+    expect(plain.filter((r) => r.startsWith("└") && r.endsWith("┘"))).toHaveLength(1)
+  })
+
+  test("multi-column table with all long tokens stays within ctx.width", async () => {
+    const md = [
+      "| A | B | C | D |",
+      "| --- | --- | --- | --- |",
+      "| https://a.example.com/123456789012345 | https://b.example.com/123456789012345 | https://c.example.com/123456789012345 | https://d.example.com/123456789012345 |",
+    ].join("\n")
+    const rows = await markdown(md).render(ctx(50))
+    expect(rows.every((r) => stringWidth(r) <= 50)).toBe(true)
+    const plain = rows.map((r) => stripAnsi(r))
+    expect(plain.filter((r) => r.startsWith("┌") && r.endsWith("┐"))).toHaveLength(1)
+    expect(plain.filter((r) => r.startsWith("└") && r.endsWith("┘"))).toHaveLength(1)
+  })
+
+  test("narrow table below border chrome width does not throw or emit bogus bg", async () => {
+    const md =
+      "| あ | い | う | え |\n| --- | --- | --- | --- |\n| 日本語 | テスト | 文字列 | 確認 |"
+    const rows = await markdown(md).render(ctx(12))
+    expect(rows.length).toBeGreaterThan(0)
+    expect(rows.some((r) => r.includes("\x1b[100m"))).toBe(false)
+  })
 })
 
 describe("markdown() factory — rendered output preserves layout", () => {
@@ -498,6 +611,35 @@ describe("markdown — images", () => {
     expect(image?.("Logo again", { src: "logo.png" })).toBe("<img id=2>")
   })
 
+  test("prepare() collects math before ordinary image callbacks", async () => {
+    const image = createImageCallback(node)
+    expect(image.prepare(String.raw`Before \(x^2\), after.`)).toBe("Before `<img id=0>`, after.")
+    expect(image.cb?.("pic", { src: "pic.png" })).toBe("<img id=1>")
+    expect(await image.resolve(ctx(40), "Before <img id=0>, after.\n<img id=1>")).toBe(
+      String.raw`Before \(x^2\), after.
+pic`
+    )
+  })
+
+  test("math falls back to original source without image support", async () => {
+    const source = String.raw`Before \(\frac{a}{b}\), after.`
+    const rows = await markdown(source).render(ctx(80))
+    expect(stripAnsi(rows.join("\n")).trim()).toBe(source)
+  })
+
+  test("display math preserves backslashes and braces in its fallback", async () => {
+    const source = String.raw`\[\mathrm{BTJD}=\mathrm{BJD}-2{,}457{,}000\]`
+    const rows = await markdown(source).render(ctx(80))
+    expect(stripAnsi(rows.join("\n")).trim()).toBe(source)
+  })
+
+  test("a display replacement does not turn subsequent Markdown into raw HTML", async () => {
+    const out = await markdown("$$x$$\n**still bold**").render(ctx(80))
+    const text = stripAnsi(out.join("\n"))
+    expect(text).toContain("still bold")
+    expect(text).not.toContain("**still bold**")
+  })
+
   test("resolve() replaces block markers with rendered rows", async () => {
     const image = createImageCallback(node)
     image.cb?.("pic", { src: "pic.png" })
@@ -515,7 +657,7 @@ describe("markdown — images", () => {
     const image = createImageCallback(node)
     image.cb?.("icon", { src: "i.png" })
     const out = await image.resolve(ctx(40), "Click <img id=0> here.")
-    expect(out).toBe("Click [icon] here.")
+    expect(out).toBe("Click icon here.")
   })
 
   test("Markdown pre-renders image nodes and flows alt through to the fallback", async () => {
@@ -586,6 +728,69 @@ describe("markdown — Image instance cache", () => {
     const secondRows = await m.render(ctx(40))
     const secondP = extractPlacementId(secondRows.join("\n"))
     expect(secondP).toBe(firstP)
+  })
+
+  test("math SVGs use existing placements, reuse Image nodes, and are removed when no longer referenced", async () => {
+    resetKittyGraphics()
+    const m = mountMarkdown(markdown(String.raw`\[\frac{a}{b}\]`), { inline: false })
+    const first = await m.render(ctx(40))
+    const placement = extractPlacementId(first.join("\n"))
+    expect(placement).toBeDefined()
+    m.state.content = String.raw`\[\frac{a}{b}\]
+
+More text`
+    const second = await m.render(ctx(40))
+    expect(extractPlacementId(second.join("\n"))).toBe(placement)
+    m.state.content = "No math left"
+    const final = await m.render(ctx(40))
+    expect(final.join("\n")).toContain("No math left")
+    expect(extractPlacementId(final.join("\n"))).toBeUndefined()
+  })
+
+  test("single-row math images replace source labels inline without code backgrounds", async () => {
+    resetKittyGraphics()
+    const m = mountMarkdown(markdown("Before $x^2$ after."))
+    const theme = { ...defaultTheme, mdCode: { bg: "#123456" as const, fg: "#ff0000" as const } }
+    const rows = await m.render(createCtx({ theme, transmit: () => {}, width: 40 }))
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toContain("\u{10eeee}")
+    const plain = stripAnsi(rows[0])
+    expect(plain.startsWith("Before ")).toBe(true)
+    expect(plain.endsWith(" after.")).toBe(true)
+    expect(plain).not.toContain("$x^2$")
+    expect(stringWidth(rows[0]) - "Before  after.".length).toBeLessThan(12)
+    expect(rows[0]).not.toContain("48;2;18;52;86")
+  })
+
+  test("several one-row formulas stay in the same paragraph", async () => {
+    resetKittyGraphics()
+    const m = mountMarkdown(markdown("A $x$ and $y$ and $z$."))
+    const rows = await m.render(ctx(40))
+    expect(rows).toHaveLength(1)
+    expect(stripAnsi(rows[0])).toMatch(/^A .+ and .+ and .+\.$/)
+    expect(rows[0].match(/\u{10eeee}/gu)?.length).toBeGreaterThanOrEqual(3)
+  })
+
+  test("tall inline formulas form a top-aligned band within the paragraph", async () => {
+    resetKittyGraphics()
+    const source = String.raw`Before $\frac{\frac{a}{b}}{\frac{c}{d}}$ after.`
+    const m = mountMarkdown(markdown(source))
+    const rows = await m.render(ctx(80))
+    expect(stripAnsi(rows[0]).startsWith("Before ")).toBe(true)
+    expect(stripAnsi(rows[0]).endsWith(" after.")).toBe(true)
+    expect(rows.join("\n")).not.toContain(String.raw`\frac`)
+    expect(rows[0]).toContain("\u{10eeee}")
+    expect(rows.length).toBeGreaterThan(1)
+    for (const row of rows.slice(1)) {
+      expect(stripAnsi(row).startsWith("       \u{10eeee}")).toBe(true)
+    }
+  })
+
+  test("invalid math falls back to source without breaking the message", async () => {
+    resetKittyGraphics()
+    const source = String.raw`\[\unknowncommand{x}\]`
+    const m = mountMarkdown(markdown(source))
+    expect(stripAnsi((await m.render(ctx(40))).join("\n")).trim()).toBe(source)
   })
 
   test("transmit is emitted at most once across re-renders of the same src", async () => {

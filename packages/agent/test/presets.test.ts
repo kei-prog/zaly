@@ -1,227 +1,173 @@
 import type { PermissionOptions } from "../src/permissions/index.ts"
+import type { permissionPresets } from "../src/permissions/presets.ts"
 
-import { describe, expect, test } from "vitest"
-import { isSensitiveFile } from "../src/permissions/handlers/files.ts"
+import { normPath } from "@zaly/shared"
+import { zalyPaths } from "@zaly/shared/paths"
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "pathe"
+import { afterEach, beforeEach, expect, test } from "vitest"
 import { PermissionManager } from "../src/permissions/manager.ts"
-import { permissionPresets } from "../src/permissions/presets.ts"
 
-const cwd = "/home/folke/projects/zaly"
+let cwd: string
+beforeEach(() => {
+  cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-presets-")))
+  mkdirSync(join(cwd, ".git"))
+})
+afterEach(() => rmSync(cwd, { force: true, recursive: true }))
 
 function manager(preset: keyof typeof permissionPresets, overrides?: Partial<PermissionOptions>) {
-  return new PermissionManager({ cwd, preset, ...overrides })
+  return new PermissionManager({ cwd, preset, root: cwd, ...overrides })
 }
 
-describe("preset — strict", () => {
-  const m = manager("strict")
-
-  test("ls asks (no rules)", () => {
-    expect(m.validate("bash", "ls").verdict).toBe("ask")
-  })
-
-  test("anything not matched asks", () => {
-    expect(m.validate("bash", "any-random-cmd").verdict).toBe("ask")
-  })
-
-  test("sudo denies (hard deny)", () => {
-    expect(m.validate("bash", "sudo rm -rf /tmp/foo").verdict).toBe("deny")
-  })
-
-  test("read inside workspace asks (Read(*) ask override)", () => {
-    expect(m.validate("read", `${cwd}/src/index.ts`).verdict).toBe("ask")
-  })
-
-  test("write inside workspace asks", () => {
-    expect(m.validate("write", `${cwd}/src/foo.ts`).verdict).toBe("ask")
-  })
-
-  test("sensitive paths still deny", () => {
-    expect(m.validate("read", `${cwd}/.env`).verdict).toBe("deny")
-  })
+test.each([
+  ["strict", "ask", "ask"],
+  ["readonly", "allow", "ask"],
+  ["permissive", "allow", "allow"],
+  ["yolo", "allow", "allow"],
+] as const)("%s file policy", (preset, read, write) => {
+  const m = manager(preset)
+  expect(m.check({ kind: "read", path: `${cwd}/src/index.ts` }).verdict).toBe(read)
+  expect(m.check({ kind: "write", path: `${cwd}/src/index.ts` }).verdict).toBe(write)
+  expect(m.check({ kind: "read", path: `${cwd}/.env` }).verdict).toBe(read)
+  expect(m.check({ kind: "write", path: `${cwd}/.env` }).verdict).toBe(write)
 })
 
-describe("preset — readonly", () => {
-  const m = manager("readonly")
-
-  test("ls allows", () => {
-    expect(m.validate("bash", "ls -la").verdict).toBe("allow")
-  })
-
-  test("read-only utilities allow", () => {
-    for (const cmd of ["cat foo.ts", "head -n 5 foo", "grep TODO src/", "find . -name '*.ts'"]) {
-      expect(m.validate("bash", cmd).verdict).toBe("allow")
-    }
-  })
-
-  test("ad-hoc bun -e asks (not in readonly)", () => {
-    expect(m.validate("bash", "bun -e 'console.log(1)'").verdict).toBe("ask")
-  })
-
-  test("git push asks", () => {
-    expect(m.validate("bash", "git push origin main").verdict).toBe("ask")
-  })
-
-  test("sudo denies", () => {
-    expect(m.validate("bash", "sudo cat /etc/passwd").verdict).toBe("deny")
-  })
-
-  test("read inside workspace allows (default-allow)", () => {
-    expect(m.validate("read", `${cwd}/src/index.ts`).verdict).toBe("allow")
-  })
-
-  test("write inside workspace asks (default-ask for writes)", () => {
-    expect(m.validate("write", `${cwd}/src/foo.ts`).verdict).toBe("ask")
-  })
-})
-
-describe("preset — permissive", () => {
-  const m = manager("permissive")
-
-  test("readonly commands still allow", () => {
-    expect(m.validate("bash", "ls -la").verdict).toBe("allow")
-  })
-
-  test("ad-hoc bun -e allows", () => {
-    expect(m.validate("bash", "bun -e 'console.log(1)'").verdict).toBe("allow")
-  })
-
-  test("git add / commit allow", () => {
-    expect(m.validate("bash", "git add packages/").verdict).toBe("allow")
-    expect(m.validate("bash", "git commit -m 'wip'").verdict).toBe("allow")
-  })
-
-  test("git push asks (not in permissive extras)", () => {
-    expect(m.validate("bash", "git push origin main").verdict).toBe("ask")
-  })
-
-  test("sudo denies", () => {
-    expect(m.validate("bash", "sudo cat /etc/passwd").verdict).toBe("deny")
-  })
-
-  test("npm install asks (no broad npm rule)", () => {
-    expect(m.validate("bash", "npm install bar").verdict).toBe("ask")
-  })
-
-  test("write inside workspace allows (Write(*) rule)", () => {
-    expect(m.validate("write", `${cwd}/src/foo.ts`).verdict).toBe("allow")
-  })
-
-  test("write to sensitive path still denies", () => {
-    expect(m.validate("write", `${cwd}/.env`).verdict).toBe("deny")
-  })
-})
-
-describe("preset — yolo", () => {
-  const m = manager("yolo")
-
-  test("everything bash allows", () => {
-    for (const cmd of [
-      "ls",
-      "rm -rf /tmp/junk",
-      "bun add some-package",
-      "git push origin main",
-      "find packages -name package.json -exec sed -n '1,120p' {} ;",
-      "any-random-cmd --whatever",
-      "cat > /tmp/message <<'EOF'\ncommit message\nEOF",
-      'for f in /tmp/a /tmp/b; do cat "$f"; done',
-      'echo ok > "/tmp/$f"',
-    ]) {
-      expect(m.validate("bash", cmd).verdict).toBe("allow")
-    }
-  })
-
-  test("reads + writes inside workspace allow", () => {
-    expect(m.validate("read", `${cwd}/src/index.ts`).verdict).toBe("allow")
-    expect(m.validate("write", `${cwd}/src/foo.ts`).verdict).toBe("allow")
-  })
-
-  test("sensitive files still deny", () => {
-    // The handler enforces sensitive-deny before consulting rules; even
-    // yolo doesn't override that.
-    expect(m.validate("read", `${cwd}/.env`).verdict).toBe("deny")
-  })
-})
-
-test("dynamic paths still ask outside yolo", () => {
-  for (const preset of ["readonly", "permissive"] as const) {
-    const m = manager(preset)
-    expect(m.validate("bash", 'cat "$f"').verdict).toBe("ask")
-    expect(m.validate("bash", 'echo ok > "/tmp/$f"').verdict).toBe("ask")
+test.each(["readonly", "permissive"] as const)(
+  "%s allows reads but not writes outside the project by default",
+  (preset) => {
+    const outside = join(cwd, "..", "external.txt")
+    const m = manager(preset, { read: { deny: ["secret"] } })
+    expect(m.check({ kind: "read", path: outside }).verdict).toBe("allow")
+    expect(m.check({ kind: "write", path: outside }).verdict).toBe("ask")
+    expect(m.check({ kind: "read", path: join(cwd, "secret") }).verdict).toBe("deny")
+    expect(m.search(cwd)).toEqual({ denyRead: [join(cwd, "secret")], kind: "exclude" })
+    expect(m.shell(cwd)).toMatchObject({
+      allowRead: [],
+      denyRead: expect.arrayContaining([join(cwd, "secret")]),
+      readAll: true,
+    })
   }
-})
+)
 
-describe("preset overrides", () => {
-  test("user rules override preset rules on conflict", () => {
-    // Explicit user `deny Bash(ls:*)` shadows the readonly preset's
-    // `allow Bash(ls:*)` because user rules are matched first.
-    const m = new PermissionManager({
-      cwd,
-      preset: "readonly",
-      rules: { deny: ["bash(ls:*)"] },
-    })
-    expect(m.validate("bash", "ls").verdict).toBe("deny")
-  })
-
-  test("extra rules unlock commands not covered by preset", () => {
-    const base = manager("readonly")
-    const extended = new PermissionManager({
-      cwd,
-      preset: "readonly",
-      rules: { allow: ["bash(my-tool:*)"] },
-    })
-    expect(base.validate("bash", "my-tool --foo").verdict).toBe("ask")
-    expect(extended.validate("bash", "my-tool --foo").verdict).toBe("allow")
-  })
-
-  test("overrides preserve yolo dynamic path fallback for allowed commands", () => {
-    const m = manager("yolo", {
-      rules: { allow: ["bash(cat:*)"], deny: ["bash(ls:*)"] },
-    })
-    expect(m.validate("bash", "ls -la").verdict).toBe("deny")
-    expect(m.validate("bash", 'cat "$f"').verdict).toBe("allow")
-    expect(m.validate("bash", 'echo ok > "/tmp/$f"').verdict).toBe("allow")
-  })
-
-  test("catch-all overrides shadow the yolo dynamic path fallback", () => {
-    const m = manager("yolo", {
-      rules: { allow: ["bash(cat:*)"], ask: ["bash"] },
-    })
-    expect(m.validate("bash", 'cat "$f"').verdict).toBe("ask")
-  })
-})
-
-describe("permissionPresets metadata", () => {
-  test("each preset has a non-empty description", () => {
-    for (const name of ["strict", "readonly", "permissive", "yolo"] as const) {
-      expect(permissionPresets[name].description.length).toBeGreaterThan(0)
+test.each(["strict", "readonly", "permissive", "yolo"] as const)(
+  "%s credential and network defaults",
+  (preset) => {
+    const m = manager(preset, { read: { allow: ["*"] } })
+    const shell = m.shell(cwd)
+    const { CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, XDG_DATA_HOME: data } = process.env
+    for (const path of [
+      normPath(claude?.length ? claude : "~/.claude", ".credentials.json"),
+      normPath(codex?.length ? codex : "~/.codex", "auth.json"),
+      normPath(data?.length ? data : "~/.local/share", "opencode", "auth.json"),
+      join(zalyPaths.env.state, "auth.json"),
+    ]) {
+      expect(m.check({ kind: "read", path }).verdict).toBe(preset === "yolo" ? "allow" : "deny")
+      if (preset !== "yolo") expect(shell?.denyRead).toContain(path)
     }
-  })
+    for (const path of [
+      "~/.ssh",
+      "~/.gnupg",
+      "~/.gitconfig",
+      "~/.git-credentials",
+      "~/.config/gh/hosts.yml",
+      "~/.netrc",
+      "~/.aws/credentials",
+      "~/.aws/sso/cache",
+    ]) {
+      const target = normPath(path)
+      expect(m.check({ kind: "read", path: target }).verdict).toBe("allow")
+      expect(shell?.denyRead ?? []).not.toContain(target)
+    }
+    expect(m.check({ kind: "network", path: "example.com:443" }).verdict).toBe(
+      preset === "yolo" ? "allow" : "ask"
+    )
+  }
+)
 
-  test("strict has only deny + ask; yolo has only allow", () => {
-    const strictRules: Record<string, unknown> = permissionPresets.strict.rules
-    const yoloRules: Record<string, unknown> = permissionPresets.yolo.rules
-    expect(strictRules.allow).toBeUndefined()
-    expect(yoloRules.deny).toBeUndefined()
-    expect(yoloRules.ask).toBeUndefined()
+test("a strict policy can opt into read-all without granting writes", () => {
+  const path = join(cwd, "..", "external.txt")
+  const m = manager("strict", { read: { allow: ["*"] } })
+  expect(m.check({ kind: "read", path }).verdict).toBe("allow")
+  expect(m.check({ kind: "write", path }).verdict).toBe("ask")
+  expect(m.shell(cwd)).toMatchObject({ allowRead: [], allowWrite: [], readAll: true })
+})
+
+test("explicit denies win over presets and session grants", () => {
+  const m = manager("yolo", { read: { deny: [".env"] } })
+  const access = { kind: "read", path: `${cwd}/.env` } as const
+  expect(m.check(access, [access]).verdict).toBe("deny")
+  expect(m.shell(cwd, [access])).toMatchObject({
+    allowRead: [],
+    allowWrite: expect.arrayContaining(["/"]),
+    denyRead: [access.path],
+    readAll: true,
   })
 })
 
-// ── files/utils.ts ─────────────────────────────────────────────────────────
+test("restricted file tools and Bash share project write protections", () => {
+  const m = manager("permissive")
+  const shell = m.shell(cwd)
+  for (const relative of [
+    ".bashrc",
+    ".mcp.json",
+    ".vscode/tasks.json",
+    ".claude/agents/demo.md",
+    ".git/hooks/probe",
+    ".git/config",
+    ".zaly/config.json",
+  ]) {
+    const path = `${cwd}/${relative}`
+    expect(m.check({ kind: "read", path }).verdict).toBe("allow")
+    expect(m.check({ kind: "write", path }, [{ kind: "write", path }]).verdict).toBe("deny")
+  }
+  expect(shell?.allowWrite).toContain(`${cwd}/.git`)
+  expect(shell?.denyWrite).toEqual(
+    expect.arrayContaining([`${cwd}/.git/hooks`, `${cwd}/.git/config`, `${cwd}/.zaly`])
+  )
+  expect(m.check({ kind: "write", path: `${cwd}/.git/index` }).verdict).toBe("allow")
+  expect(manager("yolo").check({ kind: "write", path: `${cwd}/.bashrc` }).verdict).toBe("allow")
+  expect(manager("yolo").shell(cwd)).toBeUndefined()
+})
 
-describe("isSensitiveFile", () => {
-  test.each([
-    [".env", true],
-    [".env.local", true],
-    [".env.production", true],
-    ["foo/.env.local", true],
-    [".ssh/id_rsa", true],
-    [".aws/credentials", true],
-    [".netrc", true],
-    [".git/config", true],
-    ["src/index.ts", false],
-    ["package.json", false],
-    [".gitignore", false],
-    [".git/hooks/pre-commit", false],
-  ])("%s → %s", (path, expected) => {
-    expect(isSensitiveFile(path)).toBe(expected)
+test("a nested config stays protected without narrowing repo-wide preset writes", () => {
+  const projectConfigDir = join(cwd, "app", ".zaly")
+  mkdirSync(projectConfigDir, { recursive: true })
+  const path = join(projectConfigDir, "config.json")
+  const m = manager("permissive", { projectConfigDir })
+  expect(m.check({ kind: "write", path }).verdict).toBe("deny")
+  expect(m.check({ kind: "write", path: join(cwd, "other", "file") }).verdict).toBe("allow")
+  expect(m.shell(cwd)?.denyWrite).toContain(projectConfigDir)
+  expect(m.shell(cwd)?.allowWrite).toContain(cwd)
+  expect(manager("yolo", { projectConfigDir }).shell(cwd)).toBeUndefined()
+})
+
+test("a temporary project write grant also makes Git an explicit write root", () => {
+  const m = manager("readonly")
+  const grants = [{ kind: "write", path: cwd }] as const
+  expect(m.shell(cwd)?.allowWrite).toEqual([])
+  expect(m.shell(cwd, grants)?.allowWrite).toEqual([cwd, `${cwd}/.git`])
+  expect(manager("readonly", { write: { deny: [".git"] } }).shell(cwd, grants)?.allowWrite).toEqual(
+    [cwd]
+  )
+})
+
+test("a linked worktree's Git pointer is protected but not a write root", () => {
+  const path = join(cwd, ".git")
+  rmSync(path, { recursive: true })
+  writeFileSync(path, "gitdir: ../other/.git/worktrees/test\n")
+  const m = manager("permissive")
+  expect(m.check({ kind: "write", path }).verdict).toBe("deny")
+  expect(m.shell(cwd)?.allowWrite).toEqual([cwd])
+  expect(m.shell(cwd)?.denyWrite).toContain(path)
+})
+
+test("specific write grants and deny carve-outs reach Bash", () => {
+  const m = manager("readonly", { write: { allow: ["docs", "docs/out/skip"], deny: ["docs/out"] } })
+  expect(m.check({ kind: "write", path: `${cwd}/docs/a` }).verdict).toBe("allow")
+  expect(m.check({ kind: "write", path: `${cwd}/docs/out/skip` }).verdict).toBe("deny")
+  expect(m.shell(cwd)).toMatchObject({
+    allowWrite: [`${cwd}/docs`],
+    denyWrite: expect.arrayContaining([`${cwd}/docs/out`]),
   })
 })

@@ -1,0 +1,423 @@
+import type { Agent, AgentOptions } from "@zaly/agent"
+import type { Session } from "@zaly/agent/session"
+import type { ModelOpts } from "@zaly/ai"
+import type { ConfigManager } from "@zaly/config"
+import type { LogEntry, LogLevel } from "@zaly/shared/logger"
+import type { Reactive, Renderer } from "@zaly/tui"
+import type { NotifProps } from "@zaly/tui/services/notifier"
+import type { Picker } from "@zaly/tui/services/picker"
+import type { Prompt as Prompter } from "@zaly/tui/services/prompt"
+import type { ThemeCollection } from "@zaly/tui/themes"
+import type { Overlay } from "@zaly/tui/widgets/overlay"
+import type { AcpBackend } from "../acp/backend.ts"
+import type { AcpBridgeToolName } from "../acp/mcp-server.ts"
+import type { CliEvents, CliSlots, Flags } from "../types.ts"
+
+import { defaultTools } from "@zaly/config"
+import { WidgetCollection } from "@zaly/plugin/widgets"
+import { Emitter, toError } from "@zaly/shared"
+import { LazyCache } from "@zaly/shared/cache"
+import { isHeadless } from "@zaly/shared/env"
+import { BaseLogger, installLogger, Logger } from "@zaly/shared/logger"
+import { dotenv, zalyPaths } from "@zaly/shared/paths"
+import { join } from "pathe"
+import { resolveAcpBridgeTools } from "../acp/mcp-server.ts"
+import { RemoteMcpManager } from "../mcp/manager.ts"
+import { PluginManager } from "./plugins.ts"
+import { createTimings } from "./timings.ts"
+
+const systemEnv: NodeJS.ProcessEnv = { ...process.env }
+
+export class CliContext extends BaseLogger {
+  #logger: Logger
+  #cache = new LazyCache<CliSlots>()
+  #flush: (() => Promise<void>)[] = []
+  #dispose: (() => Promise<void> | void)[] = []
+  #config?: ConfigManager
+  #startupLogs: LogEntry[] = []
+  #agent?: Agent
+  #acp?: AcpBackend
+  #cleanup?: Promise<void>
+  systemEnv = systemEnv
+  events = new Emitter<CliEvents>()
+  renderer?: Renderer
+  readonly #exitPromise = Promise.withResolvers<number>()
+  #exitCode?: number
+  #plugins?: PluginManager
+  #widgets?: WidgetCollection
+  #mcp?: RemoteMcpManager
+
+  constructor(
+    public flags: Flags = {},
+    public timings = createTimings()
+  ) {
+    super()
+    this.#logger = new Logger(
+      { name: "cli" },
+      {
+        filter: (entry) => {
+          if (
+            entry.msg.length === 1 &&
+            typeof entry.msg[0] === "string" &&
+            entry.msg[0].match(/^\(node:\d+\) \[MODULE_TYPELESS_PACKAGE_JSON\] Warning:/)
+          )
+            return false
+        },
+        level: flags.debug ? "debug" : "info",
+      }
+    )
+    this.#dispose.push(installLogger(this.#logger))
+    this.#logger.attach("cli", (entry) => {
+      if (this.#logger.sinks.has("tui")) return
+      this.#startupLogs.push(entry)
+      void this.#reporter().then((c) => c.$log(entry))
+    })
+  }
+
+  waitExit(): Promise<number> {
+    return this.#exitPromise.promise
+  }
+
+  get exitCode(): number | undefined {
+    return this.#exitCode
+  }
+
+  get exiting(): boolean {
+    return this.#exitCode !== undefined
+  }
+
+  exit(code = 0): void {
+    if (this.exiting) return
+    this.#exitCode = code
+    try {
+      this.renderer?.stop()
+    } finally {
+      void this.events.emit("exit", { code })
+      this.#exitPromise.resolve(code)
+    }
+  }
+
+  notify = (msg: Reactive<string>, opts: NotifProps = {}): Overlay | void => {
+    const level: LogLevel = opts.level ?? "info"
+    const ret: string[] = []
+    if (opts.title) ret.push(`# ${opts.title}`)
+    // PERF: don't import unwrap(), so do it manually here
+    msg = typeof msg === "string" ? msg : msg()
+    ret.push(msg)
+    this.#logger[level](ret.join("\n"))
+  }
+
+  pick: Picker["pick"] = () => {
+    throw new Error("Picker not initialized yet")
+  }
+
+  input: Prompter["input"] = () => {
+    throw new Error("Prompt not initialized yet")
+  }
+
+  confirm: Prompter["confirm"] = () => {
+    throw new Error("Prompt not initialized yet")
+  }
+
+  get headless(): boolean {
+    return (
+      isHeadless ||
+      this.flags.prompt !== undefined ||
+      this.flags.format !== undefined ||
+      !!this.flags.json
+    )
+  }
+
+  get startupLogs(): LogEntry[] {
+    return this.#startupLogs
+  }
+
+  get logger(): Logger {
+    return this.#logger
+  }
+
+  $log(level: LogLevel, ...msg: unknown[]): void {
+    this.#logger[level](...msg)
+  }
+
+  get plugins(): PluginManager {
+    return (this.#plugins ??= new PluginManager(this))
+  }
+
+  get widgets(): WidgetCollection {
+    return (this.#widgets ??= new WidgetCollection())
+  }
+
+  get mcp(): RemoteMcpManager {
+    return (this.#mcp ??= new RemoteMcpManager({
+      env: this.systemEnv,
+      getServers: () => this.#config?.$.mcpServers,
+      logger: this.logger.child("mcp"),
+      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+    }))
+  }
+
+  get effectiveAgent(): string | undefined {
+    if (this.flags.local === true) return undefined
+    const flag = this.flags.agent?.trim()
+    if (flag) {
+      if (["local", "none", "zaly"].includes(flag.toLowerCase())) return undefined
+      return flag
+    }
+    if ((this.flags.agentCmd?.trim().length ?? 0) > 0) return undefined
+    const configured = this.#config?.$.agent?.trim()
+    if (!configured || ["local", "none", "zaly"].includes(configured.toLowerCase())) {
+      return undefined
+    }
+    return configured
+  }
+
+  get isAcp(): boolean {
+    if (this.flags.local === true) return false
+    const flag = this.flags.agent?.trim()
+    if (flag && ["local", "none", "zaly"].includes(flag.toLowerCase())) return false
+    return (this.flags.agentCmd?.trim().length ?? 0) > 0 || this.effectiveAgent !== undefined
+  }
+
+  get effectiveAgentTools(): AcpBridgeToolName[] {
+    if (this.flags.agentTools === false) return []
+    const configured = this.#config?.$.agentTools
+    if (this.flags.agentTools === true) {
+      return resolveAcpBridgeTools(
+        Array.isArray(configured) && configured.length > 0 ? configured : true
+      )
+    }
+    return resolveAcpBridgeTools(configured)
+  }
+
+  get acp(): AcpBackend | undefined {
+    return this.#acp
+  }
+
+  set acp(backend: AcpBackend | undefined) {
+    this.#acp = backend
+  }
+
+  get $agent(): Agent | undefined {
+    return this.#agent
+  }
+
+  get agent(): Agent {
+    if (this.#agent) return this.#agent
+    throw new Error("agent not loaded yet")
+  }
+
+  set agent(agent: Agent) {
+    this.#agent = agent
+    void this.events.emit("agent", { agent })
+  }
+
+  async session(spec?: AgentOptions["session"]): Promise<Session> {
+    if (spec !== undefined) this.#cache.forget("session")
+    if (this.#agent) return this.#agent.session
+    return this.#cache.need("session", async () => {
+      if (spec) {
+        const { createAgentSession } = await import("@zaly/agent")
+        return createAgentSession(spec)
+      }
+      const { bootstrapSession } = await import("./session.ts")
+      return await bootstrapSession(this.flags)
+    })
+  }
+
+  #reporter() {
+    return this.#cache.need("console", async () => {
+      const { CliReporter } = await import("./reporter.ts")
+      const c = new CliReporter(this)
+      this.#flush.push(() => c.flush())
+      return c
+    })
+  }
+
+  async flush() {
+    await this.#cache.wait()
+    await Promise.all(this.#flush.map((fn) => fn()))
+  }
+
+  reset(key: keyof CliSlots): void {
+    this.#cache.forget(key)
+  }
+
+  dotenv(): Promise<string[]> {
+    return this.#cache.need("dotenv", async () =>
+      dotenv(zalyPaths.config, { apply: true }).then((env) => Object.keys(env).toSorted())
+    )
+  }
+
+  get config(): ConfigManager {
+    if (this.#config) return this.#config
+    throw new Error("config not loaded yet")
+  }
+
+  get $() {
+    return this.config.$
+  }
+
+  async loadConfig(): Promise<ConfigManager> {
+    if (this.#config) return this.#config
+    await this.dotenv()
+    const { loadConfig } = await import("@zaly/config")
+    this.#config = await loadConfig({
+      disabled: (["commands", "plugins", "skills", "themes"] as const).filter(
+        (t) => this.flags[t] === false
+      ),
+      logger: this.logger.child("config"),
+      settings: {
+        model: this.flags.model,
+        reasoning: this.flags.reasoning,
+        tools: this.flags.tools,
+        ui: {
+          theme: this.flags.theme,
+        },
+      },
+    })
+    return this.#config
+  }
+
+  async theme() {
+    const themes = await this.themes()
+    return themes.active
+  }
+
+  themes(): Promise<ThemeCollection> {
+    return this.#cache.need("themes", async () => {
+      const { themeCollection } = await import("@zaly/tui/themes")
+
+      const ret = await themeCollection()
+      let loaded = false
+      const refresh = async (notify = false) => {
+        loaded = false
+        ret.paths = await this.config.resources.themes()
+        try {
+          ret.active = await ret.load(this.$.ui.theme)
+          loaded = true
+        } catch (error) {
+          if (notify) {
+            this.notify(`Failed to load theme **${this.$.ui.theme}**:\n${toError(error).message}`, {
+              level: "error",
+              title: "Theme Load Error",
+            })
+          }
+        }
+      }
+
+      ret.on("register", async ({ value: theme }) => {
+        if (theme.id === this.$.ui.theme) await refresh()
+      })
+
+      this.events.on("plugins", async () => {
+        if (!loaded) await refresh(true)
+      })
+
+      ret.on("active:before", (event) => {
+        if (this.$.ui.shiki !== "auto") event.next = { ...event.next, shiki: this.$.ui.shiki }
+      })
+      await refresh()
+      this.config.on("refresh", () => void refresh())
+      return ret
+    })
+  }
+
+  tools() {
+    return this.#cache.need("tools", async () => {
+      const { toolCollection } = await import("@zaly/agent")
+      const ret = await toolCollection([...defaultTools])
+      this.config.on("refresh", () => (ret.active = this.$.tools)) // Update active tools on config refresh
+      return ret
+    })
+  }
+
+  models() {
+    return this.#cache.need("models", async () => {
+      const auth = await this.auth()
+      const { modelCollection } = await import("@zaly/ai")
+      return modelCollection({ auth, json: this.config.models, logger: this.logger.child("model") })
+    })
+  }
+
+  async loadModel(m?: ModelOpts, opts: { notify?: boolean; reload?: boolean } = {}) {
+    if (!m && this.agent.model && !opts.reload) return this.agent.model
+
+    m ??=
+      this.agent.model?.id ??
+      this.flags.model ??
+      this.agent.session.settings.modelId ??
+      this.$.model ??
+      this.config.state.$.lastModel
+
+    if (!m) return
+
+    const models = await this.models()
+    try {
+      const ret = await models.load(m)
+      if (!this.headless && this.config.state.$.lastModel !== ret.id)
+        await this.config.state.set(["lastModel"], ret.id)
+      models.active = ret
+      return ret
+    } catch (error) {
+      if (opts.notify) {
+        const modelId = typeof m === "string" ? m : m.id
+        this.notify(`Failed to load model **${modelId}**:\n${toError(error).message}`, {
+          level: "error",
+          title: "Model Load Error",
+        })
+      }
+    }
+  }
+
+  prompts() {
+    return this.#cache.need("prompts", async () => {
+      const { promptCollection } = await import("@zaly/agent")
+      return promptCollection()
+    })
+  }
+
+  auth() {
+    return this.#cache.need("auth", async () => {
+      const { AuthManager } = await import("@zaly/ai")
+      return AuthManager.load(join(zalyPaths.env.state, "auth.json"), {
+        bash: this.config.$.system.bash,
+        logger: this.logger.child("auth"),
+      })
+    })
+  }
+
+  cleanup(): Promise<void> {
+    return (this.#cleanup ??= Promise.resolve().then(() => this.#disposeResources()))
+  }
+
+  async #disposeResources(): Promise<void> {
+    const errors: unknown[] = []
+    const attempt = async (fn: () => void | Promise<void>) => {
+      try {
+        await fn()
+      } catch (error) {
+        errors.push(error)
+        this.logger.error(error)
+      }
+    }
+
+    await attempt(() => this.exit())
+    this.logger.detach("tui")
+    await attempt(() => this.#agent?.stop({ reason: "CLI exiting" }))
+    await this.#plugins?.loading.catch(() => {})
+    await attempt(() => this.#mcp?.close())
+    const preserveRestore = this.#exitCode === 143 || this.#exitCode === 129
+    await attempt(() => this.#acp?.dispose({ preserveRestore }))
+    await attempt(() => this.#agent?.dispose())
+    await attempt(async () => {
+      const session = this.#agent?.session ?? (await this.#cache.get("session"))
+      await session?.close()
+    })
+    await attempt(() => this.#plugins?.dispose())
+    await attempt(() => this.flush())
+    await Promise.all(this.#dispose.map(attempt))
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, "CLI cleanup failed")
+  }
+}

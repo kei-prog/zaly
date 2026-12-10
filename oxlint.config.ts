@@ -99,12 +99,16 @@ export default defineConfig({
     "init-declarations": "off", // 4
     "max-params": ["warn", 4],
     "max-statements": "off", // 26
-    "new-cap": ["warn", { capIsNewExceptionPattern: "(Intl|Value|Type|Schema|compiled\\w*)\\." }],
+    "new-cap": [
+      "warn",
+      { capIsNewExceptionPattern: String.raw`(Intl|Value|Type|Schema|compiled\w*)\.` },
+    ],
     "no-console": "warn",
     "no-continue": "off", // 24
     "no-control-regex": "off", // 2
     "no-duplicate-imports": ["warn", { allowSeparateTypeImports: true }], // 16
     "no-implicit-coercion": "off", // 4
+    "no-generated-empty-object-type": "off",
     "no-labels": "off", // 4
     "no-magic-numbers": "off", // 278
     "no-restricted-imports": ["error", restrictedImports({ allowIndex: false })],
@@ -113,6 +117,7 @@ export default defineConfig({
     "no-unnecessary-type-assertion": "off", // way too many false positives
     "no-unused-vars": "warn",
     "no-warning-comments": ["warn", { location: "start", terms: ["todo", "fixme", "bug"] }],
+    "one-var": "off",
     "oxc/no-barrel-file": "off",
     "prefer-destructuring": "off", // 3
     "prefer-named-capture-group": "off",
@@ -124,6 +129,8 @@ export default defineConfig({
     "typescript/consistent-type-imports": ["error", { fixStyle: "separate-type-imports" }],
     "typescript/no-deprecated": "error",
     "typescript/no-floating-promises": "error",
+    "typescript/no-meaningless-void-operator": "off",
+    "typescript/no-unsafe-class-instance-assignment": "off",
     "typescript/no-misused-promises": "error",
     "typescript/no-unnecessary-condition": "error",
     "typescript/no-unsafe-type-assertion": "off",
@@ -153,6 +160,12 @@ export default defineConfig({
         "eslint/no-console": "off",
         "eslint/sort-keys": "off",
         "no-restricted-imports": "off",
+      },
+    },
+    {
+      files: ["test/**/*.ts"],
+      rules: {
+        "unicorn/consistent-function-scoping": "off",
       },
     },
     {

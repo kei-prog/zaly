@@ -18,7 +18,7 @@ export type OAuthSecret = {
 export type AuthSecret = ApiKeySecret | OAuthSecret
 export type AuthSecrets = Record<string, AuthSecret>
 
-export type AuthSource = "store" | "env" | "oauth" | "model" | "provider"
+export type AuthSource = "store" | "env" | "oauth" | "model" | "provider" | "config"
 
 export type ApiKey = {
   key: string
@@ -48,6 +48,10 @@ export type AuthManagerOpts = {
 }
 
 const REFRESH_LEEWAY_MS = 60_000
+
+function needsRefresh(token: OAuthToken): boolean {
+  return !!token.refresh && token.expires - Date.now() < REFRESH_LEEWAY_MS
+}
 
 /** Resolve an API key from a string, function, or object.
  * This does NOT resolve env vars or bash commands; use `AuthManager.resolve` for that. */
@@ -84,7 +88,7 @@ export class AuthManager {
   }
 
   static async load(path: string, opts: AuthManagerOpts = {}): Promise<AuthManager> {
-    const json = await loadJsonFile<AuthSecrets, AuthSecrets>(path, { default: {} })
+    const json = await loadJsonFile<AuthSecrets, AuthSecrets>(path, { default: {}, mode: 0o600 })
     return new AuthManager(json, opts)
   }
 
@@ -93,39 +97,69 @@ export class AuthManager {
     return !!(provider.oauth ?? provider.apiKey ?? provider.env?.length)
   }
 
-  async getAuth(it: ModelSpec | ModelProvider): Promise<ApiKey | undefined> {
+  async getAuth(
+    it: ModelSpec | ModelProvider,
+    opts: { verify?: boolean } = {}
+  ): Promise<ApiKey | undefined> {
     const provider = isProvider(it) ? it : it.provider
     const model = isProvider(it) ? undefined : it
 
     // 1. Explicit apiKey has been set for the model. (typically coming from --api-key)
     if (model?.apiKey) {
       let ret = await resolveApiKey(model.apiKey, "model")
-      ret = await this.#resolve(ret, provider)
+      ret = await this.#resolve(ret, provider.name)
       if (ret) return ret
     }
 
     // 2. api-key from the store
     const secret = this.get(provider.id)
     if (secret?.type === "api-key") {
-      const ret = await this.#resolve({ ...secret, source: "store" }, provider)
+      const ret = await this.#resolve({ ...secret, source: "store" }, provider.name)
       if (ret) return ret
     }
 
     // 3. oauth from the store
     if (secret?.type === "oauth") {
-      const ret = await this.#serialize(provider.id, () => this.#fromOauth(secret, provider))
+      const ret = await this.#fromOauth(secret, provider, { refresh: opts.verify })
       if (ret) return ret
     }
 
     // 4. apiKey from the model provider (typically with env vars)
     if (provider.apiKey) {
       let ret = await resolveApiKey(provider.apiKey, "provider")
-      ret = await this.#resolve(ret, provider)
+      ret = await this.#resolve(ret, provider.name)
       if (ret) return ret
     }
 
     // 5. any env vars configured for the provider
-    return this.#fromEnv(provider)
+    return this.#fromEnv(provider.env)
+  }
+
+  async getSecret(
+    id: string,
+    opts: {
+      apiKey?: string
+      env?: string[]
+      resolve?: boolean
+    } = {}
+  ): Promise<ApiKey | undefined> {
+    // Resolve an explicit API key passed in via config like 'search.apiKey'
+    if (opts.apiKey) {
+      if (opts.resolve === false) return { key: opts.apiKey, source: "config" }
+      const ret = await this.#resolve({ key: opts.apiKey, source: "config" }, id)
+      if (ret) return ret
+    }
+
+    // Resolve an API key stored in the JSON store
+    const secret = this.get(id)
+    if (secret?.type === "api-key") {
+      if (opts.resolve === false) return { ...secret, source: "store" }
+      const ret = await this.#resolve({ ...secret, source: "store" }, id)
+      if (ret) return ret
+    }
+
+    // Resolves any env vars
+    return this.#fromEnv(opts.env)
   }
 
   /** Return a list of available login methods for the provider, including OAuth and API key. */
@@ -207,6 +241,7 @@ export class AuthManager {
 
   /** Serialize a promise by ID, so that concurrent calls with the same ID will share the same promise. */
   async #serialize<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    // oxlint-disable-next-line no-multi-assign
     const prom = (this.#serialized[id] ??= fn().finally(() => {
       delete this.#serialized[id]
     }))
@@ -214,25 +249,52 @@ export class AuthManager {
   }
 
   /** Attempt to refresh an OAuth token if it is expired, and return the ApiKey. */
-  async #fromOauth(secret: OAuthSecret, provider: ModelProvider): Promise<ApiKey | undefined> {
-    const token = secret.token
-    const expired = token.expires - Date.now() < REFRESH_LEEWAY_MS
-    if (!expired || !token.refresh)
+  async #fromOauth(
+    secret: OAuthSecret,
+    provider: ModelProvider,
+    opts: { refresh?: boolean } = {}
+  ): Promise<ApiKey | undefined> {
+    if (!needsRefresh(secret.token) || opts.refresh === false)
       return { headers: secret.headers, key: secret.key, source: "oauth" }
-    const oauth = await this.#oauthOpts(provider)
-    if (!oauth) return
+    if (!this.#json) return
+
     const id = provider.id
-    const { refreshToken } = await import("./oauth/token.ts")
-    const current = await refreshToken(token, oauth)
-    const apiKey = await oauth.apiKey(current)
-    await this.set(id, { token: current, ...apiKey, type: "oauth" })
-    return { ...apiKey, source: "oauth" }
+    let result: AuthSecret | undefined
+    // Keep the read, rotation, and atomic write under the same lock as set/delete.
+    await this.#json.update(async (secrets) => {
+      const stored = secrets?.[id]
+      if (!stored) return
+      if (stored.type === "api-key" || !needsRefresh(stored.token)) {
+        result = stored
+        return
+      }
+      const { token } = stored
+      // Another process may have rotated to a token whose lifetime is shorter than our leeway.
+      if (
+        token.expires > Date.now() &&
+        (token.access !== secret.token.access ||
+          token.refresh !== secret.token.refresh ||
+          token.expires !== secret.token.expires)
+      ) {
+        result = stored
+        return
+      }
+      const oauth = await this.#oauthOpts(provider)
+      if (!oauth) return
+      const { refreshToken } = await import("./oauth/token.ts")
+      const current = await refreshToken(token, oauth)
+      const { source: _source, ...key } = await oauth.apiKey(current)
+      result = { ...key, token: current, type: "oauth" }
+      return { ...secrets, [id]: result }
+    })
+    if (result?.type === "api-key")
+      return this.#resolve({ ...result, source: "store" }, provider.name)
+    if (result) return { headers: result.headers, key: result.key, source: "oauth" }
   }
 
   /** Check for any configured environment variables for the provider and return the first one that is set. */
-  async #fromEnv(provider: ModelProvider): Promise<ApiKey | undefined> {
-    const envs = provider.env ?? []
-    for (const name of envs) {
+  async #fromEnv(env?: string[]): Promise<ApiKey | undefined> {
+    for (const name of env ?? []) {
       const value = process.env[name]
       if (value) return { details: name, key: value, source: "env" }
     }
@@ -265,16 +327,34 @@ export class AuthManager {
   }
 
   /** Resolve an ApiKey object, replacing env vars and executing bash commands if configured. */
-  async #resolve(apiKey: ApiKey | undefined, provider: ModelProvider): Promise<ApiKey | undefined> {
+  async #resolve(apiKey: ApiKey | undefined, id: string): Promise<ApiKey | undefined> {
     if (!apiKey) return
-    const key = await this.resolve(apiKey.key, provider)
+    const key = await this.resolve(apiKey.key, id)
     if (!key) return
     return { headers: apiKey.headers, key, source: apiKey.source }
   }
 
   /** Resolve a secret string, replacing env vars and executing bash commands if configured. */
-  async resolve(secret: string, provider: ModelProvider): Promise<string | undefined> {
+  async resolve(secret: string, id: string): Promise<string | undefined> {
     secret = secret.trim()
+    if (this.#opts.bash !== false && secret.startsWith("!")) {
+      let value = this.#bashCache.get(secret)
+      if (value) return value
+      value = await this.#serialize(secret, async () => {
+        const { spawnCmd } = await import("@zaly/shared/process")
+        const r = await spawnCmd(secret.slice(1), {
+          bash: this.#opts.bash ?? true,
+          throw: true,
+        })
+        return r?.trim() ?? ""
+      })
+      if (value === "") {
+        this.logger?.warn(`Empty bash API key \`${secret}\` for **${id}**`)
+        return
+      }
+      this.#bashCache.set(secret, value)
+      return value
+    }
     if (this.#opts.env !== false) {
       const missing: string[] = []
       const value = secret.replace(
@@ -288,28 +368,10 @@ export class AuthManager {
       )
       if (missing.length) {
         this.logger?.warn(
-          `Missing env API key \`${secret}\` for **${provider.name}**:\n- ${missing.join("\n- ")}`
+          `Missing env API key \`${secret}\` for **${id}**:\n- ${missing.join("\n- ")}`
         )
         return
       }
-      return value
-    }
-    if (this.#opts.bash !== false && secret.startsWith("!")) {
-      let value = this.#bashCache.get(secret)
-      if (value) return value
-      value = await this.#serialize(secret, async () => {
-        const { spawnCmd } = await import("@zaly/shared/process")
-        const r = await spawnCmd(secret.slice(1), {
-          bash: this.#opts.bash ?? true,
-          throw: true,
-        })
-        return r?.trim() ?? ""
-      })
-      if (value === "") {
-        this.logger?.warn(`Empty bash API key \`${secret}\` for **${provider.name}**`)
-        return
-      }
-      this.#bashCache.set(secret, value)
       return value
     }
     return secret

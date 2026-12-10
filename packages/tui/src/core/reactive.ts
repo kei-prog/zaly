@@ -146,6 +146,7 @@ export type Signal<T> = readonly [get: Accessor<T>, set: Setter<T>] & {
   readonly get: Accessor<T>
   readonly set: Setter<T>
 }
+export type SignalEquals<T> = false | ((prev: T, next: T) => boolean)
 
 /** A read-only reactive source. Branded so `isAccessor` can detect it
  *  without false positives on arbitrary callables. */
@@ -444,10 +445,7 @@ const nodeCtx = new WeakMap<Node, TrackingCtx>()
  * the notify. Wrap mutable values you want to "publish" in a fresh
  * object/array, or use a counter signal to force fan-out.
  */
-export function signal<T>(
-  initial: T,
-  opts: { equals?: false | ((prev: T, next: T) => boolean) } = {}
-): Signal<T> {
+export function signal<T>(initial: T, opts: { equals?: SignalEquals<T> } = {}): Signal<T> {
   let value = initial
   const subs = new Set<() => void>()
   const equals = opts.equals === false ? () => false : (opts.equals ?? ((a, b) => a === b))
@@ -537,6 +535,7 @@ export function effect(fn: () => void | (() => void)): () => void {
     const old = cleanups
     cleanups = []
     for (const c of old) c()
+    // oxlint-disable-next-line unicorn/consistent-function-scoping
     const tracked = (): void | (() => void) => withTracking(ctx, fn)
     const cleanup = owner !== undefined ? withOwner(owner, tracked) : tracked()
     if (typeof cleanup === "function") cleanups.push(cleanup)
@@ -628,14 +627,21 @@ export type SignalStore<T extends object> = T & {
   set: (patch: Partial<T> | ((current: T) => Partial<T>)) => void
 }
 
-export function createStore<T extends object>(initial: T): SignalStore<T> {
+export type SignalStoreOpts<T extends object> = {
+  equals?: Partial<{ [K in keyof T]: SignalEquals<T[K]> }>
+}
+
+export function createStore<T extends object>(
+  initial: T,
+  opts: SignalStoreOpts<T> = {}
+): SignalStore<T> {
   const state = { ...initial }
   const sigs = {} as { [K in keyof T]?: Signal<T[K]> }
 
-  const ensure = <K extends keyof T>(key: K): Signal<T[K]> => (sigs[key] ??= signal(state[key]))
+  const ensure = <K extends keyof T>(key: K): Signal<T[K]> =>
+    (sigs[key] ??= signal(state[key], { equals: opts.equals?.[key] }))
 
   const setKey = <K extends keyof T>(key: K, value: T[K]): void => {
-    if (state[key] === value) return
     state[key] = value
     // Wrap in updater form so `signal.set`'s `typeof === "function"`
     // detection always picks the outer closure — necessary for storing

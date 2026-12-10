@@ -1,23 +1,70 @@
-import type { AgentContext, PromptCollection, ToolCollection } from "@zaly/agent"
-import type { ModelCollection } from "@zaly/ai"
-import type { LogApi, Logger } from "@zaly/shared/logger"
-import type { Renderer, Theme } from "@zaly/tui"
-import type { Notifier } from "@zaly/tui/services/notifier"
-import type { Picker } from "@zaly/tui/services/picker"
+import type { AgentStatus, TaskInfo, TokenUsage } from "@zaly/agent"
+import type { SessionNode } from "@zaly/agent/session"
+import type { Message, Model, ReasoningEffort, ToolCallPart, ToolResult } from "@zaly/ai"
+import type { AnyStyle } from "@zaly/tui"
+import type { Props, WidgetFactory } from "@zaly/tui/widgets/widget"
 
-/** Internal host capabilities used to implement PluginApi.
- *  Never exposed directly to plugin code.
- */
-export type PluginHost = {
-  ctx: AgentContext
-  logger: Logger
-  log: LogApi
-  renderer: Renderer
-  pick: Picker["pick"]
-  notify: Notifier["notify"]
-  prompt: (msg: string) => Promise<string | undefined>
-  loadTheme: (name: string) => Promise<Theme>
-  tools: ToolCollection
-  model: ModelCollection
-  prompts: PromptCollection
+type BaseWidget<T extends string, P extends Props> = {
+  kind: string
+  type: T
+  desc?: string
+} & WidgetFactory<P>
+
+export type StreamWidget<T extends string = string, P extends Props = any> = BaseWidget<T, P> & {
+  bubble?: BubbleStyle | ((props: P) => BubbleStyle | undefined)
+}
+
+export type BubbleStyle =
+  | "assistant"
+  | "default"
+  | "user"
+  | "info"
+  | "error"
+  | "success"
+  | "warn"
+  | {
+      icon?: string
+      color?: AnyStyle
+      highlight?: boolean
+    }
+
+export type CustomWidgets =
+  | StreamWidget<"message", { readonly message: Message }>
+  | StreamWidget<"session:custom", { readonly node: SessionNode<"custom"> }>
+  | StreamWidget<"session:state", { readonly node: SessionNode<"state"> }>
+  | BaseWidget<"tool", { toolCallPart: ToolCallPart; toolResult: ToolResult }>
+  | BaseWidget<"footer", FooterProps>
+
+export type CustomWidgetType = CustomWidgets["type"]
+
+export type CustomWidget<T extends CustomWidgetType = CustomWidgetType> = Extract<
+  CustomWidgets,
+  { type: T }
+>
+
+export type FooterProps = {
+  /** Active external ACP mode (e.g. default, accept-edits, auto, plan). */
+  agentMode?: string
+  /** Active external ACP agent label (undefined when running local zaly agent). */
+  agentName?: string
+  /** Zaly tools currently bridged to the active ACP agent (empty/undefined in pure standard mode). */
+  agentTools?: readonly string[]
+  cwd: string
+  gitBranch?: string
+  /** Whether the agent is currently processing a request. */
+  busy: boolean
+  /** True if the agent is busy, or the app is doing something like OAuth login. */
+  loading: boolean
+  /** The currently active model. */
+  model?: Model
+  /** The current status of the agent and app */
+  status: AgentStatus | "error" | "loading" | "ready"
+  /** Snapshot of active tasks, including pending work. */
+  tasks?: readonly TaskInfo[]
+  /** The current token usage statistics. */
+  usage?: TokenUsage
+  /** The current reasoning effort. */
+  reasoning?: ReasoningEffort
+  /** The current scroll position of the render stream */
+  scroll: { offset: number; total: number; below: number }
 }

@@ -2,7 +2,7 @@
 import type { Message } from "@zaly/ai"
 import type { SessionEvents, SessionNode } from "../src/session/index.ts"
 
-import { describe, expect, test } from "vitest"
+import { describe, expect, test, vi } from "vitest"
 import { MemoryStore, Session } from "../src/session/index.ts"
 
 const u = (text: string): Message<"user"> => ({ content: text, role: "user" })
@@ -46,12 +46,9 @@ async function compactStub(
   return s.compact({ summary: stubSummary, tail: 0, ...opts })
 }
 
-/** Materialize the store's full DAG into an array — for assertions about
- *  total node count and direct lookups. */
+/** Materialize oldest-first for chronological assertions; the public search is newest-first. */
 async function allNodes(s: Session): Promise<SessionNode[]> {
-  const out: SessionNode[] = []
-  for await (const node of s.nodes()) out.push(node)
-  return out
+  return [...(await s.nodes({ scope: "full" }))].toReversed()
 }
 
 describe("Session — basics", () => {
@@ -78,29 +75,26 @@ describe("Session — basics", () => {
     // node committed right after by update().
     const nodes = await allNodes(s)
     expect(nodes[0].type).toBe("session-start")
-    expect(nodes[1].type).toBe("session-settings")
-    if (nodes[1].type !== "session-settings") throw new Error("expected session-settings")
-    expect(nodes[1].settings.modelId).toBe("openai/gpt-4o")
+    expect(nodes[1].type).toBe("state")
+    if (nodes[1].type !== "state") throw new Error("expected settings state")
+    expect(nodes[1].kind).toBe("session-settings")
+    expect(nodes[1].data.modelId).toBe("openai/gpt-4o")
   })
 
   test("start() on an already-started session is idempotent (no extra marker)", async () => {
     // Autostart fires at most once per Session instance — subsequent
-    // start() calls just flow the meta through `update()`. Hydrated
-    // sessions get session-resume on their first commit; explicit
-    // resume markers only appear when a new Session instance is
-    // constructed against a non-empty store.
+    // start() calls only update settings. A resume marker requires a new
+    // Session instance against a non-empty store.
     const s = await newSession()
     await s.start({ modelId: "first" })
     const before = (await allNodes(s)).length
     await s.start({ modelId: "second" })
     expect(s.settings.modelId).toBe("second")
-    // Only the meta-change session-meta landed — no fresh session-start
-    // / session-resume marker.
+    // Only the settings change landed — no additional start marker.
     const after = (await allNodes(s)).length
     expect(after - before).toBe(1)
     const nodes = await allNodes(s)
     expect(nodes.filter((n) => n.type === "session-start")).toHaveLength(1)
-    expect(nodes.filter((n) => n.type === "session-resume")).toHaveLength(0)
   })
 
   test("messages added in order with intact parent chain", async () => {
@@ -261,25 +255,182 @@ describe("Session — compact", () => {
     expect(captured?.node.tail).toBe(1)
   })
 
-  test("commits a meta-snapshot anchor right after the compact", async () => {
-    // Post-compact session-meta ensures lazy walks always have a nearby
-    // meta entry without scanning back across the compact boundary.
+  test("checkpoints session settings inside the compact without adding a state entry", async () => {
     const s = await startedSession()
     await s.update({ modelId: "openai/gpt-4o" })
     await s.add(u("hi"))
     await compactStub(s, { tail: 0 })
     const nodes = await allNodes(s)
     const last = nodes.at(-1)
-    expect(last?.type).toBe("session-settings")
-    if (last?.type !== "session-settings") throw new Error("expected session-settings anchor")
-    expect(last.settings.modelId).toBe("openai/gpt-4o")
+    expect(last?.type).toBe("compact")
+    if (last?.type !== "compact") throw new Error("expected compact checkpoint")
+    expect(last.state?.find((node) => node.kind === "session-settings")?.data.modelId).toBe(
+      "openai/gpt-4o"
+    )
+  })
+})
+
+describe("Session — summary boundaries", () => {
+  test("message IDs identify the same nodes before and after reload", async () => {
+    const s = await startedSession()
+    const id = await s.add({ ...u("message"), id: "supplied-id", ts: 123 })
+    expect(id).toBe("supplied-id")
+    expect(s.messages[0]).toMatchObject({ id, ts: 123 })
+    expect(await s.node(id)).toMatchObject({ uuid: id, message: { id, ts: 123 } })
+    const loaded = await Session.load({ store: new MemoryStore(await allNodes(s)) })
+    expect(loaded.messages[0]).toMatchObject({ id, ts: 123 })
+  })
+
+  test("retains all messages appended after the summarized boundary", async () => {
+    const s = await startedSession([u("old"), a("summarized"), u("kept")])
+    const from = s.messages[0].id!
+    const to = s.messages[1].id!
+    await s.add(a("arrived during summary"))
+    await s.update({ modelId: "changed" })
+    await s.add(u("also new"))
+    const head = s.head
+    let event: SessionEvents["compact"] | undefined
+    s.on("compact", (e) => {
+      event = e
+    })
+    const id = await s.compact({ from, to, summary: stubSummary })
+    expect(bare(s.messages)).toEqual([
+      stubSummary,
+      u("kept"),
+      a("arrived during summary"),
+      u("also new"),
+    ])
+    expect(event?.node).toMatchObject({ uuid: id, parentUuid: head, from, to, tail: 3 })
+    const loaded = await Session.load({ store: new MemoryStore(await allNodes(s)) })
+    expect(bare(loaded.messages)).toEqual(bare(s.messages))
+  })
+
+  test("a boundary at the current head keeps no older messages", async () => {
+    const s = await startedSession([u("old")])
+    const to = s.messages[0].id!
+    await s.compact({ to, summary: stubSummary })
+    expect(bare(s.messages)).toEqual([stubSummary])
+  })
+
+  test("rejects missing and inactive boundaries without changing the session", async () => {
+    const s = await startedSession([u("old"), a("branch")])
+    const to = s.messages[1].id!
+    await s.checkout(s.messages[0].id!)
+    const head = s.head
+    await expect(s.compact({ to, summary: stubSummary })).rejects.toThrow(/active history/)
+    await expect(s.compact({ to: "missing", summary: stubSummary })).rejects.toThrow(
+      /active history/
+    )
+    expect(s.head).toBe(head)
+    await s.add(u("after rejection"))
+    expect(bare(s.messages)).toEqual([u("old"), u("after rejection")])
+  })
+
+  test("rejects a snapshot superseded by another compaction even if its boundary survives", async () => {
+    const s = await startedSession([u("old"), a("boundary"), u("kept")])
+    const from = s.messages[0].id!
+    const to = s.messages[1].id!
+    await compactStub(s, { tail: 2 })
+    await expect(s.compact({ from, to, summary: stubSummary })).rejects.toThrow(/active history/)
+    expect(bare(s.messages)).toEqual([stubSummary, a("boundary"), u("kept")])
+  })
+
+  test("can summarize the preceding summary while preserving its kept tail", async () => {
+    const s = await startedSession([u("old"), a("kept")])
+    await compactStub(s, { tail: 1 })
+    const to = s.messages[0].id!
+    const summary: Message<"system"> = { role: "system", content: "updated summary" }
+    await s.compact({ from: to, to, summary })
+    expect(bare(s.messages)).toEqual([summary, a("kept")])
+  })
+
+  test("nested boundaries keep prior tail messages without resurrecting summarized content", async () => {
+    const s = await startedSession([
+      u("old"),
+      a("first boundary"),
+      u("second boundary"),
+      a("kept"),
+      u("also kept"),
+    ])
+    const first = s.messages[1].id!
+    const second = s.messages[2].id!
+    await s.compact({ to: first, summary: stubSummary })
+    await s.compact({ to: second, summary: stubSummary })
+    await s.compact({ to: s.messages[0].id!, summary: stubSummary })
+    expect(bare(s.messages)).toEqual([stubSummary, a("kept"), u("also kept")])
+    const loaded = await Session.load({ store: new MemoryStore(await allNodes(s)) })
+    expect(bare(loaded.messages)).toEqual(bare(s.messages))
+  })
+
+  test("serializes compaction with messages and settings queued during persistence", async () => {
+    const store = new MemoryStore()
+    const s = await Session.load({ store })
+    await s.start()
+    const to = await s.add(u("old"))
+    await s.add(a("kept"))
+    const writing = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const write = store.write.bind(store)
+    vi.spyOn(store, "write").mockImplementation(async (node) => {
+      if (node.type === "compact") {
+        writing.resolve()
+        await release.promise
+      }
+      await write(node)
+    })
+    const compact = s.compact({ to, summary: stubSummary })
+    await writing.promise
+    const added = s.add(u("queued"))
+    const settings = s.update({ modelId: "new-model" })
+    release.resolve()
+    await Promise.all([compact, added, settings])
+    expect(bare(s.messages)).toEqual([stubSummary, a("kept"), u("queued")])
+    expect(s.settings.modelId).toBe("new-model")
+    const loaded = await Session.load({ store })
+    expect(bare(loaded.messages)).toEqual(bare(s.messages))
+    expect(loaded.settings.modelId).toBe("new-model")
+  })
+
+  test("an aborted queued compaction does not write a summary", async () => {
+    const store = new MemoryStore()
+    const s = await Session.load({ store })
+    const to = await s.add(u("old"))
+    const writing = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const write = store.write.bind(store)
+    vi.spyOn(store, "write").mockImplementation(async (node) => {
+      if (node.type === "message") {
+        writing.resolve()
+        await release.promise
+      }
+      await write(node)
+    })
+    const added = s.add(a("new"))
+    await writing.promise
+    const controller = new AbortController()
+    const compact = s
+      .compact({ to, summary: stubSummary, signal: controller.signal })
+      .catch((error: unknown) => error)
+    controller.abort()
+    release.resolve()
+    await added
+    expect(await compact).toHaveProperty("name", "AbortError")
+    expect(bare(s.messages)).toEqual([u("old"), a("new")])
+    expect((await allNodes(s)).some((node) => node.type === "compact")).toBe(false)
+  })
+
+  test("serializes concurrent appends, including lazy session startup", async () => {
+    const s = await newSession()
+    await Promise.all([s.add(u("one")), s.add(a("two")), s.add(u("three"))])
+    const loaded = await Session.load({ store: new MemoryStore(await allNodes(s)) })
+    expect(bare(loaded.messages)).toEqual([u("one"), a("two"), u("three")])
   })
 })
 
 describe("Session — history", () => {
   test("returns empty when there's nothing past the active chain", async () => {
     const s = await startedSession([u("hi"), a("hello")])
-    expect(bare(await s.history())).toEqual([u("hi"), a("hello")])
+    expect(bare(await s.branch())).toEqual([u("hi"), a("hello")])
   })
 
   test("returns pre-compact messages, chronological", async () => {
@@ -289,7 +440,7 @@ describe("Session — history", () => {
     await compactStub(s)
     await s.add(u("fresh"))
     expect(bare(s.messages)).toEqual([stubSummary, u("fresh")])
-    expect(bare(await s.history())).toEqual([u("old1"), a("old2"), u("fresh")])
+    expect(bare(await s.branch())).toEqual([u("old1"), a("old2"), u("fresh")])
   })
 
   test("walks past multiple compacts and returns everything before active", async () => {
@@ -300,7 +451,7 @@ describe("Session — history", () => {
     await compactStub(s)
     await s.add(u("a3"))
     expect(bare(s.messages)).toEqual([stubSummary, u("a3")])
-    expect(bare(await s.history())).toEqual([u("a1"), u("a2"), u("a3")])
+    expect(bare(await s.branch())).toEqual([u("a1"), u("a2"), u("a3")])
   })
 
   test("limit truncates from the front (oldest)", async () => {
@@ -310,8 +461,8 @@ describe("Session — history", () => {
     await s.add(u("newest"))
     await compactStub(s)
     await s.add(u("active"))
-    expect(bare(await s.history(3))).toEqual([u("middle"), u("newest"), u("active")])
-    expect(bare(await s.history(1))).toEqual([u("active")])
+    expect(bare(await s.branch(3))).toEqual([u("middle"), u("newest"), u("active")])
+    expect(bare(await s.branch(1))).toEqual([u("active")])
   })
 
   test("when active is just the summary (tail:0), history walks past compact", async () => {
@@ -320,7 +471,7 @@ describe("Session — history", () => {
     await s.add(u("b"))
     await compactStub(s)
     expect(bare(s.messages)).toEqual([stubSummary])
-    expect(bare(await s.history())).toEqual([u("a"), u("b")])
+    expect(bare(await s.branch())).toEqual([u("a"), u("b")])
   })
 })
 
@@ -352,13 +503,76 @@ describe("Session — session-resume markers", () => {
     await s.start() // resume after compact
     await s.add(u("post-compact"))
     expect(bare(s.messages)).toEqual([stubSummary, u("post-compact")])
-    expect(bare(await s.history())).toEqual([u("pre-compact"), u("post-compact")])
+    expect(bare(await s.branch())).toEqual([u("pre-compact"), u("post-compact")])
   })
 })
 
 function tmpPath(name: string): string {
   return `${process.env.TMPDIR ?? "/tmp"}/zaly-session-${Date.now()}-${Math.random().toString(36).slice(2)}-${name}.jsonl`
 }
+
+describe("Session — fork", () => {
+  test("copies the selected history with its compaction intact and adopts destination settings", async () => {
+    const source = await startedSession()
+    const old = await source.add(u("summarized"))
+    const kept = await source.add(a("kept"))
+    const head = await compactStub(source, { from: old, to: old })
+    await source.add(u("not in the fork"))
+    const file = tmpPath("fork")
+    const target = await Session.load({ defaults: { workspace: "/destination" }, path: file })
+    const id = target.id
+    let events = 0
+    target.on("node", () => {
+      events++
+    })
+    try {
+      await source.fork(target, { head })
+      expect(events).toBe(0)
+      expect(target.started).toBe(false)
+      expect(bare(target.messages)).toEqual([stubSummary, a("kept")])
+      const [settings, ...copied] = await target.nodes({ scope: "branch" })
+      expect(settings).toMatchObject({
+        parentUuid: head,
+        data: { sessionId: id, workspace: "/destination" },
+      })
+      expect(copied).toEqual(await source.nodes({ head, scope: "branch" }))
+      await target.close()
+
+      const reopened = await Session.load({ path: file })
+      try {
+        expect(reopened.id).toBe(id)
+        expect(bare(reopened.messages)).toEqual([stubSummary, a("kept")])
+        await reopened.checkout(kept)
+        expect(reopened.id).toBe(id)
+        expect(bare(reopened.messages)).toEqual([u("summarized"), a("kept")])
+      } finally {
+        await reopened.close()
+      }
+    } finally {
+      await source.close()
+      await target.close()
+      await (await import("node:fs/promises")).rm(file, { force: true })
+    }
+  })
+
+  test("rejects unknown heads and nonempty destinations without writing", async () => {
+    const source = await startedSession([u("source")])
+    const target = await newSession()
+    try {
+      await expect(source.fork(target, { head: "missing" })).rejects.toThrow(
+        "Session node not found"
+      )
+      expect(target.root).toBeUndefined()
+      await target.add(u("destination"))
+      const head = target.head
+      await expect(source.fork(target)).rejects.toThrow("Fork target must be empty")
+      expect(target.head).toBe(head)
+    } finally {
+      await source.close()
+      await target.close()
+    }
+  })
+})
 
 describe("Session — JSONL persistence", () => {
   test("writes one record per node and round-trips via load", async () => {
@@ -394,6 +608,20 @@ describe("Session — JSONL persistence", () => {
     await loaded.close()
   })
 
+  test("explicit summary boundaries and their recalculated tail survive JSONL reload", async () => {
+    const file = tmpPath("boundary")
+    const s = await Session.load({ path: file })
+    const to = await s.add(u("summarized"))
+    await s.add(a("arrived later"))
+    await s.compact({ from: to, to, summary: stubSummary })
+    await s.close()
+    const loaded = await Session.load({ path: file })
+    expect(bare(loaded.messages)).toEqual([stubSummary, a("arrived later")])
+    const compact = (await allNodes(loaded)).find((node) => node.type === "compact")
+    expect(compact).toMatchObject({ from: to, to, tail: 1 })
+    await loaded.close()
+  })
+
   test("load picks the latest record as head by default", async () => {
     const file = tmpPath("latest")
     const s = await Session.load({ path: file })
@@ -421,7 +649,511 @@ describe("Session — JSONL persistence", () => {
 
     const loaded = await Session.load({ path: file })
     expect(bare([...loaded.messages])).toEqual([u("ok")])
+    await loaded.add(u("next"))
     await loaded.close()
+    const resumed = await Session.load({ path: file })
+    expect(bare(resumed.messages)).toEqual([u("ok"), u("next")])
+    await resumed.close()
+  })
+
+  test("preserves a complete final record when only its newline is missing", async () => {
+    const file = tmpPath("missing-newline")
+    const s = await Session.load({ path: file })
+    await s.add(u("original"))
+    await s.close()
+
+    const fs = await import("node:fs/promises")
+    const original = (await fs.readFile(file, "utf8")).slice(0, -1)
+    await fs.writeFile(file, original)
+    const loaded = await Session.load({ path: file })
+    expect(bare(loaded.messages)).toEqual([u("original")])
+    await loaded.add(u("next"))
+    expect((await fs.readFile(file, "utf8")).startsWith(`${original}\n`)).toBe(true)
+    await loaded.close()
+    const resumed = await Session.load({ path: file })
+    expect(bare(resumed.messages)).toEqual([u("original"), u("next")])
+    await resumed.close()
+  })
+
+  test("concurrent appends from two loaded sessions preserve both branches", async () => {
+    const file = tmpPath("concurrent-branches")
+    const s = await Session.load({ path: file })
+    const parentUuid = await s.add(u("original"))
+    await s.close()
+    const [left, right] = await Promise.all([
+      Session.load({ path: file }),
+      Session.load({ path: file }),
+    ])
+    const [leftId, rightId] = await Promise.all([left.add(u("left")), right.add(u("right"))])
+    await Promise.all([left.close(), right.close()])
+
+    const loaded = await Session.load({ path: file })
+    const branches = (await allNodes(loaded)).filter(
+      (node) =>
+        node.type === "session-start" && node.action === "resume" && node.parentUuid === parentUuid
+    )
+    expect(branches).toHaveLength(2)
+    await loaded.checkout(leftId)
+    expect(bare(loaded.messages)).toEqual([u("original"), u("left")])
+    await loaded.checkout(rightId)
+    expect(bare(loaded.messages)).toEqual([u("original"), u("right")])
+    await loaded.close()
+  })
+})
+
+describe("Session — custom timeline entries", () => {
+  test("auto-starts, advances the head, and emits a custom node without changing messages", async () => {
+    const session = await newSession()
+    const observed: SessionNode[] = []
+    session.on("node", ({ node }) => {
+      observed.push(node)
+    })
+    try {
+      const entry = {
+        kind: "build-report",
+        data: { passed: 42, nested: { checks: ["lint", "test"] } },
+      }
+      const id = await session.addCustom(entry)
+      expect(session.started).toBe(true)
+      expect(session.head).toBe(id)
+      expect(session.root).toMatchObject({ uuid: id, type: "custom", ...entry })
+      expect(session.root?.ts).toBeTypeOf("number")
+      expect(session.root?.parentUuid).toBeTypeOf("string")
+      expect(observed.at(-1)).toBe(session.root)
+      expect(session.messages).toEqual([])
+      expect(await session.branch()).toEqual([])
+    } finally {
+      await session.close()
+    }
+  })
+
+  test("serializes custom entries and messages through the same mutation queue", async () => {
+    const session = await newSession()
+    try {
+      const [before, custom, after] = await Promise.all([
+        session.add(u("before")),
+        session.addCustom({ kind: "annotation", data: { text: "between messages" } }),
+        session.add(a("after")),
+      ])
+      const nodes = await allNodes(session)
+      expect(nodes.find((node) => node.uuid === custom)?.parentUuid).toBe(before)
+      expect(nodes.find((node) => node.uuid === after)?.parentUuid).toBe(custom)
+      expect(bare(session.messages)).toEqual([u("before"), a("after")])
+    } finally {
+      await session.close()
+    }
+  })
+
+  test("custom nodes participate in branching but not conversation history", async () => {
+    const session = await startedSession([u("root")])
+    try {
+      const root = session.head!
+      const left = await session.addCustom({ kind: "report", data: { branch: "left" } })
+      await session.add(a("left"))
+      await session.checkout(root)
+      const right = await session.addCustom({ kind: "report", data: { branch: "right" } })
+      await session.add(a("right"))
+      expect(bare(session.messages)).toEqual([u("root"), a("right")])
+      await session.checkout(left)
+      expect(session.head).toBe(left)
+      expect(bare(session.messages)).toEqual([u("root")])
+      const continued = await session.add(a("continued left"))
+      const nodes = await allNodes(session)
+      expect(nodes.find((node) => node.uuid === continued)?.parentUuid).toBe(left)
+      expect(nodes.filter((node) => node.type === "custom").map((node) => node.uuid)).toEqual([
+        left,
+        right,
+      ])
+      expect(bare(await session.branch())).toEqual([u("root"), a("continued left")])
+    } finally {
+      await session.close()
+    }
+  })
+
+  test("round-trips custom data through JSONL and resumes from a custom head", async () => {
+    const file = tmpPath("custom-entry")
+    const fs = await import("node:fs/promises")
+    const data = { text: "héllo 😀", values: [1, true, "value"], nested: { path: "file.ts" } }
+    try {
+      const session = await Session.load({ path: file })
+      await session.add(u("before"))
+      const id = await session.addCustom({ kind: "custom-report", data })
+      await session.close()
+      const resumed = await Session.load({ path: file })
+      try {
+        expect(resumed.head).toBe(id)
+        expect(bare(resumed.messages)).toEqual([u("before")])
+        const node = (await allNodes(resumed)).find((candidate) => candidate.uuid === id)
+        expect(node).toMatchObject({ type: "custom", kind: "custom-report", data })
+        await resumed.add(a("after"))
+        expect(bare(resumed.messages)).toEqual([u("before"), a("after")])
+      } finally {
+        await resumed.close()
+      }
+    } finally {
+      await fs.rm(file, { force: true })
+    }
+  })
+
+  test("compaction keeps conversation semantics and retains raw custom history", async () => {
+    const store = new MemoryStore()
+    const session = await Session.load({ store })
+    await session.add(u("old"))
+    const before = await session.addCustom({ kind: "report", data: { stage: "before" } })
+    await session.add(a("kept"))
+    await compactStub(session, { tail: 1 })
+    const after = await session.addCustom({ kind: "report", data: { stage: "after" } })
+    try {
+      expect(bare(session.messages)).toEqual([stubSummary, a("kept")])
+      const resumed = await Session.load({ store })
+      try {
+        expect(bare(resumed.messages)).toEqual([stubSummary, a("kept")])
+        expect(
+          (await allNodes(resumed))
+            .filter((node) => node.type === "custom")
+            .map((node) => node.uuid)
+        ).toEqual([before, after])
+        expect(bare(await resumed.branch())).toEqual([u("old"), a("kept")])
+      } finally {
+        await resumed.close()
+      }
+    } finally {
+      await session.close()
+    }
+  })
+
+  test("rejects custom appends after closing", async () => {
+    const session = await newSession()
+    await session.close()
+    await expect(session.addCustom({ kind: "closed", data: {} })).rejects.toThrow(
+      "Session is closed"
+    )
+    expect(session.root).toBeUndefined()
+  })
+})
+
+describe("Session — versioned migrations", () => {
+  test("normalizes legacy start and resume markers without rewriting the log", async () => {
+    const file = tmpPath("start-migration")
+    const fs = await import("node:fs/promises")
+    const start = { type: "session-start", uuid: "start", ts: 1 }
+    const message = {
+      type: "message",
+      uuid: "message",
+      parentUuid: "start",
+      ts: 2,
+      message: u("hi"),
+    }
+    const resume = { type: "session-resume", uuid: "resume", parentUuid: "message", ts: 3, v: 2 }
+    const original = `${[start, message, resume].map((node) => JSON.stringify(node)).join("\n")}\n`
+    await fs.writeFile(file, original)
+    const session = await Session.load({ path: file })
+    try {
+      expect(bare(session.messages)).toEqual([u("hi")])
+      expect(
+        await session.nodes({ scope: "full", filter: (node) => node.type === "session-start" })
+      ).toEqual([
+        { ...resume, type: "session-start", action: "resume", v: 3 },
+        { ...start, action: "new", v: 3 },
+      ])
+      expect(await fs.readFile(file, "utf8")).toBe(original)
+    } finally {
+      await session.close()
+      await fs.rm(file, { force: true })
+    }
+  })
+
+  async function loadLegacy(message: Message, version?: number, compact = false, v?: number) {
+    const settings = { modelId: "legacy", version }
+    const nodes: SessionNode[] = [
+      { type: "session-start", action: "new", uuid: "start", ts: 1 },
+      {
+        type: "session-settings",
+        uuid: "settings",
+        parentUuid: "start",
+        ts: 2,
+        settings,
+      } as unknown as SessionNode,
+      compact
+        ? {
+            type: "compact",
+            uuid: "entry",
+            parentUuid: "settings",
+            ts: 3,
+            trigger: "manual",
+            tail: 0,
+            summary: message as Message<"system">,
+            v,
+          }
+        : { type: "message", uuid: "entry", parentUuid: "settings", ts: 3, message, v },
+    ]
+    return Session.load({ store: new MemoryStore(nodes) })
+  }
+
+  for (const version of [undefined, 1, 2, 3, 4, 99]) {
+    test.each([
+      { hidden: true, meta: { custom: "kept" }, expected: false },
+      { hidden: false, meta: { custom: "kept" }, expected: true },
+      { meta: { hidden: true, custom: "kept" }, expected: false },
+      { meta: { hidden: false, custom: "kept" }, expected: true },
+      { hidden: true, meta: { visible: true, custom: "kept" }, expected: true },
+      { hidden: false, meta: { visible: false, custom: "kept" }, expected: false },
+      { hidden: true, meta: { hidden: true, visible: true, custom: "kept" }, expected: true },
+    ])(
+      `unversioned nodes with legacy settings version ${version ?? "absent"} preserve visibility: %j`,
+      async ({ expected, ...legacy }) => {
+        const message = { role: "user" as const, content: "legacy", ...legacy }
+        const session = await loadLegacy(message, version)
+        try {
+          expect(session.messages[0].meta).toMatchObject({ visible: expected, custom: "kept" })
+          expect(session.messages[0]).not.toHaveProperty("hidden")
+          expect(session.messages[0].meta).not.toHaveProperty("hidden")
+          expect((await session.node("entry"))?.v).toBe(3)
+          expect(session.settings).not.toHaveProperty("version")
+        } finally {
+          await session.close()
+        }
+      }
+    )
+  }
+
+  test.each(["system", "user", "assistant", "tool"] as const)(
+    "node-local migration supports %s messages",
+    async (role) => {
+      const message = {
+        role,
+        content: role === "tool" ? [] : "legacy",
+        hidden: true,
+      } as Message & { hidden: boolean }
+      const session = await loadLegacy(message, 2)
+      try {
+        expect(session.messages[0].meta?.visible).toBe(false)
+        expect(session.messages[0]).not.toHaveProperty("hidden")
+      } finally {
+        await session.close()
+      }
+    }
+  )
+
+  test.each([undefined, 1, 2, 3, 4, 99])(
+    "migrates unversioned summaries regardless of settings version %s",
+    async (version) => {
+      const message = { role: "system" as const, content: "summary", hidden: true }
+      const session = await loadLegacy(message, version, true)
+      try {
+        expect(session.messages[0].meta?.visible).toBe(false)
+        expect(session.messages[0]).not.toHaveProperty("hidden")
+        expect(session.messages[0].kind).toBe("compaction-summary")
+      } finally {
+        await session.close()
+      }
+    }
+  )
+
+  test.each([undefined, 1, 2, 3, 4, 99])(
+    "infers legacy task kinds regardless of settings version %s",
+    async (version) => {
+      const session = await loadLegacy(
+        { role: "system", content: [{ type: "meta", tag: "task", content: "done" }] },
+        version
+      )
+      try {
+        expect(session.messages[0].kind).toBe("task")
+      } finally {
+        await session.close()
+      }
+    }
+  )
+
+  test("does not replace explicit task metadata or fail on an empty system message", async () => {
+    const tagged = await loadLegacy(
+      {
+        role: "system",
+        content: [{ type: "meta", tag: "task", content: "done" }],
+        meta: { kind: "custom" },
+      },
+      1
+    )
+    const empty = await loadLegacy({ role: "system", content: [] }, 1)
+    try {
+      expect(tagged.messages[0].kind).toBe("custom")
+      expect(tagged.messages[0].meta).not.toHaveProperty("kind")
+      expect(empty.messages[0].meta).toBeUndefined()
+    } finally {
+      await tagged.close()
+      await empty.close()
+    }
+  })
+
+  for (const version of [undefined, 1, 2, 3]) {
+    test.each(["system", "user", "assistant", "tool"] as const)(
+      `v${version ?? 0} lifts %s message kinds out of metadata`,
+      async (role) => {
+        const message = {
+          role,
+          content: role === "tool" ? [] : "legacy",
+          meta: { kind: "report", visible: false, custom: { kept: true } },
+        } as Message
+        const session = await loadLegacy(message, version)
+        try {
+          expect(session.messages[0].kind).toBe("report")
+          expect(session.messages[0].meta).toMatchObject({ visible: false, custom: { kept: true } })
+          expect(session.messages[0].meta).not.toHaveProperty("kind")
+        } finally {
+          await session.close()
+        }
+      }
+    )
+  }
+
+  test.each([undefined, 1, 2, 3])("lifts kinds from v%s compaction summaries", async (version) => {
+    const session = await loadLegacy(
+      { role: "system", content: "summary", meta: { kind: "compaction-summary", custom: "kept" } },
+      version,
+      true
+    )
+    try {
+      expect(session.messages[0].kind).toBe("compaction-summary")
+      expect(session.messages[0].meta).toEqual({ custom: "kept" })
+    } finally {
+      await session.close()
+    }
+  })
+
+  test("v4 preserves explicit top-level kinds and removes the legacy discriminator", async () => {
+    const session = await loadLegacy(
+      {
+        role: "system",
+        kind: "explicit",
+        content: "report",
+        meta: { kind: "legacy", visible: false },
+      },
+      3
+    )
+    try {
+      expect(session.messages[0].kind).toBe("explicit")
+      expect(session.messages[0].meta).toEqual({ visible: false })
+      await session.checkout("entry")
+      expect(session.messages[0].kind).toBe("explicit")
+    } finally {
+      await session.close()
+    }
+  })
+
+  test("v4 leaves unrelated non-string metadata intact", async () => {
+    const session = await loadLegacy(
+      { role: "user", content: "data", meta: { kind: { custom: true }, value: 42 } },
+      3
+    )
+    try {
+      expect(session.messages[0].kind).toBeUndefined()
+      expect(session.messages[0].meta).toEqual({ kind: { custom: true }, value: 42 })
+    } finally {
+      await session.close()
+    }
+  })
+
+  test("v3 JSONL messages migrate on reload and new writes persist top-level kinds", async () => {
+    const file = tmpPath("kind-migration")
+    const fs = await import("node:fs/promises")
+    const nodes: SessionNode[] = [
+      { type: "session-start", action: "new", uuid: "start", ts: 1 },
+      {
+        type: "session-settings",
+        uuid: "settings",
+        parentUuid: "start",
+        ts: 2,
+        settings: { modelId: "legacy" },
+      } as unknown as SessionNode,
+      {
+        type: "message",
+        uuid: "legacy",
+        parentUuid: "settings",
+        ts: 3,
+        message: { role: "system", content: "old task", meta: { kind: "task", taskId: "task-1" } },
+      },
+    ]
+    await fs.writeFile(file, `${nodes.map((node) => JSON.stringify(node)).join("\n")}\n`)
+    try {
+      const session = await Session.load({ path: file })
+      expect(session.messages[0].kind).toBe("task")
+      expect(session.messages[0].meta).toEqual({ taskId: "task-1" })
+      await session.add({
+        role: "system",
+        kind: "report",
+        content: "new report",
+        meta: { data: 42 },
+      })
+      await session.close()
+      const resumed = await Session.load({ path: file })
+      try {
+        expect(resumed.messages.map((message) => message.kind)).toEqual(["task", "report"])
+        expect(resumed.messages.every((message) => message.role === "system")).toBe(true)
+        const lines = (await fs.readFile(file, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as SessionNode)
+        const last = lines.at(-1)
+        expect(last?.type).toBe("message")
+        if (last?.type === "message") {
+          expect(last.message.kind).toBe("report")
+          expect(last.message.meta).not.toHaveProperty("kind")
+        }
+      } finally {
+        await resumed.close()
+      }
+    } finally {
+      await fs.rm(file, { force: true })
+    }
+  })
+
+  test.each([false, true])(
+    "legacy repairs are idempotent and preserve explicit kinds (compact: %s)",
+    async (compact) => {
+      const first = await loadLegacy(
+        {
+          role: "system",
+          kind: "explicit",
+          content: [{ type: "meta", tag: "task", content: "done" }],
+          meta: { visible: true, source: "plugin:test", custom: { kept: true } },
+        },
+        99,
+        compact
+      )
+      let second: Session | undefined
+      try {
+        const migrated = await first.nodes({ scope: "full" })
+        const unversioned = structuredClone(migrated.map(({ v: _v, ...node }) => node).toReversed())
+        second = await Session.load({ store: new MemoryStore(unversioned) })
+        expect(await second.nodes({ scope: "full" })).toEqual(migrated)
+        expect(second.messages[0].kind).toBe("explicit")
+        expect(second.messages[0].meta).toMatchObject({
+          visible: true,
+          source: "plugin:test",
+          custom: { kept: true },
+        })
+      } finally {
+        await first.close()
+        await second?.close()
+      }
+    }
+  )
+
+  test.each([3, 99])("does not rerun or downgrade node version %s", async (version) => {
+    const message = {
+      role: "user" as const,
+      content: "current",
+      hidden: true,
+      meta: { kind: "left-alone", hidden: true, visible: false, custom: "kept" },
+    }
+    const session = await loadLegacy(message, 99, false, version)
+    try {
+      expect(session.messages[0].meta).toEqual(message.meta)
+      expect(session.messages[0]).toHaveProperty("hidden", true)
+      expect((await session.node("entry"))?.v).toBe(version)
+    } finally {
+      await session.close()
+    }
   })
 })
 
@@ -440,21 +1172,23 @@ describe("Session — meta on disk", () => {
 
     // session-start is a pure marker — no meta field
     expect(records[0].type).toBe("session-start")
+    expect(records.every((node) => node.v === 3)).toBe(true)
     expect((records[0] as { meta?: unknown }).meta).toBeUndefined()
 
     // session-settings carries full snapshot including internals
     const metas = records.filter(
-      (r): r is Extract<SessionNode, { type: "session-settings" }> => r.type === "session-settings"
+      (r): r is SessionNode<"state"> => r.type === "state" && r.kind === "session-settings"
     )
     expect(metas.length).toBeGreaterThan(0)
     for (const m of metas) {
-      expect(m.settings.cwd).toBe("/foo")
-      expect(m.settings.sessionId).toBe(s.id)
-      expect(m.settings.version).toBe(2)
+      expect(m.data.cwd).toBe("/foo")
+      expect(m.data.sessionId).toBe(s.id)
+      expect(m.v).toBe(3)
+      expect(m.data).not.toHaveProperty("version")
     }
     // The latest session-meta carries the most recent modelId
     const latestMeta = metas.at(-1)
-    expect(latestMeta?.settings.modelId).toBe("anthropic/claude")
+    expect(latestMeta?.data.modelId).toBe("anthropic/claude")
 
     // message records don't carry meta
     const messageRecord = records.find((r) => r.type === "message")

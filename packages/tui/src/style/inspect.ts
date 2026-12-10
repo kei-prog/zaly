@@ -118,9 +118,10 @@ export function inspect(value: unknown, opts: InspectOpts = {}): string {
         if (!isPlainObject) break
         const entries = Object.entries(v)
           .filter(
-            ([_, val]) => !((val === undefined && !opts.undefined) || (val === null && !opts.null))
+            ([, val]) => !((val === undefined && !opts.undefined) || (val === null && !opts.null))
           )
           .map(([key, val]) => `${inspectField(key, s)}: ${$inspect(val, depth + 1)}`)
+        if (entries.length === 0) return `${sym["{"]}${sym["}"]}`
         if (indent) {
           const padding = " ".repeat(indent * depth)
           return `${sym["{"]}\n${padding}${entries.join(`${sym[","]}\n${padding}`)}\n${" ".repeat(indent * (depth - 1))}${sym["}"]}`

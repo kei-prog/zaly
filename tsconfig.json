@@ -6,6 +6,7 @@
     "module": "nodenext",
     "moduleDetection": "force",
     "allowJs": false,
+    "declarationMap": true,
 
     "moduleResolution": "nodenext",
     "allowImportingTsExtensions": true,
@@ -22,7 +23,7 @@
     "noUnusedLocals": true,
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false,
-    //"declaration": true,
+    "declaration": true,
     "isolatedDeclarations": false,
     "customConditions": ["bun"]
   },

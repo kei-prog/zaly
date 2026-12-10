@@ -1,5 +1,3 @@
-import type { MetaPart, TextPart } from "@zaly/ai"
-
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "pathe"
@@ -40,7 +38,7 @@ describe("Skills — catalog", () => {
   test("empty catalog and undefined tool when no paths are provided", async () => {
     const skills = await Skills.load()
     expect(skills.catalog.size).toBe(0)
-    expect(skills.tool).toBeUndefined()
+    expect(await skills.tool()).toBeUndefined()
   })
 
   test("populates catalog from the provided SKILL.md paths", async () => {
@@ -81,6 +79,20 @@ describe("Skills — catalog", () => {
 })
 
 describe("Skills.tool — activation", () => {
+  test("concurrent requests share one tool and reload invalidates it", async () => {
+    const path = writeSkill({
+      body: "body",
+      dirname: "concurrent",
+      meta: { description: "Concurrent skill", name: "concurrent" },
+    })
+    const skills = await Skills.load({ paths: [path] })
+    const [first, second] = await Promise.all([skills.tool(), skills.tool()])
+    expect(first).toBeDefined()
+    expect(second).toBe(first)
+    await skills.reload()
+    expect(await skills.tool()).not.toBe(first)
+  })
+
   test("returns a <skill> MetaPart + body TextPart", async () => {
     const path = writeSkill({
       body: "# Demo\n\nThis is the body.",
@@ -88,9 +100,10 @@ describe("Skills.tool — activation", () => {
       meta: { description: "Demo skill", name: "demo" },
     })
     const skills = await Skills.load({ paths: [path] })
-    const tool = skills.tool
+    const tool = await skills.tool()
     if (!tool) throw new Error("expected tool")
-    const result = (await tool.call({ name: "demo" }, {})) as (MetaPart | TextPart)[]
+    const { content: result, meta: sidecar } = await tool.call({ name: "demo" }, {})
+    expect(sidecar).toMatchObject({ name: "demo", path, desc: "Demo skill" })
     const meta = result.find((p) => p.type === "meta")
     if (!meta) throw new Error("expected meta")
     const data = meta.data as { name: string; references: string[]; dir: string }
@@ -110,9 +123,9 @@ describe("Skills.tool — activation", () => {
       meta: { description: "x", name: "x" },
     })
     const skills = await Skills.load({ paths: [path] })
-    const tool = skills.tool
+    const tool = await skills.tool()
     if (!tool) throw new Error("expected tool")
-    const result = (await tool.call({ name: "x" }, {})) as (MetaPart | TextPart)[]
+    const { content: result } = await tool.call({ name: "x" }, {})
     const text = result.find((p) => p.type === "text")
     expect(text && "text" in text ? text.text : "").toBe("BODY-SENTINEL")
     expect(text && "text" in text ? text.text : "").not.toContain("---")
@@ -129,9 +142,9 @@ describe("Skills.tool — activation", () => {
       },
     })
     const skills = await Skills.load({ paths: [path] })
-    const tool = skills.tool
+    const tool = await skills.tool()
     if (!tool) throw new Error("expected tool")
-    const result = (await tool.call({ name: "with-refs" }, {})) as (MetaPart | TextPart)[]
+    const { content: result } = await tool.call({ name: "with-refs" }, {})
     const meta = result.find((p) => p.type === "meta")
     if (!meta) throw new Error("expected meta")
     const refs = (meta.data as { references: string[] }).references
@@ -146,7 +159,7 @@ describe("Skills.tool — activation", () => {
       meta: { description: "x", name: "exists" },
     })
     const skills = await Skills.load({ paths: [path] })
-    const tool = skills.tool
+    const tool = await skills.tool()
     if (!tool) throw new Error("expected tool")
     await expect(tool.call({ name: "missing" } as never, {})).rejects.toMatchObject({
       code: "UNKNOWN_SKILL",

@@ -8,7 +8,7 @@ import { log } from "../widgets/log.ts"
 
 /** Minimal stream surface the logger needs. Stream satisfies this. */
 export interface LoggerStream {
-  append: (node: () => Node) => unknown
+  append: (node: () => Node, log: LogEntry) => unknown
 }
 
 export type LogEntryFactory = (level: LogLevel, msg: unknown[]) => Node
@@ -27,6 +27,7 @@ export interface TuiReporterOpts extends InspectOpts {
   /** Fallback writer for when no stream is attached. Defaults to
    *  `process.stdout/stderr`. Injectable for tests. */
   write?: (text: string, kind: "stdout" | "stderr") => void
+  defaultStyle?: LogStyleOverride
 }
 
 const ERR_LEVELS = new Set<LogLevel>(["error", "fatal", "warn"])
@@ -57,15 +58,15 @@ export class TuiReporter implements LogReporter {
     return this
   }
 
-  $log({ level, msg }: LogEntry): void {
+  $log(entry: LogEntry): void {
     if (this.#stream) {
       this.#stream.append(() => {
-        const node = this.#factory(level, msg)
+        const node = this.#factory(entry.level, entry.msg)
         return this.#opts.wrap?.(node) ?? node
-      })
+      }, entry)
       return
     }
-    this.#writeFallback(level, msg)
+    this.#writeFallback(entry.level, entry.msg)
   }
 
   #defaultFactory(level: LogLevel, msg: unknown[]): Node {
@@ -87,6 +88,7 @@ export class TuiReporter implements LogReporter {
     const overrides = this.#opts.styles?.[level] ?? {}
     return log(
       {
+        ...this.#opts.defaultStyle,
         content: text ?? ((ctx) => inspectFormat(msg, { ...this.#opts, style: ctx.style })),
         level,
         markdown,

@@ -1,9 +1,10 @@
 import type { BashTool } from "@zaly/agent"
+import type { Message } from "@zaly/ai"
 import type { ComposerFormatCtx, ComposerPlugin, ComposerSubmitCtx } from "../composer.ts"
 
-import { codeToAnsi } from "@zaly/tui"
+import { codeToAnsi, shikiTheme } from "@zaly/tui"
 
-const bashCmdRe = () => /^(\s*!\s*)(.*)$/
+const bashCmdRe = () => /^(\s*!!?\s*)(.*)$/s
 
 export class BashComposer implements ComposerPlugin {
   name = "bash"
@@ -16,19 +17,36 @@ export class BashComposer implements ComposerPlugin {
     const s = ctx.style
     const prefix = bashMatch[1]
     const command = bashMatch[2]
-    value = await codeToAnsi(command, "bash", { theme: s.theme.shiki })
+    value = await codeToAnsi(command, "bash", { theme: shikiTheme(s.theme) })
     return `${s.divider(prefix)}${value}`
   }
 
   async submit(value: string, ctx: ComposerSubmitCtx): Promise<void> {
     const bashMatch = value.match(bashCmdRe())
     if (!bashMatch) return
+    if (!ctx.agent) {
+      ctx.message = undefined
+      ctx.send = false
+      ctx.stop()
+      ctx.app.notify("Local `!` shell shortcut is disabled in ACP mode — ask the agent directly.", {
+        level: "warn",
+      })
+      return
+    }
+    const prefix = bashMatch[1].trim()
     const command = bashMatch[2]
     const toolUse = await ctx.agent.useTool<BashTool>(
       "bash",
       { command },
-      "Bash command from the previous user message was executed automatically"
+      "Bash command from the previous user message was executed automatically",
+      { sandbox: false }
     )
-    ctx.agent.send(toolUse.messages, { run: false })
+    const messages: Message[] = [...toolUse.messages]
+    if (prefix === "!!") {
+      ctx.message = undefined
+      messages.shift() // Remove the system message
+      ctx.send = false
+    }
+    ctx.extra.push(...messages)
   }
 }

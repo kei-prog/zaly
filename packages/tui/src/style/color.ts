@@ -11,7 +11,7 @@ export function toHex(x: number | RGB, y?: number, z?: number): HexColor {
   return `#${hexByte(r)}${hexByte(g)}${hexByte(b)}`
 }
 
-export function parseHex(hex: string): RGB {
+export function parseHex(hex: HexColor): RGB {
   let s = hex.charCodeAt(0) === 0x23 ? hex.slice(1) : hex // strip leading #
   if (s.length === 4) s = s.slice(0, 3) // strip alpha
   if (s.length === 8) s = s.slice(0, 6) // strip alpha
@@ -27,4 +27,13 @@ export function parseHex(hex: string): RGB {
 
 export function isHexColor(s: string): s is HexColor {
   return /^#[0-9a-fA-F]{3,8}$/.test(s)
+}
+
+export function blend(c: HexColor, bg: HexColor, alpha: number): HexColor {
+  const [r1, g1, b1] = parseHex(c)
+  const [r2, g2, b2] = parseHex(bg)
+  const r = r1 * alpha + r2 * (1 - alpha)
+  const g = g1 * alpha + g2 * (1 - alpha)
+  const b = b1 * alpha + b2 * (1 - alpha)
+  return toHex(r, g, b)
 }

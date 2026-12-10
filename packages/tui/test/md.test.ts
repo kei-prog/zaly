@@ -1,6 +1,11 @@
 import { describe, expect, test } from "vitest"
 import { renderMarkdown } from "#md"
+import { createCtx } from "../src/core/index.ts"
+import { createCallbacks } from "../src/markdown/callbacks.ts"
+import { MarkdownRenderer } from "../src/markdown/renderer.ts"
 import { encodeFenceInfoStrings, FENCE_MARKER } from "../src/markdown/utils.ts"
+import { styleBuilder } from "../src/style/builder.ts"
+import { Icons } from "../src/style/icons.ts"
 
 // ── callback-ordering / structural fixtures ──────────────────────────────
 //
@@ -10,6 +15,80 @@ import { encodeFenceInfoStrings, FENCE_MARKER } from "../src/markdown/utils.ts"
 // essential contract: the right callbacks fire for the right nodes with the
 // right metadata, and children pass through unchanged when callbacks are
 // omitted.
+
+describe("Markdown icons", () => {
+  test("only enables shortcode scanning when the source needs it and icons are allowed", async () => {
+    const ctx = await createCtx({ style: styleBuilder(false), width: 60 })
+    const enabled: boolean[] = []
+    const renderer = new MarkdownRenderer({
+      render: (source, callbacks, opts) => {
+        enabled.push(callbacks.text !== undefined)
+        return renderMarkdown(source, callbacks, opts)
+      },
+    })
+    expect(await renderer.render("- [x] Done", { ...ctx, icons: true })).toContain("[x] Done")
+    expect(await renderer.render(":icon-checked:", { ...ctx, icons: false })).toBe(":icon-checked:")
+    expect(await renderer.render(":icon-checked:", ctx)).toBe("[x]")
+    expect(enabled).toEqual([false, false, true])
+  })
+
+  test("shares glyphs between task lists and shortcodes in tables", async () => {
+    const style = styleBuilder(false, new Icons({ checked: "✓" }))
+    const ctx = await createCtx({ style, width: 60 })
+    const out = renderMarkdown(
+      "- [x] Done\n- [ ] Todo\n\n| Icon | State |\n| --- | --- |\n| :icon-checked: | done |\n| :icon-unchecked: | todo |",
+      createCallbacks(ctx)
+    )
+    expect(out).toContain("✓ Done")
+    expect(out).toContain("[ ] Todo")
+    expect(out).toMatch(/✓\s+│\s+done/)
+    expect(out).toMatch(/\[ \]\s+│\s+todo/)
+  })
+
+  test("leaves unknown names, code, and link destinations alone", async () => {
+    const ctx = await createCtx({ style: styleBuilder(false), width: 60 })
+    const out = renderMarkdown(
+      ":icon-unknown: :icon-checked-extra: `:icon-checked:` [link](https://example.com/:icon-checked:)\n\n```\n:icon-unchecked:\n```",
+      createCallbacks(ctx)
+    )
+    expect(out).toContain(":icon-unknown: :icon-checked-extra: :icon-checked:")
+    expect(out).toContain("https://example.com/:icon-checked:")
+    expect(out).toContain(":icon-unchecked:")
+  })
+})
+
+describe("Markdown HTML", () => {
+  test("styles inline tags in place on both backends", async () => {
+    const style = styleBuilder()
+    const ctx = await createCtx({ style })
+    const input = 'Press <kbd data-key="enter">Enter</kbd> to continue.<br/>'
+    const open = style.mdTagDelimiter("<")
+    const close = style.mdTagDelimiter(">")
+    expect(await new MarkdownRenderer().render(input, ctx)).toBe(
+      `Press ${open}${style.mdTag('kbd data-key="enter"')}${close}Enter${style.mdTagDelimiter("</")}${style.mdTag("kbd")}${close} to continue.${open}${style.mdTag("br")}${style.mdTagDelimiter("/>")}`
+    )
+  })
+
+  test("passes raw markup to the block highlighter and preserves tags in code spans", async () => {
+    const style = styleBuilder()
+    const ctx = await createCtx({ style })
+    const renderer = new MarkdownRenderer()
+    expect(await renderer.render("`<kbd>`", ctx)).toBe(style.mdCode("<kbd>"))
+    const block = "<section>\n  <p>Hello</p>\n</section>"
+    const fenced = ["```html", block, "```"].join("\n")
+    for (const source of [block, fenced]) {
+      let seen: [string, string | undefined] | undefined
+      await renderer.render(source, {
+        ...ctx,
+        highlight: (text, language) => {
+          seen = [text, language]
+          return text
+        },
+      })
+      expect(seen).toEqual([block, "html"])
+    }
+  })
+})
 
 describe("renderMarkdown — callback dispatch", () => {
   test("heading callback fires with level meta", () => {

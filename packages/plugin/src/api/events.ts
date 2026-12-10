@@ -1,39 +1,232 @@
-import type { AgentContextEvents, AgentEvents, AgentStatus, AgentStop } from "@zaly/agent"
-import type { Session } from "@zaly/agent/session"
-import type { Message, Model, ReasoningEffort, TokenCount, Tool } from "@zaly/ai"
-import type { EmitArgs, EventMap, EventOf, EventType, ListenerCtx } from "@zaly/shared"
-import type { Plugin } from "../plugin.ts"
+import type { Agent, AgentContextEvents, AgentEvents, TasksEvents } from "@zaly/agent"
+import type { Session, SessionEvents } from "@zaly/agent/session"
+import type {
+  EmitArgs,
+  EventMap,
+  EventOf,
+  EventType,
+  ListenerCtx,
+  ListenerOpts,
+} from "@zaly/shared"
+import type { LogLevel } from "@zaly/shared/logger"
+import type { Plugin } from "../host/plugin.ts"
 import type { PluginApi } from "./api.ts"
 
-import { Emitter } from "@zaly/shared"
+import { Emitter, toError } from "@zaly/shared"
 
-export type PluginEvents = {
-  model: { model?: Model; prev?: Model }
-  reasoning: { effort: ReasoningEffort; prev?: ReasoningEffort }
-  session: { session: Session; prev?: Session }
-  cwd: { cwd: string; prev?: string }
-  "agent:status": { status: AgentStatus }
-  "agent:start": {}
-  "agent:turn-start": { turn: number }
-  "agent:step-start": { step: number }
-  "agent:context": { prompt: string[]; tools: Tool[]; messages: Message[] }
-  "agent:step-end": { step: number; outcome: string }
-  "agent:turn-end": { turn: number; outcome: string; reason?: string }
-  "agent:stop": AgentStop & { usage: TokenCount; status: AgentStatus }
+type WrappedEvent<M extends EventMap, E extends EventType<M>> = {
+  event?: (data: EventOf<M, E>) => object
+  abortable?: boolean
+  abortOnError?: boolean
+  desc?: string
+  mutable?: boolean
+  notify?: LogLevel | false
 }
 
+type Payload<M extends EventMap, E extends EventType<M>, O> = O extends {
+  event: (data: never) => infer T extends object
+}
+  ? T
+  : M[E]
+
+type Source = "agent" | "context" | "session" | "tasks" | "custom" | "local"
+
+type EventDefinition<P extends object> = {
+  source: Source
+  type: string
+  event: (data: object) => P
+  abortable: boolean
+  abortOnError: boolean
+  desc?: string
+  mutable: boolean
+  notify: LogLevel | false
+}
+
+function eventSource<M extends EventMap>(source: Source) {
+  return <E extends EventType<M>, const O extends WrappedEvent<M, E> = {}>(type: E, options?: O) =>
+    ({
+      ...options,
+      abortOnError: options?.abortOnError ?? false,
+      abortable: options?.abortable ?? false,
+      event: (data: object) =>
+        (options?.event ? options.event(data as EventOf<M, E>) : data) as Payload<M, E, O>,
+      mutable: options?.mutable ?? false,
+      notify: options?.notify ?? "warn",
+      source,
+      type,
+    }) as unknown as EventDefinition<Payload<M, E, O>> & Omit<O, "event">
+}
+
+const agentEvent = eventSource<AgentEvents>("agent")
+const contextEvent = eventSource<AgentContextEvents>("context")
+const sessionEvent = eventSource<SessionEvents>("session")
+const taskEvent = eventSource<TasksEvents>("tasks")
+
+const events = {
+  /**
+   * Once the plugin has activated successfully and an agent is attached. Register during
+   * activation; the agent need not be initialized.
+   */
+  "agent:attach": eventSource<{ attach: {} }>("local")("attach"),
+  /**
+   * Awaited before the model request. Mutate or replace `prompt`, `tools`, or `messages` for
+   * this request; stored messages are unaffected.
+   */
+  "agent:context": agentEvent("context", { mutable: true }),
+  /** Reports the new and previous working directories. Not awaited. */
+  "agent:cwd": contextEvent("cwd"),
+  /**
+   * Reports the stop kind, usage, and final status after a run ends. Not awaited and cannot
+   * extend the run.
+   */
+  "agent:end": agentEvent("stop"),
+  /** One-time agent initialization hook, awaited before the first run starts. */
+  "agent:init": agentEvent("init", { event: () => ({}) }),
+  /**
+   * Awaited before queued messages and tool-result batches are persisted. For a successful
+   * provider response, runs before tool-call hooks and any persistence. Edit or replace
+   * `message`, preserving its role and required metadata. Not abortable.
+   */
+  "agent:message-end": agentEvent("message-end", { mutable: true }),
+  /**
+   * Awaited before processing a queued message, tool-result batch, or provider response.
+   * Carries a detached snapshot; provider responses start empty.
+   */
+  "agent:message-start": agentEvent("message-start", {
+    event: (data: AgentEvents["message-start"]) => ({ message: structuredClone(data.message) }),
+  }),
+  /**
+   * Detached assembled response snapshots during streaming. Listeners do not hold up the
+   * stream, but finish before successful message finalization.
+   */
+  "agent:message-update": agentEvent("message-update", {
+    event: (data: AgentEvents["message-update"]) => ({ message: structuredClone(data.message) }),
+  }),
+  /** Reports the new and previous model after the agent context changes. Not awaited. */
+  "agent:model": contextEvent("model"),
+  /** Reports changes to effective reasoning effort, including on model switches. Not awaited. */
+  "agent:reasoning": contextEvent("reasoning"),
+  /** Awaited once per run after initialization and before the first turn. */
+  "agent:start": agentEvent("start", { event: () => ({}) }),
+  /** Reports the new agent status after a transition. Not awaited. */
+  "agent:status": agentEvent("status"),
+  /** Awaited after a step returns its outcome, before the turn decides what to do next. */
+  "agent:step-end": agentEvent("step-end"),
+  /** Awaited before the turn attempts a step (one model request and any tool processing). */
+  "agent:step-start": agentEvent("step-start"),
+  /**
+   * Detached final task snapshot on settlement, including queued cancellation without a start
+   * event. Not awaited.
+   */
+  "agent:task-end": taskEvent("task-settled", {
+    event: (data: TasksEvents["task-settled"]) => ({ task: structuredClone(data.task) }),
+  }),
+  /**
+   * Detached task snapshot when execution starts after validation and preflight. Not awaited.
+   */
+  "agent:task-start": taskEvent("task-start", {
+    event: (data: TasksEvents["task-start"]) => ({ task: structuredClone(data.task) }),
+  }),
+  /**
+   * Detached non-final task snapshot on progress, including renderer-only updates. Not awaited.
+   */
+  "agent:task-update": taskEvent("task-progress", {
+    event: (data: TasksEvents["task-progress"]) => ({ task: structuredClone(data.task) }),
+  }),
+  /**
+   * Awaited before a validated tool call is persisted. Changed `params` are revalidated;
+   * aborting or throwing blocks execution.
+   */
+  "agent:tool-call": agentEvent("tool-call", {
+    abortOnError: true,
+    abortable: true,
+    desc: "Tool call",
+    mutable: true,
+  }),
+  /**
+   * Awaited before each model-facing result delivery, including polls and background
+   * completions. Changes to `result` affect only delivery; the original `partial` flag is
+   * preserved. Not abortable.
+   */
+  "agent:tool-result": agentEvent("tool-result-before", { mutable: true }),
+  /**
+   * Awaited after a turn finishes, before the run decides whether to continue. `continue` is a
+   * live read-only prediction, not a way to request continuation.
+   */
+  "agent:turn-end": agentEvent("turn-end"),
+  /** Awaited at the start of each turn, before it attempts any steps. */
+  "agent:turn-start": agentEvent("turn-start"),
+  /**
+   * Awaited notification after the session is selected and its model and reasoning are applied.
+   * Session listeners already follow the selected session.
+   */
+  session: contextEvent("session"),
+  /** Awaited after the current session's store closes. Cannot cancel closing. */
+  "session:close": sessionEvent("close"),
+  /**
+   * Reports the committed compaction node after the active message view is rebuilt. Not
+   * awaited.
+   */
+  "session:compact": sessionEvent("compact"),
+  /**
+   * Awaited before agent compaction generates or commits a summary. Edit `messages` or
+   * `instructions`, supply a `summary`, or abort to skip compaction.
+   */
+  "session:compact-before": agentEvent("compact-before", { abortable: true, mutable: true }),
+  /**
+   * Reports the head and projected messages after checkout on the attached session. Not
+   * awaited.
+   */
+  "session:navigate": sessionEvent("navigate"),
+  /** Reports a newly committed node, not historical nodes. Not awaited. */
+  "session:node": sessionEvent("node"),
+  /**
+   * Reports the first start marker written by this Session instance with action `new`,
+   * `resume`, or `checkout`. Not awaited.
+   */
+  "session:start": sessionEvent("start"),
+  /**
+   * Awaited before an explicit session switch or checkout, not initial startup. Change
+   * `session` or `head`, or abort to leave the current state intact.
+   */
+  "session:switch": contextEvent("switch-session", {
+    abortable: true,
+    desc: "Switch session",
+    mutable: true,
+  }),
+}
+
+type CustomEvents = { custom: { name: `custom:${string}`; data: unknown } }
+const custom = new Emitter<CustomEvents>()
+const customEvent = eventSource<CustomEvents>("custom")("custom")
+
+type PayloadOf<D> = D extends EventDefinition<infer P> ? P : never
+type BuiltinEventType = keyof typeof events
+
+export type PluginEvents = { [K in BuiltinEventType]: PayloadOf<(typeof events)[K]> } & Record<
+  `custom:${string}`,
+  { data: unknown }
+>
 export type Events = Emitter<PluginEvents>
 export type ApiEventType = keyof PluginEvents
-export type AbortableEventType = keyof typeof abortable & ApiEventType
+export type AbortableEventType = {
+  [K in BuiltinEventType]: (typeof events)[K] extends { abortable: true } ? K : never
+}[BuiltinEventType]
 
-const abortable = {
-  session: true,
-} as const satisfies Partial<Record<ApiEventType, true>>
+function definitionFor(type: ApiEventType) {
+  return type.startsWith("custom:") ? customEvent : events[type as BuiltinEventType]
+}
 
-type AbortEvent = { abort: (reason?: unknown) => void; signal: AbortSignal }
+type EventPayload<T extends ApiEventType> = T extends BuiltinEventType
+  ? (typeof events)[T] extends { mutable: true }
+    ? PluginEvents[T]
+    : Readonly<PluginEvents[T]>
+  : Readonly<PluginEvents[T]>
+
+type AbortEvent = { readonly abort: (reason?: string) => void; readonly signal: AbortSignal }
 
 export type ApiEvent<T extends ApiEventType = ApiEventType> = T extends ApiEventType
-  ? { type: T } & PluginEvents[T] & (T extends AbortableEventType ? AbortEvent : {})
+  ? { readonly type: T } & EventPayload<T> & (T extends AbortableEventType ? AbortEvent : {})
   : never
 
 export type Listener<T extends ApiEventType> = (
@@ -47,104 +240,250 @@ type WrappedListener<T extends ApiEventType> = (
   ctx: ListenerCtx
 ) => void | Promise<void>
 
-function canAbort(type: ApiEventType): type is AbortableEventType {
-  return type in abortable
-}
-
 const ANY = Symbol("any")
 
+/** Subscribe to live host events and exchange transient custom events with other plugins. */
 export class EventsApi {
   #emitter: Events = new Emitter<PluginEvents>()
   #plugin: Plugin
+  #session?: Session
+  #sessionController?: AbortController
+  #sources = new WeakMap<object, ListenerCtx>()
   #wrapped = new Map<ApiEventType | typeof ANY, WeakMap<Listener<any>, WrappedListener<any>>>()
 
   constructor(plugin: Plugin) {
+    plugin.assertActive()
     this.#plugin = plugin
-    this.#emitter.onEmitError = (error) => plugin.logger.error("Error in event litener:", error)
-    this.#attach()
-  }
+    this.#emitter.onEmitError = (error) => plugin.logger.error("Error in event listener:", error)
 
-  #attach() {
-    const agent = this.#source<AgentEvents>(this.#plugin.ctx.agent)
-    agent("status", "agent:status", (event) => event)
-    agent("start", "agent:start", () => ({}))
-    agent("step-start", "agent:step-start", (event) => event)
-    agent("context", "agent:context", (event) => event)
-    agent("step-end", "agent:step-end", (event) => event)
-    agent("stop", "agent:stop", (event) => event)
-    agent("turn-start", "agent:turn-start", (event) => event)
-    agent("turn-end", "agent:turn-end", (event) => event)
-
-    const ctx = this.#source<AgentContextEvents>(this.#plugin.ctx)
-    ctx("model", "model", (event) => event)
-    ctx("reasoning", "reasoning", (event) => event)
-    ctx("session", "session", (event) => event)
-    ctx("cwd", "cwd", (event) => event)
-  }
-
-  #source<Source extends EventMap>(emitter: Pick<Emitter<Source>, "on">) {
-    return <S extends EventType<Source>, K extends ApiEventType>(
-      source: S,
-      target: K,
-      fn: (event: EventOf<Source, S>) => PluginEvents[K]
-    ) => {
-      emitter.on(
-        source,
-        async (data, _, ctx) => {
-          const event = fn(data)
-          const args = (event ? [event] : []) as EmitArgs<PluginEvents[K]>
-          const ok = await (ctx.serial
-            ? this.#emitter.emitSerial(target, ...args)
-            : this.#emitter.emit(target, ...args))
-
-          if (!ok && canAbort(target)) ctx.abort()
+    const { agent, events: hostEvents } = plugin.host
+    if (agent) {
+      this.#attachAgent(agent)
+      if (plugin.activating) void this.#notifyAttach()
+    } else {
+      hostEvents.once(
+        "agent",
+        ({ agent: attached }) => {
+          this.#attachAgent(attached)
+          void this.#notifyAttach()
         },
-        { signal: this.#plugin.signal }
+        { signal: plugin.signal }
       )
+    }
+
+    this.#attach(custom, "custom")
+  }
+
+  async #notifyAttach(): Promise<void> {
+    const activation = this.#plugin.activating
+    if (activation && !(await activation)) return
+    if (!this.#plugin.exiting) await this.#emitter.emit("agent:attach")
+  }
+
+  #attachAgent(agent: Agent) {
+    this.#attach(agent, "agent")
+    this.#attach(agent.tasks, "tasks")
+    this.#attach(agent.ctx, "context")
+    this.#attachSession(agent.ctx.session)
+    agent.ctx.on("session", ({ session }) => this.#attachSession(session), {
+      signal: this.#plugin.signal,
+    })
+  }
+
+  #attach<M extends EventMap>(
+    emitter: Pick<Emitter<M>, "onAny">,
+    source: Source,
+    signal = this.#plugin.signal
+  ) {
+    const definitions = new Map(
+      Object.entries(events)
+        .filter(([, definition]) => definition.source === source)
+        .map(([type, definition]) => [
+          definition.type,
+          { ...definition, type: type as BuiltinEventType },
+        ])
+    )
+    emitter.onAny(
+      (data, _, ctx) => {
+        if (signal.aborted) return
+        if (source === "custom") {
+          const event = data as EventOf<CustomEvents, "custom">
+          return this.#forward(event.name, { data: event.data }, ctx)
+        }
+        const definition = definitions.get(data.type)
+        if (definition) {
+          return this.#forward(
+            definition.type,
+            definition.event(data) as PluginEvents[BuiltinEventType],
+            ctx
+          )
+        }
+      },
+      { signal }
+    )
+  }
+
+  #attachSession(session: Session) {
+    if (session === this.#session) return
+    this.#sessionController?.abort()
+    this.#session = session
+    this.#sessionController = new AbortController()
+    this.#attach(
+      session,
+      "session",
+      AbortSignal.any([this.#plugin.signal, this.#sessionController.signal])
+    )
+  }
+
+  /**
+   * Broadcast a transient `custom:` event and await all listeners, including this plugin's.
+   * `data` defaults to `{}` and is shared by reference. Host events cannot be emitted here.
+   */
+  async emit(name: `custom:${string}`, data: unknown = {}): Promise<void> {
+    this.#plugin.assertActive()
+    if (!name.startsWith("custom:")) throw new Error("Plugins can only emit custom: events")
+    await custom.emit("custom", { data, name })
+  }
+
+  async #forward<K extends ApiEventType>(
+    type: K,
+    data: PluginEvents[K],
+    ctx: ListenerCtx
+  ): Promise<void> {
+    if (ctx.signal.aborted) return
+    const eventDefinition = definitionFor(type)
+    // The plugin event name is metadata; payload writes still reach the host event.
+    const event = new Proxy(data, {
+      get: (payload, key) => {
+        if (key === "type") return type
+        if (key === "signal" && eventDefinition.abortable) return ctx.signal
+        return Reflect.get(payload, key)
+      },
+      set: (payload, key, value) => key === "type" || Reflect.set(payload, key, value),
+    })
+    const args = [event] as EmitArgs<PluginEvents[K]>
+    this.#sources.set(event, ctx)
+    try {
+      await (ctx.serial
+        ? this.#emitter.emitSerial(type, ...args)
+        : this.#emitter.emit(type, ...args))
+    } finally {
+      this.#sources.delete(event)
     }
   }
 
   #wrap<K extends ApiEventType>(type: K | typeof ANY, fn: Listener<K>): WrappedListener<K> {
-    const ret: WrappedListener<K> = (data, _, ctx) => {
-      const event = {
-        ...data,
-        type: type === ANY ? data.type : type,
-        ...(type !== ANY && canAbort(type)
-          ? { abort: (reason?: unknown) => ctx.abort(reason), signal: ctx.signal }
-          : {}),
-      } as ApiEvent<K>
-      return fn(event, this.#plugin.api)
-    }
     let wrapped = this.#wrapped.get(type)
     if (!wrapped) this.#wrapped.set(type, (wrapped = new WeakMap()))
+    const existing = wrapped.get(fn)
+    if (existing) return existing
+    const ret: WrappedListener<K> = async (data, _, ctx) => {
+      const eventType = type === ANY ? data.type : type
+      const definition = definitionFor(eventType)
+      const controls = definition.abortable
+        ? {
+            abort: (reason?: string) => {
+              const source = this.#sources.get(data)
+              if (!source || source.signal.aborted || ctx.signal.aborted) return
+              Reflect.set(data, "reason", reason)
+              source.abort(reason)
+              ctx.abort(reason)
+              if (definition.notify !== false) {
+                const message = `${definition.desc ?? eventType} aborted by ${this.#plugin.name}`
+                const content = reason === undefined ? message : `${message}:\n${reason}`
+                this.#plugin.host.notify(/[.!?]$/.test(content) ? content : `${content}.`, {
+                  level: definition.notify,
+                })
+              }
+            },
+            signal: ctx.signal,
+          }
+        : {}
+      const writable = (key: PropertyKey) =>
+        definition.mutable && key !== "type" && !Object.hasOwn(controls, key)
+      const event = new Proxy(data, {
+        defineProperty: (target, key, descriptor) =>
+          writable(key) && Reflect.defineProperty(target, key, descriptor),
+        deleteProperty: (target, key) => writable(key) && Reflect.deleteProperty(target, key),
+        get: (target, key) => {
+          if (key === "type") return eventType
+          if (Object.hasOwn(controls, key)) return Reflect.get(controls, key)
+          return Reflect.get(target, key)
+        },
+        getOwnPropertyDescriptor: (target, key) => {
+          if (key === "type")
+            return { configurable: true, enumerable: true, value: eventType, writable: false }
+          const control = Reflect.getOwnPropertyDescriptor(controls, key)
+          return control
+            ? { ...control, writable: false }
+            : Reflect.getOwnPropertyDescriptor(target, key)
+        },
+        has: (target, key) =>
+          key === "type" || Object.hasOwn(controls, key) || Reflect.has(target, key),
+        ownKeys: (target) => [
+          ...new Set(["type", ...Reflect.ownKeys(target), ...Reflect.ownKeys(controls)]),
+        ],
+        set: (target, key, value) => writable(key) && Reflect.set(target, key, value),
+      }) as ApiEvent<K>
+      try {
+        await fn(event, this.#plugin.api)
+      } catch (error) {
+        if (definition.abortOnError && "abort" in controls) {
+          controls.abort?.(`Event hook failed: ${toError(error).message}`)
+        }
+        throw error
+      }
+    }
     wrapped.set(fn, ret)
     return ret
   }
 
-  on<K extends ApiEventType>(type: K, fn: Listener<K>): this {
-    this.#emitter.on(type, this.#wrap(type, fn), { signal: this.#plugin.signal })
+  #signal(signal?: AbortSignal): AbortSignal {
+    return signal ? AbortSignal.any([this.#plugin.signal, signal]) : this.#plugin.signal
+  }
+
+  /**
+   * Subscribe to a named event. The callback receives the event and this plugin's API.
+   * Plugin unload or `opts.signal` abort removes the listener without interrupting its callback.
+   */
+  on<K extends ApiEventType>(type: K, fn: Listener<K>, opts: ListenerOpts = {}): this {
+    this.#plugin.assertActive()
+    this.#emitter.on(type, this.#wrap(type, fn), { signal: this.#signal(opts.signal) })
     return this
   }
 
-  onAny(fn: Listener<ApiEventType>): this {
-    this.#emitter.onAny(this.#wrap(ANY, fn), { signal: this.#plugin.signal })
+  /**
+   * Subscribe to all events, including `custom:` events. Narrow the payload using `event.type`.
+   * Runs after this plugin's named listeners start (or finish for serial hooks).
+   * The same lifetime rules as `on` apply.
+   */
+  onAny(fn: Listener<ApiEventType>, opts: ListenerOpts = {}): this {
+    this.#plugin.assertActive()
+    this.#emitter.onAny(this.#wrap(ANY, fn), { signal: this.#signal(opts.signal) })
     return this
   }
 
+  /** Remove a wildcard subscription using the same callback passed to `onAny`. */
   offAny(fn: Listener<ApiEventType>): this {
     const wrapped = this.#wrapped.get(ANY)?.get(fn)
     if (wrapped) this.#emitter.offAny(wrapped)
     return this
   }
 
-  once<K extends ApiEventType>(type: K, fn: Listener<K>): this {
-    this.#emitter.once(type, this.#wrap(type, fn), { signal: this.#plugin.signal })
+  /**
+   * Subscribe to the next dispatch of a named event. The listener is removed before it runs;
+   * the same lifetime rules as `on` apply.
+   */
+  once<K extends ApiEventType>(type: K, fn: Listener<K>, opts: ListenerOpts = {}): this {
+    this.#plugin.assertActive()
+    this.#emitter.once(type, this.#wrap(type, fn), { signal: this.#signal(opts.signal) })
     return this
   }
 
+  /** Remove a named subscription using the original event name and callback. */
   off<K extends ApiEventType>(type: K, fn: Listener<K>): this {
     const wrapped = this.#wrapped.get(type)?.get(fn)
-    if (wrapped) this.#emitter.off(type, wrapped)
+    if (wrapped) this.#emitter.off(type, wrapped as WrappedListener<K>)
     return this
   }
 }

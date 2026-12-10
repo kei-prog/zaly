@@ -13,12 +13,30 @@
  *   - `transform`    — escape hatch for arbitrary per-model editing;
  *                      return `undefined` to drop the model entirely.
  *
- * Hand-maintained. Adding a new entry is typically the answer when a
- * provider has a quirk models.dev's catalog can't express.
+ * Hand-maintained except for the generated Codex context-window mapping.
+ * Adding a new entry is typically the answer when a provider has a quirk
+ * models.dev's catalog can't express.
  */
 
 import type { ModelProvider } from "../types.ts"
 import type { ModelCatalog } from "./catalog.ts"
+
+// start:codex-models
+const codexModels: Record<string, number> = {
+  "codex-auto-review": 272_000,
+  "gpt-5.6-luna": 272_000,
+  "gpt-5.6-sol": 272_000,
+  "gpt-5.6-terra": 272_000,
+  "gpt-6-astra": 272_000,
+  "gpt-6-luna": 272_000,
+  "gpt-6-sol": 272_000,
+  "gpt-6.1-sol": 500_000,
+  "gpt-6.1-terra": 500_000,
+  "gpt-6.2-astra": 272_000,
+  "gpt-6.2-sol": 500_000,
+  "gpt-reserve": 272_000,
+}
+// end:codex-models
 
 // oxlint-disable-next-line sort-keys
 export const builtinOverrides: Record<string, Partial<ModelProvider> | undefined> = {
@@ -26,8 +44,8 @@ export const builtinOverrides: Record<string, Partial<ModelProvider> | undefined
   // Synthetic provider that clones the codex-family models from the
   // openai catalog and routes them at the chatgpt.com backend used by
   // codex CLI. Auth comes from `codexAuth` (PKCE, see `loginCodex`),
-  // not env. Clone rules are intentionally pattern-based so newly
-  // released codex variants get picked up automatically.
+  // not env. Available models and their context windows are generated
+  // by packages/ai/scripts/codex-models.ts (--source local|github).
   // oxlint-disable-next-line sort-keys
   "openai-codex": {
     id: "openai-codex",
@@ -41,36 +59,27 @@ export const builtinOverrides: Record<string, Partial<ModelProvider> | undefined
       responsesInclude: ["reasoning.encrypted_content"],
       responsesStore: false,
       responsesSystemAs: "instructions",
+      sessionHeader: "session-id",
     },
     oauth: async () => import("../auth/openai-codex.ts").then((m) => m.codexOauth),
-    // The codex backend serves the codex-family models plus a curated
-    // set of mainline gpt-5.x reasoning models. Pattern catches future
-    // codex variants automatically; the explicit entries cover the
-    // dual-routed mainline models. New mainline GPT-5.x reasoning
-    // models would need to be added here as they release.
     models: async (catalog: ModelCatalog) => {
       const openai = catalog.provider("openai")
       if (!openai) return []
-      const want = new Set([
-        "gpt-5.3-codex-spark",
-        "gpt-5.4-mini",
-        "gpt-5.4",
-        "gpt-5.5",
-        "gpt-5.6-luna",
-        "gpt-5.6-terra",
-        "gpt-5.6-sol",
-      ])
       return (
         (openai.models ?? [])
-          .filter((m) => want.has(m.id))
+          .filter((m) => Object.hasOwn(codexModels, m.id))
           // oxlint-disable-next-line oxc/no-map-spread
           .map((m) => ({
             ...m,
-            contextSize: Math.min(270_000, m.contextSize ?? 270_000), // codex backend has a 270k context limit
+            contextSize: codexModels[m.id],
           }))
       )
     },
   },
+  "opencode-go": {
+    quirks: { sessionHeader: "x-opencode-session" },
+  },
+
   // ── Native OpenAI ─────────────────────────────────────────────────
   openai: {
     quirks: {
@@ -125,6 +134,39 @@ export const builtinOverrides: Record<string, Partial<ModelProvider> | undefined
   google: {
     api: "openai",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    quirks: {
+      onOpenAIMessage(message, { source, model }) {
+        if (
+          message.role !== "assistant" ||
+          source.role !== "assistant" ||
+          source.meta?.modelId === model.id
+        )
+          return message
+        const first = message.tool_calls?.at(0)
+        if (!first) return message
+        const extra = first.extra_content ?? {}
+        const google =
+          extra.google && typeof extra.google === "object" && !Array.isArray(extra.google)
+            ? (extra.google as Record<string, unknown>)
+            : {}
+        if (typeof google.thought_signature === "string" && google.thought_signature !== "")
+          return message
+        // Google requires a signature on the first call, but unsigned siblings are valid.
+        return {
+          ...message,
+          tool_calls: [
+            {
+              ...first,
+              extra_content: {
+                ...extra,
+                google: { ...google, thought_signature: "skip_thought_signature_validator" },
+              },
+            },
+            ...message.tool_calls!.slice(1),
+          ],
+        }
+      },
+    },
   },
   xai: {
     api: "openai",

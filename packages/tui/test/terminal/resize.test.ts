@@ -4,6 +4,53 @@ import { text } from "../../src/widgets/text.ts"
 import { makeHarness } from "./harness.ts"
 
 describe("Renderer — resize", () => {
+  test("fullscreen restores earlier rows after narrowing and widening", async () => {
+    const h = await makeHarness({ altScreen: true, cols: 40, rows: 6 })
+    try {
+      for (let i = 1; i <= 10; i++) h.renderer.stream.append(() => text(`line ${i}`))
+      h.renderer.stream.append(() => text("aaaa bbbb cccc dddd eeee"))
+      await h.flush()
+      const original = h.viewport()
+      expect(original).toEqual([
+        "line 6",
+        "line 7",
+        "line 8",
+        "line 9",
+        "line 10",
+        "aaaa bbbb cccc dddd eeee",
+      ])
+      await h.resize(12, 6)
+      await h.resize(40, 6)
+      expect(h.viewport()).toEqual(original)
+      expect(h.scrollback().filter(Boolean)).toEqual([])
+    } finally {
+      h.dispose()
+    }
+  })
+
+  test("fullscreen fills a taller viewport from retained history", async () => {
+    const h = await makeHarness({ altScreen: true, cols: 20, rows: 4 })
+    try {
+      for (let i = 1; i <= 10; i++) h.renderer.stream.append(() => text(`line ${i}`))
+      await h.flush()
+      expect(h.viewport()).toEqual(["line 7", "line 8", "line 9", "line 10"])
+      await h.resize(20, 8)
+      expect(h.viewport()).toEqual([
+        "line 3",
+        "line 4",
+        "line 5",
+        "line 6",
+        "line 7",
+        "line 8",
+        "line 9",
+        "line 10",
+      ])
+      expect(h.scrollback().filter(Boolean)).toEqual([])
+    } finally {
+      h.dispose()
+    }
+  })
+
   test("stream rows re-render at new width after resize", async () => {
     const h = await makeHarness({ cols: 20, rows: 5 })
     h.renderer.stream.append(() => text("hello world"))
@@ -32,6 +79,42 @@ describe("Renderer — resize", () => {
     expect(nonEmpty.join(" ")).toContain("the quick")
     expect(nonEmpty.join(" ")).toContain("fox")
     h.dispose()
+  })
+
+  test("keeps the uncommitted suffix of a growing message across width changes", async () => {
+    const h = await makeHarness({ cols: 12, rows: 4 })
+    const initial = "aaaaaa bbbbbb cccccc dddddd eeeeee ffffff"
+    const node = h.renderer.stream.append(() => text(initial))
+    const history = () => {
+      const rows: string[] = []
+      for (let i = 1; ; i++) {
+        const row = h.renderer.stream.getRow(i)
+        if (row === undefined) break
+        rows.push(row.trimEnd())
+      }
+      return rows
+    }
+    try {
+      await h.flush()
+      expect(h.scrollback().filter(Boolean)).toEqual(["aaaaaa", "bbbbbb"])
+      await h.resize(24, 4)
+      node.state.content = `${initial} gggggg`
+      await h.flush()
+      expect(history()).toEqual([
+        "aaaaaa",
+        "bbbbbb",
+        "cccccc",
+        "dddddd",
+        "eeeeee",
+        "ffffff",
+        "gggggg",
+      ])
+      await h.resize(5, 6)
+      expect(history().join("")).toBe(`${initial} gggggg`.replaceAll(" ", ""))
+      expect(h.viewport().filter(Boolean).join("")).toBe("eeeeeeffffffgggggg")
+    } finally {
+      h.dispose()
+    }
   })
 
   test("footer (UI) re-anchors after resize to shorter viewport", async () => {
@@ -65,6 +148,28 @@ describe("Renderer — resize", () => {
     field.state.cursor = "hello world".length
     await h.flush()
     expect(h.viewport()[5]).toContain("hello world")
+    h.dispose()
+  })
+
+  test("focused async-formatted input immediately paints a trailing double-width character", async () => {
+    const h = await makeHarness({ cols: 30, rows: 6 })
+    const field = input({ format: () => new Promise<string>(() => {}) })
+    h.renderer.ui.root.add(field)
+    h.renderer.input.focus(field)
+    h.renderer.input.dispatch({
+      event: {
+        alt: false,
+        ctrl: false,
+        meta: false,
+        name: "안",
+        shift: false,
+        text: "안",
+      },
+      type: "key",
+    })
+    await h.flush()
+
+    expect(h.viewport()[5]).toContain("안")
     h.dispose()
   })
 

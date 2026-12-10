@@ -94,6 +94,38 @@ describe("allocateRow", () => {
       })
     ).toEqual([3, 3, 4])
   })
+
+  test("shrink freeze redistributes remaining deficit from original bases without double-shrinking", () => {
+    // Col 0 hits its intrinsicMin=11 in pass 0; siblings must shrink proportionally
+    // from their original bases (175, 57, 105) rather than getting crushed to their mins.
+    const widths = allocateRow(
+      [
+        { intrinsicMin: 11, natural: 55 },
+        { intrinsicMin: 20, natural: 175 },
+        { intrinsicMin: 2, natural: 57 },
+        { intrinsicMin: 12, natural: 105 },
+      ],
+      { contentWidth: 67, gap: 0 }
+    )
+    expect(widths.reduce((a, b) => a + b, 0)).toBe(67)
+    expect(widths[0]).toBe(11)
+    expect(widths[1]).toBeGreaterThan(25)
+    expect(widths[2]).toBeGreaterThanOrEqual(8)
+    expect(widths[3]).toBeGreaterThanOrEqual(15)
+  })
+
+  test("shrink rounding excess distributes across unfrozen items without overflowing contentWidth", () => {
+    const widths = allocateRow(
+      [
+        { intrinsicMin: 8, natural: 10 },
+        { intrinsicMin: 8, natural: 10 },
+        { intrinsicMin: 8, natural: 10 },
+      ],
+      { contentWidth: 25, gap: 0 }
+    )
+    expect(widths.reduce((a, b) => a + b, 0)).toBe(25)
+    expect(widths.every((w) => w >= 8)).toBe(true)
+  })
 })
 
 describe("zipRow", () => {

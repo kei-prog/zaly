@@ -1,119 +1,90 @@
-import type { PermissionHandler } from "../src/permissions/types.ts"
-
-import { describe, expect, test } from "vitest"
-import { handlerRegistry } from "../src/permissions/index.ts"
-import { parseRules, PermissionManager } from "../src/permissions/manager.ts"
+import { expect, test } from "vitest"
+import { fetchDestination } from "../src/permissions/hosts.ts"
+import { PermissionManager } from "../src/permissions/manager.ts"
 
 const cwd = "/home/folke/projects/zaly"
 
-describe("PermissionManager — workspaces", () => {
-  test("auto-includes cwd as the first workspace", () => {
-    const m = new PermissionManager({ cwd })
-    expect(m.workspaces[0]).toBe(cwd)
-  })
-
-  test("does not duplicate cwd when passed explicitly", () => {
-    const m = new PermissionManager({ cwd, workspaces: [cwd] })
-    expect(m.workspaces.filter((w) => w === cwd)).toHaveLength(1)
-  })
-
-  test("addWorkspace resolves relative paths against cwd", () => {
-    const m = new PermissionManager({ cwd })
-    m.addWorkspace("docs")
-    expect(m.workspaces).toContain(`${cwd}/docs`)
-  })
-
-  test("addWorkspace is idempotent", () => {
-    const m = new PermissionManager({ cwd })
-    m.addWorkspace("docs")
-    m.addWorkspace("docs")
-    expect(m.workspaces.filter((w) => w === `${cwd}/docs`)).toHaveLength(1)
-  })
-
-  test("removeWorkspace drops a previously added entry", () => {
-    const m = new PermissionManager({ cwd })
-    m.addWorkspace("docs")
-    m.removeWorkspace("docs")
-    expect(m.workspaces).not.toContain(`${cwd}/docs`)
-  })
-
-  test("removeWorkspace on a non-member is a no-op", () => {
-    const m = new PermissionManager({ cwd })
-    const before = [...m.workspaces]
-    m.removeWorkspace("never-added")
-    expect([...m.workspaces]).toEqual(before)
-  })
+test("one project root anchors the preset and relative rules, not the current directory", () => {
+  const m = new PermissionManager({ cwd: `${cwd}/src`, root: cwd, read: { deny: ["docs"] } })
+  expect(m.root).toBe(cwd)
+  expect(m.check({ kind: "read", path: `${cwd}/docs/file` }).verdict).toBe("deny")
+  expect(m.check({ kind: "read", path: `${cwd}/src/docs/file` }).verdict).toBe("allow")
 })
 
-describe("PermissionManager — rules", () => {
-  test("addRule prepends to the rule list", () => {
-    const m = new PermissionManager({
-      cwd,
-      rules: [{ pattern: "*", policy: "ask", scope: "bash" }],
-    })
-    m.addRule({ pattern: "ls", policy: "allow", scope: "bash" })
-    expect(m.rules[0]).toMatchObject({ pattern: "ls", policy: "allow", scope: "bash" })
-  })
-
-  test("invalidRules surfaces rules without a registered handler", () => {
-    const m = new PermissionManager({ cwd })
-    m.addRule({ pattern: "*", policy: "allow", scope: "no-such-scope" })
-    expect(m.invalidRules.map((r) => r.scope)).toContain("no-such-scope")
-  })
-
-  test("validate throws for unregistered scopes", () => {
-    const m = new PermissionManager({ cwd })
-    expect(() => m.validate("no-such-scope", "anything")).toThrow(/no permission handler/)
-  })
-
-  test("custom handlers can be registered via manager.register", () => {
-    const m = new PermissionManager({ cwd })
-    const handler: PermissionHandler<"custom-test"> = {
-      validate: (input) =>
-        input === "ok" ? { verdict: "allow" } : { reason: "no", verdict: "deny" },
-    }
-
-    handlerRegistry.register("custom-test", () => handler)
-    expect(m.validate("custom-test", "ok").verdict).toBe("allow")
-    expect(m.validate("custom-test", "bad").verdict).toBe("deny")
-  })
+test("rejects legacy options and non-literal paths at construction", () => {
+  const legacy = { cwd, deny: ["read(/docs)"] }
+  expect(() => new PermissionManager(legacy)).toThrow(/permissions.deny/)
+  for (const path of ["**/.env", "//old/absolute", ""]) {
+    expect(() => new PermissionManager({ read: { deny: [path] } })).toThrow(/permissions.read.deny/)
+  }
 })
 
-describe("parseRules", () => {
-  test("bash(ls:*) → bash scope, ls:* pattern", () => {
-    expect(parseRules({ allow: ["bash(ls:*)"] })).toEqual([
-      { pattern: "ls:*", policy: "allow", scope: "bash" },
-    ])
+test("relative rules can grant or deny access in a sibling project", () => {
+  const m = new PermissionManager({
+    cwd: `${cwd}/src`,
+    root: cwd,
+    write: { allow: ["../sibling"], deny: ["../sibling/private"] },
   })
+  expect(m.check({ kind: "write", path: `${cwd}/../sibling/file` }).verdict).toBe("allow")
+  expect(m.check({ kind: "write", path: `${cwd}/../sibling/private/file` }).verdict).toBe("deny")
+  expect(m.check({ kind: "write", path: `${cwd}/sibling/file` }).verdict).toBe("ask")
+})
 
-  test("snake_case scope names round-trip (task_stop)", () => {
-    expect(parseRules({ allow: ["task_stop"] })).toEqual([
-      { pattern: "*", policy: "allow", scope: "task_stop" },
-    ])
-  })
+test("only read.allow accepts the read-all marker", () => {
+  expect(() => new PermissionManager({ cwd, read: { deny: ["*"] } })).toThrow(
+    /permissions.read.deny/
+  )
+  expect(() => new PermissionManager({ cwd, write: { allow: ["*"] } })).toThrow(
+    /permissions.write.allow/
+  )
+  expect(() => new PermissionManager({ cwd, read: { allow: ["docs/*"] } })).toThrow(
+    /permissions.read.allow/
+  )
+})
 
-  test("bare scope name → wildcard pattern", () => {
-    expect(parseRules({ allow: ["bash"] })).toEqual([
-      { pattern: "*", policy: "allow", scope: "bash" },
-    ])
+test.each([
+  ["https://example.com", "ask"],
+  ["https://api.example.com", "allow"],
+  ["https://api.example.com:443/path", "allow"],
+  ["http://api.example.com", "ask"],
+  ["https://blocked.example.com", "deny"],
+  ["http://example.org", "allow"],
+  ["https://example.org:8443", "allow"],
+  ["http://[0:0:0:0:0:0:0:1]:3000", "allow"],
+])("applies host and effective port rules to %s", (url, verdict) => {
+  const m = new PermissionManager({
+    cwd,
+    network: {
+      allow: ["*.example.com:443", "example.org", "[::1]:3000"],
+      deny: ["blocked.example.com"],
+    },
+    preset: "strict",
   })
+  expect(m.check({ kind: "network", path: fetchDestination(new URL(url)) }).verdict).toBe(verdict)
+})
 
-  test("scopes are lower-cased so config can mix cases", () => {
-    const r = parseRules({ deny: ["BASH(rm:*)"] })
-    expect(r[0].scope).toBe("bash")
-  })
+test("network denies override preset allows and keep yolo sandboxed", () => {
+  const m = new PermissionManager({ cwd, network: { deny: ["*"] }, preset: "yolo" })
+  expect(m.check({ kind: "network", path: "example.com:443" }).verdict).toBe("deny")
+  expect(m.shell(cwd)?.network).toEqual({ allow: ["*"], deny: ["*"] })
+})
 
-  test("multiple verdicts and patterns parse together", () => {
-    const r = parseRules({
-      allow: ["bash(ls)", "read(*)"],
-      deny: ["bash(sudo)"],
-    })
-    expect(r).toHaveLength(3)
-    expect(r.map((x) => x.policy).toSorted()).toEqual(["allow", "allow", "deny"])
-  })
+test("network rules reject URLs and ask lists", () => {
+  expect(
+    () => new PermissionManager({ cwd, network: { allow: ["https://example.com/"] } })
+  ).toThrow(/permissions.network.allow/)
+  const invalid = { cwd, network: { allow: [], ask: ["*"] } }
+  expect(() => new PermissionManager(invalid)).toThrow(/permissions.network.ask/)
+})
 
-  test("malformed entries are flagged with scope: 'invalid'", () => {
-    const r = parseRules({ allow: ["this is not a rule!!"] })
-    expect(r[0].scope).toBe("invalid")
+test("relative rules apply only to the project root", () => {
+  const m = new PermissionManager({
+    cwd,
+    read: { deny: ["docs", "/etc/passwd"] },
   })
+  expect(m.check({ kind: "read", path: `${cwd}/docs/file` }).verdict).toBe("deny")
+  expect(m.check({ kind: "read", path: "/other/docs/file" }).verdict).toBe("allow")
+  expect(m.check({ kind: "read", path: "/etc/passwd" }).verdict).toBe("deny")
+  expect(m.check({ kind: "read", path: `${cwd}/etc/passwd` }).verdict).toBe("allow")
+  expect(m.check({ kind: "read", path: "/docs/file" }).verdict).toBe("allow")
 })

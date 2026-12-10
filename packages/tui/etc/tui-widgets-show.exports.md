@@ -1,13 +1,12 @@
-# @zaly/tui/widgets/show (3)
-
-## Classes (1)
-
-- Show
+# @zaly/tui/widgets/show (5)
 
 ## Functions (1)
 
 - show
 
-## Types (1)
+## Types (4)
 
-- ShowState
+- ShowBranch
+- ShowChildren
+- ShowGuard
+- ShowSpec

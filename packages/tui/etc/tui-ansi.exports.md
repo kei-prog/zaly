@@ -1,12 +1,15 @@
-# @zaly/tui/ansi (8)
+# @zaly/tui/ansi (11)
 
-## Functions (6)
+## Functions (9)
 
 - ansiBg
 - ansiColor
+- applyDefaultColors
+- fileUrl
 - hyperlink
 - openAnsi
 - reapplyStyle
+- stripAnsiBg
 - styleAnsi
 
 ## Constants (1)

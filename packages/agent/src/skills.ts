@@ -7,7 +7,6 @@ import { glob } from "@zaly/shared/glob"
 import { readFile } from "node:fs/promises"
 import { isDeepStrictEqual } from "node:util"
 import { dirname } from "pathe"
-import { Type } from "typebox"
 
 export type SkillMeta = {
   name: string
@@ -17,7 +16,10 @@ export type SkillMeta = {
   unchanged?: boolean
 }
 
-export type SkillTool = Tool<{ name: string }, unknown, SkillMeta>
+export type SkillTool = Tool<
+  { name: string },
+  { content: (MetaPart | TextPart)[]; meta: SkillMeta }
+>
 
 /**
  * Agent Skills support — discovery, catalog, and the activation tool.
@@ -64,7 +66,7 @@ export interface SkillsOptions {
 
 export class Skills {
   readonly catalog = new Map<string, SkillEntry>()
-  #tool?: Tool
+  #tool?: Promise<SkillTool>
   #opts: SkillsOptions
 
   protected constructor(opts: SkillsOptions = {}) {
@@ -127,12 +129,13 @@ export class Skills {
    *  (the agent then omits skills entirely from the model's tool list,
    *  per the spec). Lazily built on first access; invalidated by
    *  `load()`. */
-  get tool(): Tool | undefined {
+  async tool(): Promise<SkillTool | undefined> {
     if (this.catalog.size === 0) return undefined
     return (this.#tool ??= this.#buildTool())
   }
 
-  #buildTool(): SkillTool {
+  async #buildTool(): Promise<SkillTool> {
+    const { Type } = await import("typebox")
     const names = [...this.catalog.keys()]
     // oxlint-disable-next-line sort-keys -- semantic field order: name, desc, params, call
     return defineTool({
@@ -152,11 +155,14 @@ export class Skills {
           }
         ),
       }),
-      call: (args, ctx: ToolContext<SkillMeta>) => this.#call(args.name as string, ctx),
+      call: (args, ctx: ToolContext) => this.#call(args.name as string, ctx),
     })
   }
 
-  async #call(requested: string, ctx: ToolContext<SkillMeta>): Promise<(MetaPart | TextPart)[]> {
+  async #call(
+    requested: string,
+    ctx: ToolContext
+  ): Promise<{ content: (MetaPart | TextPart)[]; meta: SkillMeta }> {
     let skill = this.catalog.get(requested)
     if (!skill) {
       const available = [...this.catalog.keys()]
@@ -170,32 +176,39 @@ export class Skills {
     // Refresh the skill entry so we have an up-to-date mtime for staleness checks in `isActivated`.
     skill = await this.#update(skill)
 
-    ctx.meta = { desc: skill.desc, mtime: skill.mtime, name: skill.name, path: skill.path }
+    const meta: SkillMeta = {
+      desc: skill.desc,
+      mtime: skill.mtime,
+      name: skill.name,
+      path: skill.path,
+    }
     const activated = await this.isActivated(skill, ctx)
     if (activated) {
       // Already activated and fresh — no need to reload or update the tool result.
-      ctx.meta.unchanged = true
-      return [
-        {
-          content: `skill "${skill.name}" unchanged since last read: ${skill.path}`,
-          tag: "unchanged",
-          type: "meta",
-        },
-      ]
+      meta.unchanged = true
+      return {
+        content: [
+          {
+            content: `skill "${skill.name}" unchanged since last read: ${skill.path}`,
+            tag: "unchanged",
+            type: "meta",
+          },
+        ],
+        meta,
+      }
     }
 
     const references = await listReferences(skill.dir)
-    return [
-      {
-        data: { dir: skill.dir, name: skill.name, references },
-        tag: "skill",
-        type: "meta",
-      },
-      { text: skill.body, type: "text" },
-    ]
+    return {
+      content: [
+        { data: { dir: skill.dir, name: skill.name, references }, tag: "skill", type: "meta" },
+        { text: skill.body, type: "text" },
+      ],
+      meta,
+    }
   }
 
-  async isActivated(skill: SkillEntry, ctx: ToolContext<SkillMeta>): Promise<boolean> {
+  async isActivated(skill: SkillEntry, ctx: ToolContext): Promise<boolean> {
     const messages = ctx.messages ?? []
     for (const { m, $p, p } of extractToolResults<SkillMeta, "skill">(messages, ["skill"])) {
       const id = m.id

@@ -1,23 +1,36 @@
 import type { ResolvedConfig } from "./types.ts"
 
+export function defaultEditor(env = process.env): string | undefined {
+  return [env.EDITOR, env.VISUAL].map((value) => value?.trim()).find(Boolean)
+}
+
 // oxlint-disable-next-line sort-keys
 export const defaultSettings = {
+  editor: defaultEditor(),
   permissions: {
     preset: "permissive",
   },
   reasoning: "medium",
   ui: {
-    collapsedTools: ["read"],
+    collapsedTools: ["bash", "read", "grep", "find"],
     copyOnSelect: true,
+    footer: {
+      left: ["spinner zaly", "status", "scroll", "tasks", "cwd branch", "context", "usage", "*"],
+      right: ["model reasoning"],
+    },
     images: true,
     listHeight: 10,
     mode: "fullscreen",
     reasoning: true,
     sessionTree: ["assistant", "reasoning", "tools"],
+    shiki: "auto",
     theme: "tokyonight-moon",
+    transparent: false,
     treeHeight: 20,
   },
   compaction: {
+    backgroundEnabled: true,
+    backgroundThreshold: 0.9,
     enabled: true,
     keepTokens: 20_000,
     reasoning: "medium",
@@ -36,6 +49,7 @@ export const defaultSettings = {
     actions: true,
     enabled: true,
   },
+  bash: { env: {} },
   commands: {
     actionPrefix: "",
     bash: true,
@@ -46,22 +60,25 @@ export const defaultSettings = {
     git: ["git"],
     npm: process.versions.bun ? ["bun"] : ["npm"],
   },
-  // FIXME: decide what default tools should be
-  tools: [
-    "bash",
-    "edit",
-    "read",
-    "write",
-    "fetch",
-    "find",
-    "grep",
-    // "agent_send",
-    // "agent_spawn",
-    // "subagent",
-    "task_list",
-    "task_poll",
-    "task_stop",
-    // "wakeup",
-    ...(process.env.BRAVE_API_KEY ? ["search"] : []),
-  ] as const,
+  search: { provider: "auto" },
+  tools: ["*"],
 } satisfies ResolvedConfig
+
+export const defaultTools = [
+  "bash",
+  "edit",
+  "read",
+  "write",
+  "fetch",
+  "find",
+  "grep",
+  "session_search",
+  // "agent_send",
+  // "agent_spawn",
+  // "subagent",
+  "task_list",
+  "task_poll",
+  "task_stop",
+  // "wakeup",
+  "search",
+] as const

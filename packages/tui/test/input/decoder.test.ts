@@ -49,6 +49,83 @@ describe("Decoder — plain characters", () => {
   })
 })
 
+describe("Decoder — legacy modified keys", () => {
+  test("decodes Shift+Tab via CSI Z", () => {
+    expect(keys(new Decoder(), "\x1b[Z\t")).toEqual([
+      { mods: "s", name: "tab" },
+      { mods: "", name: "tab" },
+    ])
+  })
+
+  test("decodes Shift+Enter when modifyOtherKeys reports are already enabled", () => {
+    expect(keys(new Decoder(), "\x1b[27;2;13~")).toEqual([{ mods: "s", name: "enter" }])
+  })
+})
+
+describe("Decoder — Kitty keyboard protocol", () => {
+  test("drops Hyper chords without inserting text or dispatching a different key", () => {
+    expect(new Decoder().feed("\x1b[97;17u\x1b[13;21u\x1b[1;17A\x1b[3;17~")).toEqual([])
+  })
+
+  test("uses the shifted codepoint for text without changing the binding key", () => {
+    const decoder = new Decoder()
+    expect(decoder.feed("\x1b[97:65;2u")).toEqual([
+      {
+        event: { alt: false, ctrl: false, meta: false, name: "a", shift: true, text: "A" },
+        type: "key",
+      },
+    ])
+    expect(decoder.feed("\x1b[97:65;6u")).toEqual([
+      { event: { alt: false, ctrl: true, meta: false, name: "a", shift: true }, type: "key" },
+    ])
+  })
+
+  test("distinguishes split Shift+Enter from plain Enter and legacy Alt+Enter", () => {
+    const decoder = new Decoder()
+    expect(decoder.feed("\x1b[13;")).toEqual([])
+    expect(keys(decoder, "2u\r\x1b\r")).toEqual([
+      { mods: "s", name: "enter" },
+      { mods: "", name: "enter" },
+      { mods: "a", name: "enter" },
+    ])
+  })
+
+  test("distinguishes Ctrl+H from Backspace", () => {
+    expect(keys(new Decoder(), "\x1b[104;5u\x7f")).toEqual([
+      { mods: "c", name: "h" },
+      { mods: "", name: "backspace" },
+    ])
+  })
+
+  test("maps keypad Enter and navigation to existing key names", () => {
+    expect(
+      keys(new Decoder(), "\x1b[57414;2u\x1b[57419u\x1b[57423u\x1b[57422u\x1b[57426u")
+    ).toEqual([
+      { mods: "s", name: "enter" },
+      { mods: "", name: "up" },
+      { mods: "", name: "home" },
+      { mods: "", name: "pagedown" },
+      { mods: "", name: "delete" },
+    ])
+  })
+
+  test("decodes CSI function keys without treating cursor reports as F3", () => {
+    expect(keys(new Decoder(), "\x1b[1;2P\x1b[1Q\x1b[13~\x1b[1;5S\x1b[1;5R")).toEqual([
+      { mods: "s", name: "f1" },
+      { mods: "", name: "f2" },
+      { mods: "", name: "f3" },
+      { mods: "c", name: "f4" },
+    ])
+  })
+
+  test("decodes Escape and modified keys, but ignores release reports", () => {
+    expect(keys(new Decoder(), "\x1b[27u\x1b[99;5u\x1b[13;2:3u")).toEqual([
+      { mods: "", name: "esc" },
+      { mods: "c", name: "c" },
+    ])
+  })
+})
+
 describe("Decoder — control characters", () => {
   test("ctrl+c via 0x03", () => {
     expect(keys(new Decoder(), "\x03")).toEqual([{ mods: "c", name: "c" }])
@@ -290,6 +367,34 @@ describe("Decoder — paste + focus", () => {
     const out = d.feed("\x1b[200~line1\nline2\x1b[201~")
     expect(out).toHaveLength(1)
     expect(out[0]).toEqual({ text: "line1\nline2", type: "paste" })
+  })
+
+  test("recognizes the paste terminator at every chunk boundary", () => {
+    const end = "\x1b[201~"
+    for (let split = 1; split < end.length; split++) {
+      const d = new Decoder()
+      expect(d.feed(`\x1b[200~hello${end.slice(0, split)}`)).toEqual([])
+      expect(d.flush()).toEqual([])
+      const events = d.feed(`${end.slice(split)}x`)
+      expect(events).toMatchObject([
+        { text: "hello", type: "paste" },
+        { event: { text: "x" }, type: "key" },
+      ])
+    }
+  })
+
+  test("preserves a partial match that turns out to be paste text", () => {
+    const d = new Decoder()
+    expect(d.feed("\x1b[200~hello\x1b[20")).toEqual([])
+    expect(d.feed("0~world\x1b[201~")).toEqual([{ text: "hello\x1b[200~world", type: "paste" }])
+  })
+
+  test("flushes unfinished paste as text and resumes decoding keys", () => {
+    const d = new Decoder()
+    expect(d.feed("\x1b[200~hello\nworld\x1b[20")).toEqual([])
+    expect(d.flushPaste()).toEqual([{ text: "hello\nworld", type: "paste" }])
+    expect(d.flushPaste()).toEqual([])
+    expect(keys(d, "\x1b[201~a")).toEqual([{ mods: "", name: "a" }])
   })
 
   test("focus in / focus out", () => {

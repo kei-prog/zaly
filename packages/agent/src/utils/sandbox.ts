@@ -1,0 +1,283 @@
+import type {
+  SandboxManager,
+  SandboxRuntimeConfig,
+  SandboxViolationEvent,
+} from "@anthropic-ai/sandbox-runtime"
+import type { Logger } from "@zaly/shared/logger"
+import type { SpawnOpts } from "@zaly/shared/process"
+import type { ShellPolicy } from "../permissions/types.ts"
+
+import { AiError } from "@zaly/ai"
+import { Spawn, which } from "@zaly/shared/process"
+import { shellQuote } from "@zaly/shared/shell"
+import { randomBytes } from "node:crypto"
+import { mkdtemp, realpath, rm } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
+import { fileURLToPath } from "node:url"
+import { dirname, join, normalize } from "pathe"
+import { canonicalPath, containsPath } from "../permissions/policy.ts"
+
+const baseline: SandboxRuntimeConfig = {
+  filesystem: { allowWrite: [], denyRead: [], denyWrite: [] },
+  network: { allowedDomains: [], deniedDomains: [] },
+}
+
+type Manager = typeof SandboxManager
+let ready: Promise<Manager> | undefined
+let resetting: Promise<void> | undefined
+let active = 0
+
+let networkKey: string | undefined
+let approval: ShellPolicy["askNetwork"]
+
+async function acquire(policy: ShellPolicy) {
+  const allow = policy.network?.allow ?? []
+  const network = {
+    allowedDomains: allow.filter((rule) => rule !== "*").toSorted(),
+    deniedDomains: (policy.network?.deny ?? []).toSorted(),
+  }
+  // SRT accepts `*` only as a deny. Its callback runs after both rule lists.
+  const allowAll = allow.includes("*")
+  const key = JSON.stringify([network, allowAll])
+  const ask = allowAll || network.deniedDomains.includes("*") ? undefined : policy.askNetwork
+  // SRT's proxy policy and approval callback are shared by all live wraps.
+  if (active && (networkKey !== key || approval !== ask)) {
+    throw new Error("A Bash sandbox with different network settings is still running")
+  }
+  networkKey = key
+  approval = ask
+  active++
+  try {
+    ready ??= (async () => {
+      await resetting
+      const { SandboxManager } = await import("@anthropic-ai/sandbox-runtime")
+      await SandboxManager.initialize(
+        { ...baseline, network },
+        allowAll || ask
+          ? async ({ host, port }) => {
+              if (allowAll) return true
+              const name = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+              return (await ask?.(port === undefined ? name : `${name}:${port}`)) ?? false
+            }
+          : undefined,
+        true
+      )
+      return SandboxManager
+    })()
+    return await ready
+  } catch (error) {
+    active--
+    if (!active) ready = undefined
+    throw error
+  }
+}
+
+async function release(manager: Manager) {
+  if (--active !== 0) return
+  ready = undefined
+  const pending = manager.reset()
+  resetting = pending
+  try {
+    await pending
+  } finally {
+    if (resetting === pending) resetting = undefined
+  }
+}
+
+const literal = (path: string) => ({ literal: true as const, path })
+
+type SandboxSpawnOpts<O, E> = Omit<SpawnOpts<O, E>, "bash" | "shell"> & {
+  bash?: string[]
+}
+
+const settled = () => undefined
+
+/** One invocation, including its runtime lease and scratch directory. */
+export class Sandbox {
+  readonly #id = randomBytes(16).toString("base64url")
+  #started = false
+  #manager?: Manager
+  #scratch?: string
+  #paths?: ShellPolicy
+  #done?: Promise<void>
+  #violations: SandboxViolationEvent[] = []
+
+  constructor(
+    private readonly opts: {
+      cmd: string
+      args?: readonly string[]
+      policy?: ShellPolicy
+      logger?: Logger
+    }
+  ) {}
+
+  get done(): Promise<void> {
+    if (!this.#done) throw new Error("Sandbox process has not been started")
+    return this.#done
+  }
+
+  get violations(): readonly SandboxViolationEvent[] {
+    return this.#violations
+  }
+
+  async spawn<O = Buffer, E = Buffer>(opts: SandboxSpawnOpts<O, E> = {}): Promise<Spawn<O, E>> {
+    if (this.#started) throw new Error("A Sandbox instance can only spawn one process")
+    this.#started = true
+    const { cmd, args, policy } = this.opts
+    if (!policy) {
+      const proc = new Spawn(cmd, args, opts)
+      this.#done = proc.result.then(settled, settled)
+      return proc
+    }
+    if (process.platform !== "linux" && process.platform !== "darwin") {
+      throw new AiError({
+        code: "PERMISSION_DENIED",
+        message: "Sandboxed Bash is available only on Linux and macOS.",
+      })
+    }
+
+    try {
+      opts.signal?.throwIfAborted()
+      await this.#prepare()
+      opts.signal?.throwIfAborted()
+      const { argv } = await this.#wrap(opts)
+      const env = {
+        ...(opts.env ?? process.env),
+        // Status can read a readonly checkout without refreshing its index on disk.
+        GIT_OPTIONAL_LOCKS: "0",
+        TMPDIR: this.#scratch,
+      }
+      const proc = new Spawn(argv[0]!, argv.slice(1), { ...opts, bash: undefined, env })
+      const finish = () => this.#finish()
+      this.#done = proc.result.then(finish, finish)
+      return proc
+    } catch (error) {
+      await this.#close()
+      throw new AiError({
+        cause: error,
+        code: "PERMISSION_DENIED",
+        message: `Could not start Bash sandbox: ${String(error)}`,
+      })
+    }
+  }
+
+  async #prepare() {
+    const policy = this.opts.policy!
+    this.#scratch = await mkdtemp(join(tmpdir(), "zaly-shell-"))
+    this.#scratch = await realpath(this.#scratch)
+    const scratch = this.#scratch
+    const runtime = fileURLToPath(import.meta.resolve("@anthropic-ai/sandbox-runtime"))
+    const packageRoot = normalize(dirname(dirname(await realpath(runtime))))
+    const modulesIndex = packageRoot.indexOf("/node_modules/")
+    const packageModules =
+      modulesIndex === -1
+        ? packageRoot
+        : packageRoot.slice(0, modulesIndex + "/node_modules".length)
+    const executables = await Promise.all(
+      [process.execPath, which("bun"), which("node")].map(async (path) =>
+        path ? await realpath(path).catch(() => undefined) : undefined
+      )
+    )
+    const allowRead = [
+      ...new Set([
+        packageRoot,
+        scratch,
+        ...executables.filter((p): p is string => !!p),
+        ...policy.allowRead,
+      ]),
+    ].filter((p) => !policy.denyRead.some((d) => containsPath(d, p)))
+    this.#paths = {
+      allowRead: policy.readAll ? [] : allowRead,
+      allowWrite: [...policy.allowWrite, scratch],
+      denyRead: policy.readAll
+        ? policy.denyRead
+        : [
+            process.platform === "darwin" ? "/Users" : "/home",
+            canonicalPath(homedir()),
+            ...policy.denyRead,
+          ],
+      denyWrite: [
+        ...policy.denyWrite,
+        packageModules,
+        ...policy.allowWrite.map((root) => join(root, ".zaly")),
+      ],
+    }
+    this.#manager = await acquire(policy)
+    if (policy.networkGrants?.length) {
+      this.#manager.registerCommandNetworkLists(this.#id, {
+        allowedDomains: [...policy.networkGrants],
+      })
+    }
+  }
+
+  async #wrap({ bash, cwd, signal }: { bash?: string[]; cwd?: string; signal?: AbortSignal }) {
+    const { args = [], cmd } = this.opts
+    const argv = bash ? [...bash, "-c", cmd, ...args] : [cmd, ...args]
+    const paths = this.#paths!
+    return this.#manager!.wrapWithSandboxArgv(
+      `export TMPDIR=${await shellQuote([this.#scratch!])}; exec -- ${await shellQuote(argv)}`,
+      "/bin/bash",
+      {
+        filesystem: {
+          allowRead: paths.allowRead.map(literal),
+          allowWrite: paths.allowWrite.map(literal),
+          denyRead: paths.denyRead.map(literal),
+          denyWrite: paths.denyWrite.map(literal),
+        },
+      },
+      signal,
+      cwd,
+      { commandId: this.#id, commandText: cmd }
+    )
+  }
+
+  async #finish(): Promise<void> {
+    try {
+      const { allowWrite, denyWrite } = this.#paths!
+      const events = this.#manager!.getSandboxViolationStore().getViolationsForCommand(this.#id)
+      const seen = new Set<string>()
+      this.#violations = events.filter(({ line }) => {
+        if (seen.has(line)) return false
+        seen.add(line)
+        if (process.platform !== "linux") return true
+        // Linux reports attempts against the startup policy, not the result
+        // of the syscall under this command's mounts.
+        const path = /^deny [a-z0-9_]+ (\/[^\r\n]*)$/.exec(line)?.[1]
+        return (
+          !path ||
+          denyWrite.some((root) => containsPath(root, path)) ||
+          !allowWrite.some((root) => containsPath(root, path))
+        )
+      })
+    } catch (error) {
+      this.opts.logger?.error("Could not collect sandbox violations", error)
+    } finally {
+      await this.#close()
+    }
+  }
+
+  async #close() {
+    const manager = this.#manager
+    const scratch = this.#scratch
+    this.#manager = undefined
+    this.#scratch = undefined
+    try {
+      if (manager) {
+        try {
+          manager.unregisterCommandNetworkLists(this.#id)
+          manager.cleanupAfterCommand()
+        } finally {
+          await release(manager)
+        }
+      }
+    } catch (error) {
+      this.opts.logger?.error("Sandbox cleanup failed", error)
+    } finally {
+      if (scratch) {
+        await rm(scratch, { force: true, recursive: true }).catch((error: unknown) => {
+          this.opts.logger?.error("Could not remove sandbox scratch directory", error)
+        })
+      }
+    }
+  }
+}

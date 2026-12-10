@@ -1,0 +1,99 @@
+{
+  "$schema": "https://raw.githubusercontent.com/folke/zaly/main/packages/tui/assets/schemas/theme.schema.json",
+  "id": "light-plus",
+  "name": "Light Plus",
+  "shiki": "light-plus",
+  "bg": "#ffffff",
+  "fg": "#000000",
+  "primary": "#000000",
+  "accent": "#af00db",
+  "success": "#098658",
+  "info": "#000000",
+  "warn": "#098658",
+  "error": "#a31515",
+  "selection": {
+    "bg": "#e5ebf1"
+  },
+  "diffAdd": {
+    "bg": "#daede6"
+  },
+  "diffDel": {
+    "bg": "#f1dcdc"
+  },
+  "syntaxBoolean": {
+    "fg": "#0000ff"
+  },
+  "syntaxBracket": {
+    "fg": "#000000"
+  },
+  "syntaxConstant": {
+    "fg": "#0070c1"
+  },
+  "syntaxDelimiter": {
+    "fg": "#000000"
+  },
+  "syntaxField": {
+    "fg": "#001080"
+  },
+  "syntaxFunction": {
+    "fg": "#795e26"
+  },
+  "syntaxNumber": {
+    "fg": "#098658"
+  },
+  "syntaxSpecial": {
+    "fg": "#af00db"
+  },
+  "syntaxString": {
+    "fg": "#a31515"
+  },
+  "comment": {
+    "fg": "#008000"
+  },
+  "mdHeading": {
+    "bold": true,
+    "fg": "#800000"
+  },
+  "mdHeading1": {
+    "bold": true,
+    "fg": "#800000"
+  },
+  "mdHeading2": {
+    "bold": true,
+    "fg": "#800000"
+  },
+  "mdHeading3": {
+    "bold": true,
+    "fg": "#800000"
+  },
+  "mdHeading4": {
+    "bold": true,
+    "fg": "#800000"
+  },
+  "mdHeading5": {
+    "bold": true,
+    "fg": "#800000"
+  },
+  "mdHeading6": {
+    "bold": true,
+    "fg": "#800000"
+  },
+  "mdBold": {
+    "bold": true,
+    "fg": "#000080"
+  },
+  "mdItalic": {
+    "fg": "#000000",
+    "italic": true
+  },
+  "mdStrikethrough": {
+    "fg": "#000000",
+    "strikethrough": true
+  },
+  "mdLink": {
+    "fg": "#a31515"
+  },
+  "mdListBullet": {
+    "fg": "#0451a5"
+  }
+}

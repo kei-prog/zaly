@@ -1,19 +1,23 @@
 import type { Agent } from "@zaly/agent"
 import type { ConfigManager } from "@zaly/config"
-import type { Plugin } from "@zaly/plugin"
-import type { ActionDef, Actions, Node, Renderer } from "@zaly/tui"
-import type { Input } from "@zaly/tui/widgets/input"
-import type { Cli } from "../cli.ts"
-import type { Context } from "../context.ts"
+import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
+import type { AcpBackend } from "../acp/backend.ts"
+import type { CliContext } from "../core/ctx.ts"
 import type { AppState } from "../types.ts"
 import type { Composer } from "./composer.ts"
+import type { BlockedStatus, Osc7501BlockedKind } from "./program-status.ts"
 
-import { createRef, createRenderer, createStore, effect, memo, signal, toAccessor } from "@zaly/tui"
+import { createRenderer, createStore, effect, memo, signal, toAccessor } from "@zaly/tui"
 import { Notifier } from "@zaly/tui/services/notifier"
 import { Picker } from "@zaly/tui/services/picker"
 import { Prompt } from "@zaly/tui/services/prompt"
-import { appUi, autocompleteOverlay } from "../widgets/ui.ts"
-import { attachState, loadAgent } from "./agent.ts"
+import { agentState, loadAgent } from "../core/agent.ts"
+import { shouldResumeLatest } from "../core/session.ts"
+import { CopyHistory } from "./copy-history.ts"
+import { attachProgramStatus } from "./program-status.ts"
+import { ToolHistory } from "./tool-history.ts"
+import { ThreadSummaryController } from "./widgets/thread-summary.ts"
+import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
 /**
  * App = the long-lived glue between Agent and Renderer. Startup is
@@ -22,18 +26,13 @@ import { attachState, loadAgent } from "./agent.ts"
  *   A. sync           createRenderer → mount UI → first paint
  *   B. session+agent  loadSession → replay history; buildAgent → wire
  *
- * Phase A returns from `App.start` immediately. Phase B runs in the
+ * Phase A paints the UI before Phase B runs in the
  * background; the composer's `busy` signal gates submit until Phase B
  * completes, so typing during load is fine but Enter is a no-op.
  */
 export class App {
-  #ctx: Context
+  #ctx: CliContext
   #renderer!: Renderer
-  #input!: Input
-  plugins: Plugin[] = []
-
-  #agent?: Agent
-  #exitPromise!: ReturnType<typeof Promise.withResolvers>
   #notifier!: Notifier
   #picker!: Picker
   #prompt!: Prompt
@@ -42,19 +41,31 @@ export class App {
   // Logs added during the loading phase are sticky until the agent is ready,
   // so that the user can see them (will be at the bottom of the stream)
   #stickyLogs: Node[] = []
-
-  #state = createStore<AppState>({
-    backgroundTasks: 0,
-    busy: true,
-    loading: true,
-    scroll: { below: 0, offset: 0, total: 0 },
-    status: "loading",
-    step: 0,
-  })
+  #state: SignalStore<AppState>
+  #copyHistory = new CopyHistory()
+  #toolHistory = new ToolHistory()
   #working = signal(0)
+  #blocked = signal<BlockedStatus | undefined>(undefined)
+  #programStatus?: { dispose: () => void }
+  #threadSummary?: ThreadSummaryController
+  #acpCleanup?: () => void
+  #acpStream?: { attach: () => unknown; reset: () => void }
+  #initActionsPromise?: Promise<void>
 
-  private constructor(ctx: Context) {
+  private constructor(ctx: CliContext) {
     this.#ctx = ctx
+    this.#state = createStore<AppState>(
+      {
+        busy: true,
+        cwd: ctx.config.paths.cwd,
+        footer: structuredClone(ctx.config.$.ui.footer),
+        loading: true,
+        scroll: { below: 0, offset: 0, total: 0 },
+        status: "loading",
+      },
+      { equals: { usage: false } }
+    )
+    this.ctx.config.on("refresh", () => (this.#state.footer = structuredClone(ctx.$.ui.footer)))
   }
 
   notify: Notifier["notify"] = (msg, opts) => this.#notifier.notify(msg, opts)
@@ -85,8 +96,11 @@ export class App {
   }
 
   get agent(): Agent {
-    if (!this.#agent) throw new Error("Agent not initialized")
-    return this.#agent
+    return this.#ctx.agent
+  }
+
+  get acp(): AcpBackend | undefined {
+    return this.#ctx.acp
   }
 
   get state(): AppState {
@@ -101,44 +115,84 @@ export class App {
     return this.#renderer.actions
   }
 
-  get ctx(): Context {
+  get ctx(): CliContext {
     return this.#ctx
+  }
+
+  get copyHistory(): CopyHistory {
+    return this.#copyHistory
+  }
+
+  get toolHistory(): ToolHistory {
+    return this.#toolHistory
+  }
+
+  get blocked(): BlockedStatus | undefined {
+    return this.#blocked.get()
+  }
+
+  get threadSummary(): ThreadSummaryController | undefined {
+    return this.#threadSummary
   }
 
   /** True if bootstrapping is complete and the app is interactive. */
   get ready(): boolean {
-    return !this.#loading && this.#agent !== undefined
+    return !this.#loading && (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
   }
 
-  static async start(cli: Cli): Promise<App> {
-    const app = new App(cli.ctx)
+  static async run(ctx: CliContext): Promise<void> {
+    const app = new App(ctx)
     await app.#initRenderer()
-    void app.#initSessionAndAgent().catch((error) => app.#handleInitError(error))
-    app.#exitPromise = Promise.withResolvers()
-    return app
+    const interrupt = () => ctx.exit(130)
+    const terminate = () => ctx.exit(143)
+    const hangup = () => ctx.exit(129)
+    const disposeStatus = () => {
+      app.#threadSummary?.dispose()
+      app.#programStatus?.dispose()
+    }
+    const restoreTerminal = () => {
+      app.#threadSummary?.dispose()
+      app.#programStatus?.dispose()
+      app.renderer.stop()
+    }
+    process.on("SIGINT", interrupt)
+    process.on("SIGTERM", terminate)
+    process.on("SIGHUP", hangup)
+    ctx.events.on("exit", disposeStatus)
+    process.once("exit", restoreTerminal)
+    try {
+      const startup = app.#initSessionAndAgent().catch((error) => {
+        if (!ctx.exiting) app.#handleInitError(error)
+      })
+      const code = await ctx.waitExit()
+      if (code !== 0) process.exitCode = code
+      await startup
+    } finally {
+      process.off("SIGINT", interrupt)
+      process.off("SIGTERM", terminate)
+      process.off("SIGHUP", hangup)
+      ctx.events.off("exit", disposeStatus)
+      process.off("exit", restoreTerminal)
+    }
   }
 
-  async waitExit(): Promise<unknown> {
-    return this.#exitPromise.promise
+  isExiting(): boolean {
+    return this.#ctx.exiting
   }
 
-  exit(code = 0): void {
-    this.#renderer.stop()
-    if (code === 0) this.#exitPromise.resolve()
-    else this.#exitPromise.reject(new Error(`Exited with code ${code}`))
-    // Defer exit to allow pending renders and agent cleanup to complete.
-    setTimeout(() => process.exit(code), 100)
-  }
-
-  async yank(text: string) {
+  async yank(text: string, opts?: { label?: string }) {
     const { clipboard } = await import("@zaly/tui/clipboard")
     const ok = await this.ctx.logger.try(() => clipboard.write(text))
-    if (ok)
-      this.#notifier.notify(`Copied ${text.length} characters to clipboard`, {
+    if (ok) {
+      const what = opts?.label
+        ? `${opts.label} (${text.length} ${text.length === 1 ? "char" : "chars"})`
+        : `${text.length} characters`
+      this.notify(`Copied ${what} to clipboard`, {
         level: "info",
         timeout: 2000,
         title: "Clipboard",
       })
+    }
   }
 
   /** Phase A — synchronous UI. No agent, no session. */
@@ -148,22 +202,36 @@ export class App {
       import("./composer.ts"),
     ])
     const mode = this.ctx.flags.mode ?? this.$.ui.mode
+
+    const themes = await this.#ctx.themes()
+
     this.#renderer = await createRenderer({
       altScreen: mode === "fullscreen",
+      defaultStyle: { bg: "bg", fg: "fg" },
       fixedFooterHeight: 5,
+      hookSignals: false,
       images: toAccessor(() => this.$.ui.images),
       logger: this.#ctx.logger.child("renderer"),
       mouse: mode === "fullscreen",
       reporter: {
         stacktrace: this.#ctx.flags.debug,
         wrap: (node) => {
-          const n = box({ padding: [1, 0, 0, 1], sticky: this.#loading }, node)
+          const n = box({ padding: [1, 0, 0, 0], sticky: this.#loading }, node)
           if (this.#loading) this.#stickyLogs.push(n)
           return n
         },
       },
-      theme: await this.#ctx.theme(),
+      theme: themes.active,
+      transparent: this.$.ui.transparent,
     })
+    this.#ctx.renderer = this.#renderer
+
+    themes.on("active", ({ active }) => (this.#renderer.theme = active))
+    this.#renderer.on("system-theme", ({ theme }) => {
+      if (themes.active.id === theme.id) themes.active = theme
+    })
+
+    this.ctx.config.on("refresh", () => (this.#renderer.transparent = this.$.ui.transparent))
 
     this.#renderer.selection.on("selection", async ({ text }) => {
       if (!this.$.ui.copyOnSelect) return
@@ -175,43 +243,58 @@ export class App {
       this.#state.scroll = { below, offset, total }
     })
 
-    void this.initActions()
+    this.#initActionsPromise = this.initActions()
 
     this.#notifier = new Notifier(this.#renderer.overlay)
 
     await this.#ctx.flush()
-    this.#ctx.logger.detach("cli")
+    if (this.isExiting()) return
+    this.#ctx.notify = this.notify
 
     this.#composer = createComposer(this)
-    this.#renderer.ui.add(() => appUi({ app: this, composer: this.#composer }))
-    this.#input = this.#composer.input
+    this.#renderer.ui.add(() =>
+      appUi({ app: this, composer: this.#composer, widgets: this.#ctx.widgets })
+    )
+    this.#picker = new Picker(this.#renderer.overlay, this.#composer.input)
+    this.#ctx.pick = this.#picker.pick.bind(this.#picker)
 
-    this.#picker = new Picker(this.#renderer.overlay, this.#input)
-    this.#prompt = new Prompt(this.renderer.overlay, this.#input)
-
-    effect(() => {
-      if (this.#prompt.isOpen()) this.#picker.suspend()
-      else this.#picker.resume()
-    })
+    this.#prompt = new Prompt(this.renderer.overlay)
+    this.#ctx.input = this.#prompt.input.bind(this.#prompt)
+    this.#ctx.confirm = this.#prompt.confirm.bind(this.#prompt)
 
     this.#renderer.overlay.add(() =>
       autocompleteOverlay({
         actions: this.#renderer.actions,
         app: this,
-        composer: createRef(this.#input),
-        enabled: memo(() => !this.#picker.isOpen() && !this.#prompt.isOpen()),
+        composer: this.#composer.input,
+        enabled: memo(() => !this.#picker.isOpen()),
       })
     )
+
+    this.#threadSummary = new ThreadSummaryController(this)
 
     effect(() => {
       this.#state.loading = this.#state.busy || this.#working.get() > 0
     })
-    effect(() => {
-      if (this.#state.loading) this.#renderer.terminal.setProgress("loading")
-      else this.#renderer.terminal.setProgress()
-    })
+    effect(() => this.#renderer.terminal.setProgress(this.#state.loading ? "loading" : undefined))
 
     this.#renderer.start()
+    this.#programStatus = attachProgramStatus({
+      getBlocked: () => this.#blocked.get(),
+      state: this.#state,
+      writer: this.#renderer.terminal,
+    })
+
+    void import("./git.ts").then(({ watchGitBranch }) => {
+      if (this.isExiting()) return
+      const ac = new AbortController()
+      this.ctx.events.on("exit", () => ac.abort())
+      return watchGitBranch(
+        this.config.paths.cwd,
+        (branch) => (this.#state.gitBranch = branch),
+        ac.signal
+      )
+    })
 
     // Replay logs that were captured during startup, before the renderer was ready.
     try {
@@ -258,11 +341,30 @@ export class App {
     })() as Promise<Awaited<T>>
   }
 
+  /** Mark the session as blocked on user input (emits OSC 7501 `blocked`) until `fn` settles. */
+  async withBlocked<T>(
+    kind: Osc7501BlockedKind,
+    msg: string | undefined,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    const prev = this.#blocked.get()
+    const next: BlockedStatus = { kind, msg }
+    this.#blocked.set(next)
+    try {
+      return await fn()
+    } finally {
+      if (this.#blocked.get() === next) {
+        this.#blocked.set(prev)
+      }
+    }
+  }
+
   #handleInitError(error: unknown): void {
     this.#ctx.logger.child("app").error(error)
+    this.#state.lastError = error instanceof Error ? error.message : String(error)
     this.#state.busy = false
     this.#state.status = "error"
-    this.#notifier.notify(error instanceof Error ? error.message : String(error), {
+    this.notify(error instanceof Error ? error.message : String(error), {
       level: "error",
     })
   }
@@ -271,45 +373,356 @@ export class App {
    *  the agent (heavy). The user sees their conversation history
    *  before model resolution finishes. */
   async #initSessionAndAgent(): Promise<void> {
-    await Promise.all([
-      this.initAgent(),
-      import("./replay.ts").then(async ({ replay }) => replay(await this.ctx.session(), this)),
-    ])
+    if (this.ctx.isAcp) {
+      await this.ctx.timings.span("startup", (t) => t.span("acp", () => this.initAcp()))
+      if (this.isExiting()) return
+      if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
+      this.#loading = false
+      this.#state.busy = false
+      this.#state.status = "ready"
+      for (const node of this.#stickyLogs) node.state.sticky = false
+      this.#stickyLogs = []
+      await this.#submitInitialPrompt()
+      return
+    }
+
+    await this.ctx.timings.span("startup", async (t) => {
+      if (!this.ctx.timings.parallel) {
+        const session = await t.span("session", () => this.ctx.session())
+        if (this.isExiting()) return
+        await t.span("plugins", (tt) => this.ctx.plugins.load(tt))
+        if (this.isExiting()) return
+        await t.span("agent", () => this.initAgent())
+        if (this.isExiting()) return
+        await t.span("replay", () =>
+          import("./replay.ts").then(({ replay }) => replay(session, this))
+        )
+        return
+      }
+
+      const session = t.span("session", () => this.ctx.session())
+      const plugins = t.span("plugins", (tt) => this.ctx.plugins.load(tt))
+
+      const agent = session.then(() => {
+        if (!this.isExiting()) return t.span("agent", () => this.initAgent())
+      })
+      const history = Promise.all([session, plugins]).then(([s]) => {
+        if (!this.isExiting())
+          return t.span("replay", () => import("./replay.ts").then(({ replay }) => replay(s, this)))
+      })
+
+      // A failed replay must not let shutdown miss an agent still being created.
+      for (const result of await Promise.allSettled([agent, history])) {
+        if (result.status === "rejected") throw result.reason
+      }
+    })
+
+    if (this.isExiting()) return
+    if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
+
     // Hand control to the status signal
     this.#loading = false
     this.#state.busy = false
     this.#state.status = "ready"
     for (const node of this.#stickyLogs) node.state.sticky = false
     this.#stickyLogs = []
+    await this.#submitInitialPrompt()
+  }
+
+  async #submitInitialPrompt(): Promise<void> {
+    const value = this.ctx.flags.initialPrompt?.trim()
+    if (!value || this.isExiting()) return
+    try {
+      await this.#initActionsPromise
+      if (this.isExiting()) return
+      if (!this.#composer.validate(value)) return
+      await this.#composer.submit({ attachments: [], value })
+    } catch (error) {
+      this.#ctx.logger.child("app").error(error)
+      this.notify(error instanceof Error ? error.message : String(error), {
+        level: "error",
+      })
+    }
   }
 
   async initAgent(): Promise<void> {
-    this.#agent = await loadAgent(this)
-    attachState(this.#agent, this.#state)
+    const { agent } = await loadAgent(this.ctx, {
+      allow: async (req) => {
+        const { allow } = await import("./permissions.ts")
+        return await allow(req, this)
+      },
+    })
+    if (this.isExiting()) return
+    agentState(agent, this.#state)
+
+    agent.ctx.on("session", async ({ session }) => {
+      const { replay } = await import("./replay.ts")
+      if (this.isExiting()) return
+      this.#copyHistory.clear()
+      this.#toolHistory.clear()
+      this.#state.plan = undefined
+      this.renderer.stream.reset()
+      await replay(session, this)
+    })
 
     await this.loadResources()
-    const { bootstrapModel } = await import("./model.ts")
-    await bootstrapModel(this.#agent, this, { notify: true })
+    if (this.isExiting()) return
+    if (this.ctx.flags.mcp !== false && this.ctx.mcp.configuredNames().length > 0) {
+      const summaries = await this.ctx.mcp.connectAll()
+      for (const s of summaries) {
+        if (s.state === "auth_required") {
+          this.notify(`Remote MCP **${s.name}** requires login. Run \`/mcp login ${s.name}\`.`, {
+            level: "warn",
+          })
+        } else if (s.state === "error" && s.error) {
+          this.notify(`Remote MCP **${s.name}** failed: ${s.error}`, { level: "warn" })
+        }
+      }
+    }
+    if (this.isExiting()) return
+    await this.#ctx.loadModel(undefined, { notify: true })
 
-    void import("./stream.ts").then(({ attachStream }) => attachStream(this))
+    const { attachStream } = await import("./stream.ts")
+    if (this.isExiting()) return
+    attachStream(this)
+  }
+
+  async initAcp(): Promise<void> {
+    const [
+      { AcpBackend, acpAgentState },
+      { resolveAcpAgent },
+      { attachStream },
+      { allowAcp },
+      { askElicitation },
+      { attachAcpCommands },
+    ] = await Promise.all([
+      import("../acp/backend.ts"),
+      import("../acp/presets.ts"),
+      import("./stream.ts"),
+      import("./permissions.ts"),
+      import("./elicitation.ts"),
+      import("./acp-commands.ts"),
+    ])
+
+    const agent = resolveAcpAgent({
+      agent: this.ctx.effectiveAgent,
+      agentCmd: this.ctx.flags.agentCmd,
+      configured: this.$.agents,
+      env: this.ctx.systemEnv,
+    })
+    if (!agent) throw new Error("ACP agent configuration could not be resolved")
+
+    const extraMcpServers =
+      this.ctx.flags.mcp === false
+        ? []
+        : await this.ctx.mcp.resolveAcpForwardServers({
+            forwardAll: this.ctx.flags.forwardMcp === true,
+          })
+
+    const backend = new AcpBackend({
+      agent,
+      cwd: this.config.paths.cwd,
+      env: {
+        ...this.ctx.systemEnv,
+        ...agent.env,
+      },
+      extraMcpServers,
+      logger: this.ctx.logger.child("acp"),
+      mode: this.ctx.flags.agentMode,
+      model: this.ctx.flags.model,
+      onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
+      onPermission: (req) => allowAcp(req, this),
+      reasoning: this.ctx.flags.reasoning,
+      resumeLatest: shouldResumeLatest(this.ctx.flags),
+      sessionId: this.ctx.flags.new ? undefined : this.ctx.flags.session,
+      stateFile: true,
+      tools: this.ctx.effectiveAgentTools,
+      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+    })
+
+    this.ctx.events.on("exit", () => {
+      this.#acpCleanup?.()
+      this.#acpCleanup = undefined
+    })
+
+    this.#ctx.acp = backend
+    const detachState = acpAgentState(backend, this.#state)
+    const detachCommands = attachAcpCommands(this, backend)
+    const onStop = ({ error, kind }: { error?: Error; kind: string }) => {
+      if (kind === "error" && error) this.notify(error.message, { level: "error" })
+    }
+    backend.on("stop", onStop)
+    this.#acpCleanup = () => {
+      backend.off("stop", onStop)
+      detachCommands()
+      detachState()
+    }
+    this.#acpStream = attachStream(this)
+
+    try {
+      await backend.start()
+    } catch (error) {
+      this.#acpCleanup()
+      this.#acpCleanup = undefined
+      this.#ctx.acp = undefined
+      await backend.dispose()
+      throw error
+    }
+
+    if (this.isExiting()) return
+  }
+
+  /**
+   * Live-switch the active ACP backend to another configured/built-in agent
+   * without restarting Zaly. Keeps the previous session untouched if the new
+   * agent fails to initialize.
+   */
+  async switchAcpAgent(
+    agentId: string,
+    opts?: { agentTools?: boolean | readonly string[] }
+  ): Promise<AcpBackend> {
+    const [
+      { AcpBackend, acpAgentState },
+      { resolveAcpAgent },
+      { resolveAcpBridgeTools },
+      { attachStream },
+      { allowAcp },
+      { askElicitation },
+      { attachAcpCommands },
+    ] = await Promise.all([
+      import("../acp/backend.ts"),
+      import("../acp/presets.ts"),
+      import("../acp/mcp-server.ts"),
+      import("./stream.ts"),
+      import("./permissions.ts"),
+      import("./elicitation.ts"),
+      import("./acp-commands.ts"),
+    ])
+
+    const agent = resolveAcpAgent({
+      agent: agentId,
+      configured: this.$.agents,
+      env: this.ctx.systemEnv,
+    })
+    if (!agent) throw new Error(`ACP agent \`${agentId}\` could not be resolved`)
+
+    const prev = this.#ctx.acp
+    if (prev) {
+      prev.stop()
+      await prev.waitIdle()
+    }
+
+    const extraMcpServers =
+      this.ctx.flags.mcp === false
+        ? []
+        : await this.ctx.mcp.resolveAcpForwardServers({
+            forwardAll: this.ctx.flags.forwardMcp === true,
+          })
+
+    const tools =
+      opts?.agentTools !== undefined
+        ? resolveAcpBridgeTools(opts.agentTools)
+        : this.ctx.effectiveAgentTools
+
+    const next = new AcpBackend({
+      agent,
+      cwd: this.config.paths.cwd,
+      env: {
+        ...this.ctx.systemEnv,
+        ...agent.env,
+      },
+      extraMcpServers,
+      logger: this.ctx.logger.child("acp"),
+      onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
+      onPermission: (req) => allowAcp(req, this),
+      resumeLatest: false,
+      stateFile: true,
+      tools,
+      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+    })
+
+    try {
+      await next.start()
+    } catch (error) {
+      await next.dispose()
+      throw error
+    }
+
+    if (this.isExiting()) {
+      await next.dispose()
+      return next
+    }
+
+    this.#acpCleanup?.()
+    this.#acpCleanup = undefined
+    this.#acpStream?.reset()
+    this.#copyHistory.clear()
+    this.#toolHistory.clear()
+    this.#state.plan = undefined
+    this.#renderer.stream.reset()
+
+    this.#ctx.acp = next
+    const detachState = acpAgentState(next, this.#state)
+    const detachCommands = attachAcpCommands(this, next)
+    const onStop = ({ error, kind }: { error?: Error; kind: string }) => {
+      if (kind === "error" && error) this.notify(error.message, { level: "error" })
+    }
+    next.on("stop", onStop)
+    this.#acpCleanup = () => {
+      next.off("stop", onStop)
+      detachCommands()
+      detachState()
+    }
+    if (this.#acpStream) this.#acpStream.attach()
+    else this.#acpStream = attachStream(this)
+
+    if (prev && prev !== next) {
+      await prev.dispose()
+    }
+
+    return next
   }
 
   async reload(): Promise<void> {
-    await this.#ctx.loadConfig(true)
-    this.#ctx.config.resources.refresh()
+    await this.#ctx.config.refresh()
+    await this.#ctx.plugins.load()
     await this.loadResources()
-    this.#notifier.notify("Plugins & resources **reloaded**.")
+    this.notify("Plugins & resources **reloaded**.")
   }
 
   async loadResources(): Promise<void> {
+    if (this.isExiting()) return
     const { pluginUpdates, installMissing } = await import("./plugins.ts")
     const installed = await installMissing(this)
+    if (this.isExiting()) return
     if (!installed) void pluginUpdates(this)
-
-    await import("./plugins.ts").then(({ loadPlugins }) => loadPlugins(this))
+    if (this.isExiting()) return
     await Promise.all([
       import("./skills.ts").then(({ loadSkills }) => loadSkills(this)),
       import("./commands.ts").then(({ loadCommands }) => loadCommands(this)),
+      import("./resources.ts").then(({ notifyProjectResources }) => notifyProjectResources(this)),
     ])
+    void this.missing()
+  }
+
+  async missing(): Promise<void> {
+    const tools = await this.#ctx.tools()
+    const missingTools = tools.missing()
+    if (missingTools.length) {
+      this.notify(
+        `The following tools are **missing**: ${missingTools.map((t) => `\`${t}\``).join(", ")}`,
+        { level: "warn" }
+      )
+    }
+    const prompts = await this.#ctx.prompts()
+    const missingPrompts = prompts.missing()
+    if (missingPrompts.length) {
+      this.notify(
+        `The following prompts are **missing**: ${missingPrompts
+          .map((t) => `\`${t}\``)
+          .join(", ")}`,
+        { level: "warn" }
+      )
+    }
   }
 }

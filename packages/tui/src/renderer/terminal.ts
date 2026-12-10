@@ -68,6 +68,7 @@ export class Terminal {
   readonly #hookSignals: boolean
 
   #started = false
+  #kittyKeyboard = false
   #reserveBottom: number
   #mouse = false
   #progress: ProgressState = { type: "inactive" }
@@ -199,34 +200,39 @@ export class Terminal {
     }
   }
 
+  enableKittyKeyboard(): void {
+    if (!this.#started || this.#kittyKeyboard) return
+    this.write(`${CSI}>1u`)
+    this.#kittyKeyboard = true
+  }
+
   deleteImages(opts: { data?: boolean } = {}): void {
     if (!this.#started) return
-    // Remove all Kitty images. KGP doesn't support selective deletion, so
-    // this is the only way to avoid orphaned images when the renderer
-    // crashes mid-paint.
+    // Lowercase `a` clears visible placements without freeing image data.
     this.write(`\x1b_Ga=d,d=${(opts.data ?? true) ? "A" : "a"},q=2\x1b\\`)
   }
 
   /** Restore terminal modes, detach listeners. Idempotent. */
-  stop(): void {
+  stop(opts: { preserveImageData?: boolean } = {}): void {
     if (!this.#started) return
 
     try {
-      // Remove all Kitty images and taskbar/window progress state.
-      this.deleteImages()
+      if (this.#kittyKeyboard) this.write(`${CSI}<1u`)
+      this.deleteImages({ data: !opts.preserveImageData })
       this.setProgress()
 
-      // Clear scroll region (if set), disable paste/focus reporting,
+      // Clear scroll region (if set), disable paste/focus/color-scheme reporting,
       // auto-wrap back on, cursor back on.
       if (this.#reserveBottom > 0) this.clearScrollRegion()
       // Wipe the visible viewport — covers both leftover footer rows
       // and any half-painted stream rows from an in-flight render that
       // was killed mid-paint (crash path). Scrollback is unaffected.
       this.write(
-        `${CSI}?1007l${CSI}?1006l${CSI}?1002l${CSI}?1000l${CSI}?1004l${CSI}?2004l${CSI}?7h${CSI}?25h`
+        `${CSI}?1007l${CSI}?1006l${CSI}?1002l${CSI}?1000l${CSI}?1004l${CSI}?2004l${CSI}?2031l${CSI}?7h${CSI}?25h`
       )
       if (this.#altScreen) this.write(`${CSI}?1049l`)
     } finally {
+      this.#kittyKeyboard = false
       this.#started = false
     }
 

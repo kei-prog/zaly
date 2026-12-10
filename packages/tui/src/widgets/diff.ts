@@ -4,22 +4,21 @@ import type { Layout, State } from "../core/state.ts"
 import type { WrapMode } from "../layout/text.ts"
 
 import { splitAnsi, stringWidth, wrapAnsi } from "@zaly/shared/ansi"
+import { applyPatch, diffArrays, parsePatch } from "diff"
 import { basename, extname } from "pathe"
 // oxlint-disable no-nested-ternary
 // oxlint-disable typescript/no-unnecessary-condition
 import { Node } from "../core/node.ts"
 import { createAsync, memo, unwrap, useContext } from "../core/reactive.ts"
 import { RenderContext } from "../core/render.ts"
-import { calcLayout, countLines } from "../layout/text.ts"
+import { calcLayout, expandTabs } from "../layout/text.ts"
 import { codeToAnsi } from "../shiki/shiki.ts"
+import { shikiTheme } from "../shiki/theme.ts"
 
-export interface DiffState {
+export type DiffState = {
   /** Pre-state file content. Plain string or reactive accessor —
    *  pass a signal to live-update the diff as either side changes. */
   original: Reactive<string>
-  /** Post-state file content. The widget runs `diffLines` between
-   *  `original` and `modified` and renders the resulting hunks. */
-  modified: Reactive<string>
   /** Optional file path. Drives the default `lang` (extension or
    *  basename — shiki recognises both `.ts` and `Dockerfile`-style
    *  names) and `title` when those aren't set explicitly. */
@@ -30,12 +29,27 @@ export interface DiffState {
   /** Lines of surrounding context per hunk. Default: 3. */
   context?: number
   wrap?: WrapMode
-}
+} & (
+  | {
+      /** Full post-state content. Mutually exclusive with `patch`. */
+      modified: Reactive<string>
+      patch?: never
+    }
+  | {
+      /** Single-file unified patch, applied before highlighting. Empty means unchanged. */
+      patch: Reactive<string>
+      modified?: never
+    }
+)
+
+const NO_NEWLINE = String.raw`\ No newline at end of file`
+
+type DiffLine = { text: string; terminated: boolean }
 
 type DiffOpts = {
-  original: string[]
+  original: DiffLine[]
   originalHi: string[]
-  modified: string[]
+  modified: DiffLine[]
   modifiedHi: string[]
   context: number
   ctx: RenderCtx
@@ -53,11 +67,32 @@ type DiffOpts = {
  * don't get truncated by the hunk window.
  */
 export class Diff extends Node<DiffState> {
+  #input: Accessor<{ original: string; modified: string }>
   #lang: Accessor<string | undefined>
   #highlighted: Accessor<{ original: string; modified: string }>
 
   constructor(state: DiffState) {
     super({ wrap: "word", ...state })
+
+    this.#input = memo(() => {
+      const original = unwrap(this.state.original)
+      const patch = unwrap(this.state.patch)
+      let modified = unwrap(this.state.modified)
+      if ((patch === undefined) === (modified === undefined)) {
+        throw new Error("Diff requires exactly one of modified or patch")
+      }
+      if (patch === "") modified = original
+      else if (patch !== undefined) {
+        const patches = parsePatch(patch)
+        if (patches.length !== 1 || !patches[0].oldFileName || !patches[0].newFileName) {
+          throw new Error("Diff requires a single-file unified patch")
+        }
+        const applied = applyPatch(original, patches[0], { autoConvertLineEndings: false })
+        if (applied === false) throw new Error("Diff patch does not apply to the original content")
+        modified = applied
+      }
+      return { modified: this.#norm(modified!), original: this.#norm(original) }
+    })
 
     this.#lang = memo(() => {
       const path = unwrap(this.state.path)
@@ -70,7 +105,7 @@ export class Diff extends Node<DiffState> {
         const lang = this.#lang()
         const input = this.input
         if (!lang) return input
-        const theme = context?.style().theme.shiki
+        const theme = context ? shikiTheme(context.style().theme) : undefined
         const [original, modified] = await Promise.all([
           codeToAnsi(input.original, lang, { theme }),
           codeToAnsi(input.modified, lang, { theme }),
@@ -88,10 +123,7 @@ export class Diff extends Node<DiffState> {
   }
 
   get input(): { original: string; modified: string } {
-    return {
-      modified: this.#norm(unwrap(this.state.modified)),
-      original: this.#norm(unwrap(this.state.original)),
-    }
+    return this.#input()
   }
 
   protected async _render(ctx: RenderCtx): Promise<string[]> {
@@ -100,13 +132,17 @@ export class Diff extends Node<DiffState> {
     const layout = this.layout()
     const width = Math.min(ctx.width, layout.width)
 
+    const original = splitLines(input.original)
+    const modified = splitLines(input.modified)
     const opts: DiffOpts = {
       context: this.state.context ?? 3,
       ctx: { ...ctx, width },
-      modified: input.modified.split("\n"),
-      modifiedHi: highlighted.modified.split("\n"),
-      original: input.original.split("\n"),
-      originalHi: highlighted.original.split("\n"),
+      modified,
+      // Expand display tabs before any cell-based splitting, wrapping, or padding.
+      // Keep the original lines unchanged so whitespace-only edits remain visible.
+      modifiedHi: splitAnsi(expandTabs(highlighted.modified)).slice(0, modified.length),
+      original,
+      originalHi: splitAnsi(expandTabs(highlighted.original)).slice(0, original.length),
     }
 
     this.state.wrap ??= "word"
@@ -119,19 +155,23 @@ export class Diff extends Node<DiffState> {
     const modified = calcLayout(input.modified, { wrap: this.state.wrap })
     const numWidth = Math.max(
       1,
-      countLines(unwrap(this.state.original)),
-      countLines(unwrap(this.state.modified))
+      splitLines(input.original).length,
+      splitLines(input.modified).length
     ).toString().length
+    const markerWidth = [input.original, input.modified].some((s) => s !== "" && !s.endsWith("\n"))
+      ? stringWidth(NO_NEWLINE)
+      : 0
     const padding = numWidth * 2 + 4 + 4
     return {
       minWidth: Math.max(original.minWidth, modified.minWidth) + padding,
-      width: Math.max(original.width, modified.width) + padding,
+      width: Math.max(original.width, modified.width, markerWidth) + padding,
     }
   }
 }
 
 /**
- * Factory for `Diff`.
+ * Factory for `Diff`. Pass either full `modified` content or a single-file
+ * unified `patch`; both render through the same full-file highlighting path.
  *
  * ```ts
  * diff({
@@ -147,18 +187,25 @@ export function diff(state: State<DiffState>): Diff {
 
 // ---------- internals ----------
 
-type DiffRow =
+function splitLines(text: string): DiffLine[] {
+  if (text === "") return []
+  const terminated = text.endsWith("\n")
+  const lines = text.split("\n")
+  if (terminated) lines.pop()
+  return lines.map((line, i) => ({ terminated: i < lines.length - 1 || terminated, text: line }))
+}
+
+type DiffRow = { terminated: boolean } & (
   | { type: "context"; origNum: number; newNum: number; content: string }
   | { type: "remove"; origNum: number; content: string }
   | { type: "add"; newNum: number; content: string }
+)
 
 async function buildDiffRows(opts: DiffOpts): Promise<string[]> {
   const context = opts.context
-  // Async-import keeps cold start snappy — only the diff widget pulls
-  // in the library, and it lands at first render rather than at module
-  // load.
-  const { diffArrays } = await import("diff")
-  const segments = diffArrays(opts.original, opts.modified)
+  const segments = diffArrays(opts.original, opts.modified, {
+    comparator: (a, b) => a.text === b.text && a.terminated === b.terminated,
+  })
   const {
     original: origLines,
     modified: modLines,
@@ -212,18 +259,21 @@ async function buildDiffRows(opts: DiffOpts): Promise<string[]> {
           content: modHi[a.modIdx!] ?? origHi[a.origIdx!] ?? "",
           newNum: a.modIdx! + 1,
           origNum: a.origIdx! + 1,
+          terminated: modLines[a.modIdx!].terminated,
           type: "context",
         })
       } else if (a.kind === "remove") {
         rows.push({
           content: origHi[a.origIdx!] ?? "",
           origNum: a.origIdx! + 1,
+          terminated: origLines[a.origIdx!].terminated,
           type: "remove",
         })
       } else {
         rows.push({
           content: modHi[a.modIdx!] ?? "",
           newNum: a.modIdx! + 1,
+          terminated: modLines[a.modIdx!].terminated,
           type: "add",
         })
       }
@@ -262,7 +312,8 @@ function renderRows(
   for (const r of rows) {
     const origStr = r.type === "add" ? "" : String(r.origNum)
     const newStr = r.type === "remove" ? "" : String(r.newNum)
-    const gutterStyle = s.bg(`${styles[r.type]}+10`)
+
+    const gutterStyle = s[`${styles[r.type]}Num`] ?? ((x: string) => x)
     const gutter = gutterStyle(` ${pad(origStr, numWidth)}  ${pad(newStr, numWidth)} `)
 
     const prefix = r.type === "add" ? " + " : r.type === "remove" ? " - " : "   "
@@ -283,6 +334,10 @@ function renderRows(
       const bodyLine = (i === 0 ? prefix : "   ") + wline + " ".repeat(pw)
       const styledBody = rowStyle?.(bodyLine) ?? bodyLine
       out.push((i === 0 ? gutter : gutterStyle(blankGutter)) + styledBody)
+    }
+    if (!r.terminated) {
+      const marker = wrapAnsi(NO_NEWLINE, Math.max(1, contentWidth), { mode: "word" })
+      for (const line of splitAnsi(marker)) out.push(" ".repeat(gutterWidth) + s.dim(line))
     }
   }
   return out

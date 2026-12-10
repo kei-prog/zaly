@@ -1,23 +1,37 @@
-# @zaly/agent (81)
+# @zaly/agent (120)
 
 ## Classes (2)
 
 - Commands
 - Skills
 
-## Functions (6)
+## Functions (19)
 
 - createAgent
+- createAgentSession
+- estimatePart
+- estimateText
+- extractBashUsage
+- extractConversation
+- extractFileUsage
+- formatBashUsage
+- formatFileUsage
+- formatTokenStats
 - isUuidv7
 - isUuidv7Like
+- messageTail
 - promptCollection
+- tokenStats
 - toolCollection
+- truncateText
 - uuidv7
+- validatePermissionPaths
 
-## Constants (3)
+## Constants (4)
 
-- handlerRegistry
+- CHARS_PER_TOKEN
 - promptRegistry
+- searchRegistry
 - toolRegistry
 
 ## Types Classes (8)
@@ -38,7 +52,11 @@
 - taskCompletionMessage
 - taskInfoPart
 
-## Types (58)
+## Types Constants (1)
+
+- SEARCH_FRESHNESS
+
+## Types (82)
 
 - AgentContextEvents
 - AgentEvents
@@ -48,11 +66,10 @@
 - AgentStop
 - AgentStopKind
 - AnyPrompt
-- AnyScope
 - AnyTool
 - BashTool
+- BashUsage
 - BuiltinPrompt
-- BuiltinScope
 - BuiltinTool
 - CheckResult
 - Command
@@ -61,25 +78,41 @@
 - DoneTaskInfo
 - EditTool
 - EditToolMeta
+- FetchTool
+- FetchToolMeta
+- FileAccess
+- FileMeta
+- FilePolicy
+- FileTool
+- FileUsage
 - FindTool
 - FindToolMeta
 - GrepTool
 - GrepToolMeta
-- PermissionContext
-- PermissionHandler
+- MessageTokenContext
+- PathRules
 - PermissionOptions
 - PermissionPreset
 - PermissionPresetName
 - PermissionRequest
-- PermissionScope
-- PermissionScopes
 - Prompt
 - PromptCtx
 - PromptLoader
 - ReadTool
 - ReadToolMeta
-- Rule
+- RequestPermissionTool
+- ResourceAccess
+- Search
+- SearchOptions
+- SearchPolicy
+- SearchProvider
+- SearchRequest
+- SearchSource
+- SearchTool
+- SearchToolMeta
 - SendMode
+- SessionSearchTool
+- ShellPolicy
 - SkillEntry
 - SkillMeta
 - SkillTool
@@ -89,12 +122,21 @@
 - StopOptions
 - Suggestion
 - TaskInfo
+- TaskListTool
+- TaskListToolMeta
 - TaskMeta
+- TaskPollTool
 - TaskStatus
+- TaskStopTool
 - TasksEvents
+- TokenContext
+- TokenCount
+- TokenStats
 - ToolInit
 - ToolLoader
+- ToolPermissions
+- ToolStat
+- ToolStatOptions
 - TurnResult
-- Verdict
 - WriteTool
 - WriteToolMeta

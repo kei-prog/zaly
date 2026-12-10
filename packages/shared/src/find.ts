@@ -10,6 +10,7 @@ export type FindOptions = {
   backend?: "fd" | "rg" | "glob"
   cwd?: string
   depth?: number
+  /** Exclusion patterns, without a leading `!`. In ripgrep these override search globs. */
   exclude?: string[]
   follow?: boolean
   hidden?: boolean
@@ -26,7 +27,7 @@ const defaults: FindOptions = {
   depth: Infinity,
   exclude: [],
   follow: false,
-  hidden: false,
+  hidden: true,
   ignore: true,
   limit: undefined,
   paths: [],
@@ -77,9 +78,13 @@ const backends: Record<NonNullable<FindOptions["backend"]>, Finder> = {
     const cwd = normPath(opts.cwd)
     const paths = (opts.paths ?? []).map((p) => normPath(cwd, p))
     const exclude = [...defaultExcludes(opts.paths ?? []), ...(opts.exclude ?? [])]
+    const errors: string[] = []
     const globOpts: Partial<GlobOptions> = {
       ...opts,
       exclude,
+      onError: (path, error) => {
+        errors.push(`${path}: ${error.message}`)
+      },
       type: opts.type === "any" ? undefined : opts.type,
     }
     let count = 0
@@ -88,11 +93,21 @@ const backends: Record<NonNullable<FindOptions["backend"]>, Finder> = {
       if (opts.signal?.aborted) return
       const rel = relative(cwd, path)
       // oxlint-disable-next-line no-await-in-loop
-      for await (const p of glob(opts.pattern, { ...globOpts, cwd: path })) {
-        yield p.map((f) => (rel ? `${rel}/${f}` : f))
-        count += p.length
-        if (opts.limit && count >= opts.limit) return
+      for await (const p of glob(normalizeGlobs(opts.pattern), { ...globOpts, cwd: path })) {
+        const batch = opts.limit ? p.slice(0, opts.limit - count) : p
+        yield batch.map((f) => (rel ? `${rel}/${f}` : f))
+        count += batch.length
+        if (opts.limit && count >= opts.limit) break
       }
+      if (opts.limit && count >= opts.limit) break
+    }
+    if (errors.length) {
+      const stderr = errors.join("\n")
+      throw new FindError({
+        code: "FIND_FAILED",
+        data: { stderr },
+        message: `glob search incomplete: ${stderr.slice(0, 500)}`,
+      })
     }
   },
   async *rg(opts: FindOptions) {
@@ -134,7 +149,7 @@ async function* spawnFind(cmd: string, args: string[], opts: FindOptions): Async
   const cwd = normPath(opts.cwd)
   const stdout = new TextStream()
   const stderr = new TextStream()
-  const proc = new Spawn(cmd, args, {
+  const proc = new Spawn(normPath(which(cmd) ?? cmd), args, {
     cwd,
     signal: opts.signal,
     stderr,
@@ -153,9 +168,11 @@ async function* spawnFind(cmd: string, args: string[], opts: FindOptions): Async
         break
       }
 
-      yield batch
+      const paths = opts.limit ? batch.slice(0, opts.limit - count) : batch
+      count += paths.length
+      yield cmd === "rg" ? paths.map((path) => path.replace(/^\.\//, "")) : paths
 
-      if (opts.limit && ++count >= opts.limit) {
+      if (opts.limit && count >= opts.limit) {
         stoppedEarly = true
         proc.abort()
         break
@@ -166,11 +183,13 @@ async function* spawnFind(cmd: string, args: string[], opts: FindOptions): Async
       throw new FindError({ cause: error, code: "FIND_FAILED", message: String(error) })
     })
 
-    if (!stoppedEarly && result.code !== 0) {
+    const diagnostic = result.stderr.trim()
+    const failed = !stoppedEarly && result.code !== 0 && !(cmd === "rg" && result.code === 1)
+    if (failed || diagnostic) {
       throw new FindError({
         code: "FIND_FAILED",
-        data: { code: result.code, stderr: result.stderr },
-        message: `${cmd} failed (${result.code}): ${result.stderr.slice(0, 500)}`,
+        data: { code: result.code, stderr: diagnostic },
+        message: `${cmd} search incomplete: ${diagnostic.slice(0, 500) || `exited with code ${result.code}`}`,
       })
     }
   } finally {
@@ -191,31 +210,51 @@ function fdArgs(opts: FindOptions): string[] {
   if (!opts.ignore) ret.push("--no-ignore")
   if (opts.follow) ret.push("--follow")
   for (const e of [...defaultExcludes(paths), ...(opts.exclude ?? [])]) ret.push("--exclude", e)
-  ret.push("--glob", fdGlob(globs), ...paths)
+  if (globs.length > 0) {
+    const roots = paths.length > 0 ? paths : ["."]
+    const fullGlobs = roots.flatMap((root) => {
+      const prefix = escapeGlob(normPath(opts.cwd, root)).replace(/\/$/, "")
+      return globs.map((glob) => `${prefix}/${glob}`)
+    })
+    ret.push("--full-path", "--glob", fdGlob(fullGlobs))
+  } else ret.push("--glob", "*")
+  ret.push("--", ...paths)
   return ret
 }
 
 function rgFilesArgs(opts: FindOptions): string[] {
   const globs = normalizeGlobs(opts.pattern)
-  const ret = ["--files", "--no-messages", "--color", "never"]
+  const ret = ["--no-config", "--files", "--color", "never"]
   if (opts.hidden) ret.push("--hidden")
   if (!opts.ignore) ret.push("--no-ignore")
   if (opts.follow) ret.push("--follow")
   const paths = opts.paths ?? []
-  for (const e of [...defaultExcludes(paths), ...(opts.exclude ?? [])]) ret.push("--glob", `!${e}`)
-  for (const glob of globs) ret.push("--glob", glob)
-  ret.push(...paths)
+  const globFlag = process.platform === "win32" ? "--iglob" : "--glob"
+  for (const root of paths.length > 0 ? paths : ["."]) {
+    const prefix = escapeGlob(relative(normPath(opts.cwd), normPath(opts.cwd, root)))
+    for (const glob of globs) ret.push(globFlag, prefix ? `${prefix}/${glob}` : glob)
+  }
+  for (const exclude of [...defaultExcludes(paths), ...(opts.exclude ?? [])]) {
+    ret.push(globFlag, `!${exclude}`)
+  }
+  ret.push("--", ...paths)
   return ret
 }
 
 function normalizeGlobs(glob: string | string[] | undefined): string[] {
-  const values = Array.isArray(glob) ? glob : [glob]
-  return values
+  const values = (Array.isArray(glob) ? glob : [glob])
     .map((value) => value?.trim())
-    .filter(
-      (value): value is string => !!value && value !== "." && value !== "*" && value !== "**/*"
-    )
-    .map((value) => (hasGlob(value) ? value : `*${value}*`))
+    .filter((value): value is string => !!value)
+  if (values.some((value) => value === "." || value === "*" || value === "**/*")) return []
+  return values.map((value) => {
+    const pattern = hasGlob(value) ? value : `*${value}*`
+    return pattern.includes("/") ? pattern : `**/${pattern}`
+  })
+}
+
+// Search roots are literal paths, even when their names contain glob characters.
+function escapeGlob(path: string): string {
+  return path.replaceAll(/[\\*?[\]{},]/g, String.raw`\$&`)
 }
 
 function fdGlob(globs: string[]): string {

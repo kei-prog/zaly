@@ -7,6 +7,15 @@
 import { Emitter } from '@zaly/shared';
 import { Message } from '@zaly/ai';
 import { ReasoningEffort } from '@zaly/ai';
+import { Stats } from 'node:fs';
+
+// @public (undocumented)
+export const BUILTIN_STATE: {
+    readonly settings: "session-settings";
+};
+
+// @public
+export type CustomEntry = Pick<SessionNode<"custom">, "kind" | "data">;
 
 // @public (undocumented)
 export class JsonlReader<T> {
@@ -14,7 +23,7 @@ export class JsonlReader<T> {
     // (undocumented)
     close(): Promise<void>;
     // (undocumented)
-    next(): Promise<T | undefined>;
+    next(): Promise<T[] | undefined>;
     // (undocumented)
     readonly path: string;
 }
@@ -22,8 +31,6 @@ export class JsonlReader<T> {
 // @public
 export class JsonlStore implements SessionStore {
     constructor(path: string);
-    // (undocumented)
-    all(): AsyncIterable<SessionNode>;
     // (undocumented)
     close(): Promise<void>;
     // (undocumented)
@@ -33,6 +40,7 @@ export class JsonlStore implements SessionStore {
     readonly path: string;
     // (undocumented)
     get root(): SessionNode | undefined;
+    scan(): AsyncIterable<readonly SessionNode[]>;
     // (undocumented)
     write(node: SessionNode): Promise<void>;
 }
@@ -43,21 +51,27 @@ export function listSessions(opts?: SessionListOpts): Promise<SessionInfo[]>;
 // @public (undocumented)
 export function loadSession(opts?: Partial<SessionInfo>): Promise<Session>;
 
+// @public (undocumented)
+export type MaskCheckpoint = {
+    messageId: string;
+    threshold: number;
+};
+
 // @public
 export class MemoryStore implements SessionStore {
     constructor(nodes?: Iterable<SessionNode>);
-    // (undocumented)
-    all(): Iterable<SessionNode>;
     // (undocumented)
     get(id: string): Promise<SessionNode | undefined>;
     // (undocumented)
     get root(): SessionNode | undefined;
     // (undocumented)
+    scan(): AsyncIterable<readonly SessionNode[]>;
+    // (undocumented)
     write(node: SessionNode): Promise<void>;
 }
 
 // @public (undocumented)
-export type PartialNode = DistributiveOmit<SessionNode, "parentUuid" | "uuid" | "ts">;
+export type PartialNode = DistributiveOmit<SessionNode, "parentUuid" | "uuid" | "ts" | "v">;
 
 // @public (undocumented)
 export function resumeSession(filter: string | SessionFilter): Promise<Session | undefined>;
@@ -66,18 +80,30 @@ export function resumeSession(filter: string | SessionFilter): Promise<Session |
 export class Session<T extends SessionStore = SessionStore> extends Emitter<SessionEvents> {
     protected constructor(opts: SessionInit<T>);
     add(message: Message): Promise<string>;
+    addCustom(entry: CustomEntry): Promise<string>;
+    // (undocumented)
+    addMaskCheckpoint(opts: MaskCheckpoint): Promise<string>;
+    branch(limit?: number): Promise<readonly Message[]>;
+    // (undocumented)
+    checkout(uuid: string): Promise<void>;
     close(): Promise<void>;
     compact(opts: {
         trigger?: "manual" | "auto";
         preTokens?: number;
         durationMs?: number;
-        tail: number;
+        signal?: AbortSignal;
+        to?: string;
+        from?: string;
+        tail?: number;
         summary: Message<"system">;
     }): Promise<string>;
     // (undocumented)
     get dir(): string;
+    fork(target: Session, opts?: {
+        head?: string;
+    }): Promise<void>;
+    getState(kind: string): Record<string, unknown> | undefined;
     get head(): string | undefined;
-    history(limit?: number): Promise<readonly Message[]>;
     // (undocumented)
     get id(): string;
     static lastMessage(opts?: SessionOptions): Promise<Message<"user"> | undefined>;
@@ -90,22 +116,35 @@ export class Session<T extends SessionStore = SessionStore> extends Emitter<Sess
     }): Promise<Session<JsonlStore>>;
     // (undocumented)
     static load(opts?: SessionOptions & {}): Promise<Session<MemoryStore>>;
+    // (undocumented)
+    get maskCheckpoint(): MaskCheckpoint | undefined;
     get messages(): readonly Message[];
     node(id?: string | Message): Promise<(SessionNodeView & {
         type: "message";
     }) | undefined>;
-    nodes(): Iterable<SessionNode> | AsyncIterable<SessionNode>;
+    nodes(opts?: {
+        scope?: "active" | "branch" | "full";
+        head?: string;
+        filter?: (node: SessionNode) => boolean;
+        limit?: number;
+    }): Promise<SessionNode[]>;
     // (undocumented)
     get path(): string | undefined;
     // (undocumented)
     get root(): SessionNode | undefined;
+    setState(kind: string, data: Record<string, unknown>): Promise<string>;
     get settings(): SessionSettings;
     start(settings?: SessionUpdate): Promise<string | undefined>;
+    // (undocumented)
+    get started(): boolean;
     // (undocumented)
     update(settings: SessionUpdate, opts?: {
         force?: boolean;
     }): Promise<string>;
 }
+
+// @public (undocumented)
+export type SessionAction = "new" | "resume" | "checkout";
 
 // @public
 export type SessionEvents = {
@@ -131,24 +170,27 @@ export type SessionEvents = {
         effort: ReasoningEffort;
         prev?: ReasoningEffort;
     };
-    "session-start": {};
-    "session-resume": {};
+    start: {
+        action: SessionAction;
+    };
+    close: {};
 };
 
 // @public (undocumented)
 export type SessionFilter = {
-    id?: string; /** sessions with this workspace */
-    workspace?: string; /** glob pattern matching any workspace sessions */
+    id?: string;
+    workspace?: string;
     pattern?: string;
 };
 
 // @public (undocumented)
 export type SessionInfo = {
-    id: string; /** Absolute path to the session file. Typically within `zalyPaths.sessions`. */
-    path: string; /** Data directory used for session artifacts */
-    dir: string; /** The session's workspace containing its .zaly/ resources */
-    workspace: string; /** Populated when listing with `sort: true` */
+    id: string;
+    path: string;
+    dir: string;
+    workspace: string;
     mtime?: number;
+    stat?: Stats;
 };
 
 // @public (undocumented)
@@ -186,12 +228,11 @@ export type SessionOptions<T extends SessionStore = SessionStore> = {
     store?: T;
     path?: string;
     dir?: string;
-    defaults?: Omit<SessionSettings, "version">;
+    defaults?: SessionSettings;
 };
 
 // @public (undocumented)
 export type SessionSettings = {
-    version?: number;
     sessionId?: string;
     cwd?: string;
     workspace?: string;
@@ -201,21 +242,23 @@ export type SessionSettings = {
 
 // @public
 export interface SessionStore {
-    all?(): Iterable<SessionNode> | AsyncIterable<SessionNode>;
-    close?(): Promise<void>;
-    get(id: string): Promise<SessionNode | undefined>;
+    close?: () => Promise<void>;
+    get: (id: string) => Promise<SessionNode | undefined>;
     readonly root: SessionNode | undefined;
-    write(node: SessionNode): Promise<void>;
+    scan: () => AsyncIterable<readonly SessionNode[]>;
+    write: (node: SessionNode) => Promise<void>;
 }
 
 // @public (undocumented)
-export type SessionUpdate = Omit<SessionSettings, "version" | "sessionId">;
+export type SessionUpdate = Omit<SessionSettings, "sessionId">;
 
 // @public (undocumented)
 export type SessionView = {
     messages: Message[];
     nodes: Map<string, SessionNodeView>;
+    state: Map<string, SessionNode<"state">>;
     compact?: SessionNode<"compact">;
+    maskCheckpoint?: MaskCheckpoint;
 };
 
 // (No @packageDocumentation comment for this package)

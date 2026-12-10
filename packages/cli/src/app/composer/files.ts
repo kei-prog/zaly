@@ -1,5 +1,4 @@
 import type { ReadTool } from "@zaly/agent"
-import type { Message } from "@zaly/ai"
 import type { Node } from "@zaly/tui"
 import type {
   ComposerFormatCtx,
@@ -65,8 +64,10 @@ export class FilesComposer implements ComposerPlugin {
       ctx.message.meta.fileRefs = [...refs.values()]
     }
 
-    const messages: Message[] = []
+    // In ACP mode, let the external agent read referenced files with its own tools.
+    if (!ctx.agent) return
 
+    const agent = ctx.agent
     await Promise.all(
       [...refs.values()].map(async (ref) => {
         const { path, from, to } = ref
@@ -86,16 +87,15 @@ export class FilesComposer implements ComposerPlugin {
           }
         }
 
-        const toolUse = await ctx.agent.useTool<ReadTool>(
+        const toolUse = await agent.useTool<ReadTool>(
           "read",
           { limit, offset, path },
           "File references from the previous user message were read automatically",
-          { hidden: true }
+          { visible: false }
         )
-        messages.push(...toolUse.messages)
+        ctx.extra.push(...toolUse.messages)
       })
     )
-    ctx.agent.send(messages, { run: false })
   }
 
   async render(ctx: ComposerRenderCtx): Promise<Node[]> {
@@ -104,12 +104,12 @@ export class FilesComposer implements ComposerPlugin {
     if (refs.length === 0) return []
 
     const { text } = await import("@zaly/tui/widgets/text")
-    const { hyperlink } = await import("@zaly/tui/ansi")
+    const { fileUrl, hyperlink } = await import("@zaly/tui/ansi")
     const children: Node[] = []
 
     for (let i = 0; i < refs.length; i++) {
       const ref = refs[i]
-      const link = hyperlink(ref.path, ref.ref)
+      const link = hyperlink(fileUrl(ref.path, ctx.cwd), ref.ref)
       const prefix = i === refs.length - 1 ? "└╴" : "├╴"
       children.push(
         text(

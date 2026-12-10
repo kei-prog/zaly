@@ -1,9 +1,85 @@
-import type { Message, Tool } from "../../src/types.ts"
+import type { Message, ReasoningOption, Tool } from "../../src/types.ts"
 
+import { Type } from "typebox"
 import { describe, expect, test } from "vitest"
 import { collect } from "../../src/provider.ts"
 import { createAnthropic } from "../../src/providers/anthropic.ts"
+import { defineTool, runTool } from "../../src/tools.ts"
 import { recordFetch, sseResponse, streamReq } from "../helpers/sse.ts"
+
+test("Anthropic omits temperature when thinking is enabled", async () => {
+  const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
+  const provider = createAnthropic({ apiKey: "test", fetch })
+  await drain(
+    provider.stream(
+      streamReq({ model: "claude-sonnet-4-5", reasoning: "medium", temperature: 0.3, messages: [] })
+    )
+  )
+  expect(recorded[0].body).toHaveProperty("thinking")
+  expect(recorded[0].body).not.toHaveProperty("temperature")
+})
+
+test("Anthropic preserves redacted and separate signed thinking blocks across a tool round", async () => {
+  const blocks = [
+    { type: "thinking", thinking: "first", signature: "sig-1" },
+    { type: "redacted_thinking", data: "opaque-secret" },
+    { type: "thinking", thinking: "second", signature: "sig-2" },
+  ]
+  const events = blocks.flatMap((block, index) => [
+    contentBlockStart(index, block),
+    ...(block.type === "thinking"
+      ? [
+          {
+            type: "content_block_delta",
+            index,
+            delta: { type: "signature_delta", signature: block.signature },
+          },
+        ]
+      : []),
+    { type: "content_block_stop", index },
+  ])
+  const toolUse = { type: "tool_use", id: "call-1", name: "read", input: {} }
+  const { fetch, recorded } = recordFetch(
+    sseResponse([
+      ...events,
+      contentBlockStart(3, toolUse),
+      { type: "content_block_stop", index: 3 },
+      { type: "message_stop" },
+    ])
+  )
+  const provider = createAnthropic({ apiKey: "test", fetch })
+  const result = await collect(
+    provider.stream(streamReq({ model: "claude-sonnet-4-5", messages: [] }))
+  )
+  expect(JSON.stringify(result.message.content)).toContain('"redacted":"opaque-secret"')
+  expect(JSON.stringify(result.message.content)).not.toContain('"text":"opaque-secret"')
+  await drain(
+    provider.stream(
+      streamReq({
+        model: "claude-sonnet-4-5",
+        messages: [
+          result.message,
+          {
+            role: "tool",
+            content: [{ type: "tool-result", id: "call-1", name: "read", content: "done" }],
+          },
+        ],
+      })
+    )
+  )
+  const body = recorded[1].body as { messages: { role: string; content: unknown[] }[] }
+  expect(body.messages[0].role).toBe("assistant")
+  expect(body.messages[0].content.slice(0, 3)).toEqual(blocks)
+  expect(body.messages[0].content[3]).toMatchObject({
+    type: "tool_use",
+    id: "call-1",
+    name: "read",
+  })
+  expect(body.messages[1]).toMatchObject({
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: "call-1" }],
+  })
+})
 
 // ── Request translation ──────────────────────────────────────────────────
 
@@ -494,12 +570,28 @@ describe("anthropic: request translation", () => {
           messages: [
             { content: "x", role: "user" },
             {
-              content: [{ params: {}, id: "c1", name: "get_weather", type: "tool-call" }],
+              content: [
+                {
+                  params: {},
+                  id: "c1",
+                  name: "get_weather",
+                  taskId: "host-task",
+                  type: "tool-call",
+                },
+              ],
               role: "assistant",
             },
             {
               content: [
-                { content: '{"temp":18}', id: "c1", name: "get_weather", type: "tool-result" },
+                {
+                  content: '{"temp":18}',
+                  id: "c1",
+                  meta: { secret: "not-model-content" },
+                  name: "get_weather",
+                  result: { temp: 18 },
+                  taskId: "host-task",
+                  type: "tool-result",
+                },
               ],
               role: "tool",
             },
@@ -508,6 +600,7 @@ describe("anthropic: request translation", () => {
         })
       )
     )
+    expect(JSON.stringify(recorded[0].body)).not.toContain("host-task")
     expect((recorded[0].body as { messages: unknown[] }).messages[2]).toEqual({
       content: [{ content: '{"temp":18}', tool_use_id: "c1", type: "tool_result" }],
       role: "user",
@@ -551,6 +644,41 @@ describe("anthropic: request translation", () => {
         { content: "2", tool_use_id: "c2", type: "tool_result" },
       ],
       role: "user",
+    })
+  })
+
+  test("plain string tool results are sanitized and truncated without changing wire shape", async () => {
+    const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
+    const provider = createAnthropic({ apiKey: "test", fetch })
+    await drain(
+      provider.stream(
+        streamReq({
+          messages: [
+            { content: "x", role: "user" },
+            {
+              content: [{ params: {}, id: "c1", name: "t", type: "tool-call" }],
+              role: "assistant",
+            },
+            {
+              content: [
+                {
+                  content: `\x1b[31m${"x".repeat(60_001)}\x1b[0m`,
+                  id: "c1",
+                  name: "t",
+                  type: "tool-result",
+                },
+              ],
+              role: "tool",
+            },
+          ],
+          model: "m",
+        })
+      )
+    )
+    const { messages } = recorded[0].body as { messages: { content: unknown[] }[] }
+    expect(messages[2].content[0]).toMatchObject({
+      content: "x".repeat(60_000),
+      type: "tool_result",
     })
   })
 
@@ -621,7 +749,6 @@ describe("anthropic: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(
@@ -652,7 +779,6 @@ describe("anthropic: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     await drain(
@@ -692,7 +818,6 @@ describe("anthropic: request translation", () => {
       validator: {
         cleanParams: async (x: unknown) => x,
         validateParams: async (x: unknown) => x,
-        validateResult: async (x: unknown) => x,
       },
     }
     for (const c of cases) {
@@ -712,7 +837,7 @@ describe("anthropic: request translation", () => {
     }
   })
 
-  test("reasoning.effort maps to thinking budget_tokens for legacy models", async () => {
+  test("reasoning maps to thinking budget_tokens for legacy models", async () => {
     const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
     const provider = createAnthropic({ apiKey: "test", fetch })
     await drain(
@@ -721,7 +846,7 @@ describe("anthropic: request translation", () => {
           maxTokens: 100_000,
           messages: [{ content: "x", role: "user" }],
           model: "claude-sonnet-4-5",
-          reasoning: { effort: "high" },
+          reasoning: "high",
         })
       )
     )
@@ -739,7 +864,7 @@ describe("anthropic: request translation", () => {
         streamReq({
           messages: [{ content: "x", role: "user" }],
           model: "claude-sonnet-4-6",
-          reasoning: { effort: "medium" },
+          reasoning: "medium",
         })
       )
     )
@@ -748,7 +873,7 @@ describe("anthropic: request translation", () => {
     expect(body.output_config).toEqual({ effort: "medium" })
   })
 
-  test("Claude adaptive thinking defaults to high effort", async () => {
+  test("unset reasoning leaves provider thinking and effort defaults untouched", async () => {
     const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
     const provider = createAnthropic({ apiKey: "test", fetch })
     await drain(
@@ -760,76 +885,111 @@ describe("anthropic: request translation", () => {
       )
     )
     const body = recorded[0].body as { output_config: unknown; thinking: unknown }
-    expect(body.thinking).toEqual({ type: "adaptive" })
-    expect(body.output_config).toEqual({ effort: "high" })
+    expect(body.thinking).toBeUndefined()
+    expect(body.output_config).toBeUndefined()
   })
 
-  test("Claude adaptive thinking clamps unavailable effort levels", async () => {
+  test("adaptive efforts come from catalog values, including unknown future model names", async () => {
     const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
     const provider = createAnthropic({ apiKey: "test", fetch })
-    for (const model of ["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-6"]) {
+    const options: ReasoningOption[][] = [
+      [{ type: "effort", values: ["low", "medium", "high", "xhigh", "max"] }],
+      [{ type: "effort", values: ["low", "medium", "high"] }],
+      [{ type: "effort", values: ["low", "medium"] }],
+    ]
+    for (const reasoning_options of options) {
       await drain(
         provider.stream(
           streamReq({
             messages: [{ content: "x", role: "user" }],
-            model,
-            reasoning: { effort: "max" },
+            model: "claude-future-model",
+            reasoning: "max",
+            modelSpec: { reasoning_options },
           })
         )
       )
     }
-    expect((recorded[0].body as { output_config: { effort: string } }).output_config.effort).toBe(
-      "max"
-    )
-    expect((recorded[1].body as { output_config: { effort: string } }).output_config.effort).toBe(
-      "max"
-    )
-    expect((recorded[2].body as { output_config: { effort: string } }).output_config.effort).toBe(
-      "high"
-    )
+    expect(recorded.map(({ body }) => (body as { thinking: unknown }).thinking)).toEqual([
+      { type: "adaptive" },
+      { type: "adaptive" },
+      { type: "adaptive" },
+    ])
+    expect(recorded.map(({ body }) => (body as { output_config: unknown }).output_config)).toEqual([
+      { effort: "max" },
+      { effort: "high" },
+      { effort: "medium" },
+    ])
   })
 
-  test("reasoning.budget overrides effort-derived bucket", async () => {
+  test("off disables thinking only when catalog controls allow it", async () => {
+    const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
+    const provider = createAnthropic({ apiKey: "test", fetch })
+    const options: ReasoningOption[][] = [
+      [{ type: "toggle" }, { type: "effort", values: ["low", "medium", "high", "max"] }],
+      [{ type: "effort", values: ["none", "low", "medium"] }],
+      [{ type: "budget_tokens", min: 1024 }],
+      [{ type: "effort", values: ["low", "medium", "high", "max"] }],
+    ]
+    for (const reasoning_options of options) {
+      await drain(
+        provider.stream(
+          streamReq({
+            messages: [{ content: "x", role: "user" }],
+            model: "claude-future-model",
+            reasoning: "off",
+            modelSpec: { reasoning_options },
+          })
+        )
+      )
+    }
+    expect(recorded.map(({ body }) => (body as { thinking: unknown }).thinking)).toEqual([
+      { type: "disabled" },
+      { type: "disabled" },
+      { type: "disabled" },
+      { type: "adaptive" },
+    ])
+    expect((recorded[3].body as { output_config: unknown }).output_config).toEqual({
+      effort: "low",
+    })
+  })
+
+  test("legacy models honor advertised thinking budget bounds", async () => {
     const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
     const provider = createAnthropic({ apiKey: "test", fetch })
     await drain(
       provider.stream(
         streamReq({
-          maxTokens: 100_000,
           messages: [{ content: "x", role: "user" }],
-          model: "m",
-          reasoning: { budget: 2048, effort: "low" },
+          model: "claude-sonnet-4-5",
+          reasoning: "high",
+          maxTokens: 10_000,
+          modelSpec: { reasoning_options: [{ type: "budget_tokens", min: 1024, max: 2000 }] },
         })
       )
     )
-    expect(
-      (recorded[0].body as { thinking: { budget_tokens: number } }).thinking.budget_tokens
-    ).toBe(2048)
+    expect((recorded[0].body as { thinking: unknown }).thinking).toEqual({
+      type: "enabled",
+      budget_tokens: 2000,
+    })
   })
 
-  test("reasoning.effort: 'off' omits thinking except for Mythos", async () => {
+  test("insufficient output capacity never sends an invalid legacy thinking budget", async () => {
     const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
     const provider = createAnthropic({ apiKey: "test", fetch })
-    await drain(
-      provider.stream(
-        streamReq({
-          messages: [{ content: "x", role: "user" }],
-          model: "claude-opus-4-8",
-          reasoning: { effort: "off" },
-        })
+    await expect(
+      drain(
+        provider.stream(
+          streamReq({
+            messages: [{ content: "x", role: "user" }],
+            model: "claude-sonnet-4-5",
+            reasoning: "high",
+            maxTokens: 512,
+            modelSpec: { reasoning_options: [{ type: "budget_tokens", min: 1024 }] },
+          })
+        )
       )
-    )
-    await drain(
-      provider.stream(
-        streamReq({
-          messages: [{ content: "x", role: "user" }],
-          model: "claude-mythos-preview",
-          reasoning: { effort: "off" },
-        })
-      )
-    )
-    expect((recorded[0].body as { thinking?: unknown }).thinking).toBeUndefined()
-    expect((recorded[1].body as { thinking?: unknown }).thinking).toEqual({ type: "disabled" })
+    ).rejects.toThrow(/too small/)
+    expect(recorded).toHaveLength(0)
   })
 
   test("auth + version + custom headers are merged", async () => {
@@ -937,6 +1097,26 @@ describe("anthropic: stream parsing", () => {
       type: "tool-call",
     })
     expect(events.find((e) => e.type === "finish")).toMatchObject({ finishReason: "tool-calls" })
+  })
+
+  test("runs a tool with no argument deltas", async () => {
+    const tool = defineTool({ call: () => "done", name: "noop", params: Type.Object({}) })
+    const { fetch } = recordFetch(
+      sseResponse([
+        messageStart({ input_tokens: 5, output_tokens: 0 }),
+        contentBlockStart(0, { id: "tu_1", input: {}, name: tool.name, type: "tool_use" }),
+        contentBlockStop(0),
+        messageDelta("tool_use", { output_tokens: 8 }),
+        messageStop(),
+      ])
+    )
+    const provider = createAnthropic({ apiKey: "test", fetch })
+    const events = await drain(
+      provider.stream(streamReq({ messages: [{ content: "q", role: "user" }], model: "m" }))
+    )
+    const call = events.find((event) => event.type === "tool-call")
+    expect(call?.params).toBe("")
+    await expect(runTool(tool, call?.params, {})).resolves.toMatchObject({ isError: false })
   })
 
   test("thinking + signature deltas surface as reasoning events", async () => {

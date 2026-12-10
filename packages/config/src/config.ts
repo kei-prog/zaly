@@ -1,80 +1,65 @@
 import type { ModelsJson } from "@zaly/ai"
 import type { Logger } from "@zaly/shared/logger"
-import type { EnvPaths, ProjectPaths } from "@zaly/shared/paths"
+import type { ProjectPaths } from "@zaly/shared/paths"
 import type { ResourceType } from "./resource/resource.ts"
-import type { Config, ConfigScope, ResolvedConfig, State } from "./types.ts"
+import type { Config, ResolvedConfig, State } from "./types.ts"
 
-import { normPath } from "@zaly/shared"
-import { JsonFile, loadJsonFile } from "@zaly/shared/json"
+import { validatePermissionPaths } from "@zaly/agent"
+import { Emitter, normPath } from "@zaly/shared"
+import { JsonFile } from "@zaly/shared/json"
 import { zalyPaths } from "@zaly/shared/paths"
+import { dirname } from "pathe"
 import { defaultSettings } from "./defaults.ts"
+import { ConfigFile } from "./file.ts"
 import { ResourceManager } from "./resource/manager.ts"
-import { settingsReviver } from "./reviver.ts"
 import { merge } from "./utils.ts"
 
-export class ConfigFile<T extends ConfigScope = ConfigScope> extends JsonFile<Config, Config> {
-  #scope: T
-  #paths: EnvPaths
-
-  protected constructor(paths: EnvPaths, scope: T, logger: Logger) {
-    super(normPath(paths.config, "config.json"), {
-      default: {},
-      logger: logger.child(`config:${scope}`),
-      reviver: settingsReviver,
-      validate: (data) =>
-        import("./schemas/gen/config.ts").then(({ validateConfig }) => validateConfig(data)),
-    })
-    this.#paths = paths
-    this.#scope = scope
-  }
-
-  static async load<T extends ConfigScope>(
-    paths: EnvPaths,
-    scope: T,
-    logger: Logger
-  ): Promise<ConfigFile<T>> {
-    const file = new ConfigFile<T>(paths, scope, logger)
-    return await file.refresh()
-  }
-
-  get paths(): EnvPaths {
-    return this.#paths
-  }
-
-  get scope(): T {
-    return this.#scope
-  }
-
-  override async update(patch: Config | ((prev?: Config) => Config)): Promise<this> {
-    return super.update(typeof patch === "function" ? patch : (prev) => merge({}, patch, prev))
-  }
-}
+type ConfigPatch = Config | ((prev?: Config) => Config)
 
 export type ConfigManagerOpts = {
   cwd?: string
-  workspace?: string
   disabled?: ResourceType[]
   /** Settings to override coming from CLI flags. */
   settings?: Config
   logger: Logger
 }
 
-export class ConfigManager {
+export type ConfigEvents = {
+  refresh: { config: ResolvedConfig }
+  update: { patch: ConfigPatch; scope: "user" | "project" }
+}
+
+export class ConfigManager extends Emitter<ConfigEvents> {
   #opts: ConfigManagerOpts
   #cwd: string
   #config?: ResolvedConfig
-  #user!: ConfigFile<"user">
-  #project!: ConfigFile<"project">
-  #workspace?: ConfigFile<"workspace">
+  #user: ConfigFile<"user">
+  #project: ConfigFile<"project">
   #paths: ProjectPaths
   #resources?: ResourceManager
-  #state!: JsonFile<State, State>
-  #models!: JsonFile<ModelsJson, ModelsJson>
+  #state: JsonFile<State, State>
+  #models: JsonFile<ModelsJson, ModelsJson>
+  #loaded = false
 
   constructor(opts: ConfigManagerOpts) {
+    super()
     this.#opts = opts
     this.#cwd = normPath(opts.cwd)
     this.#paths = zalyPaths.project(this.#cwd)
+    this.#state = new JsonFile(zalyPaths.state, {
+      default: {},
+      logger: this.#opts.logger.child("state"),
+      validate: (data) =>
+        import("./schemas/state.ts").then(({ validateState }) => validateState(data)),
+    })
+    this.#models = new JsonFile(zalyPaths.models, {
+      default: {} as ModelsJson,
+      logger: this.#opts.logger.child("models"),
+      validate: (data) =>
+        import("./schemas/models.ts").then(({ validateModels }) => validateModels(data)),
+    })
+    this.#user = new ConfigFile(zalyPaths.env, "user", this.#opts.logger)
+    this.#project = new ConfigFile(this.#paths.env, "project", this.#opts.logger, this.#user)
   }
 
   static async load(opts: ConfigManagerOpts): Promise<ConfigManager> {
@@ -83,13 +68,40 @@ export class ConfigManager {
   }
 
   get config(): ResolvedConfig {
-    return (this.#config ??= merge(
+    if (this.#config) return this.#config
+    const config: ResolvedConfig = merge(
       {},
       this.#opts.settings,
       this.#project.$,
       this.#user.$,
       defaultSettings
-    ))
+    )
+    const projectBase = dirname(this.#project.dir)
+    const layers = [
+      this.#opts.settings?.permissions,
+      this.#project.$.permissions,
+      this.#user.$.permissions,
+    ]
+    validatePermissionPaths(this.#opts.settings?.permissions)
+    const permissions: ResolvedConfig["permissions"] = { preset: config.permissions.preset }
+    for (const kind of ["read", "write", "network"] as const) {
+      const scoped = layers.flatMap((rules) => (rules?.[kind] ? [rules[kind]] : []))
+      if (!scoped.length) continue
+      permissions[kind] = {}
+      for (const effect of ["allow", "deny"] as const) {
+        if (!scoped.some((rules) => rules[effect] !== undefined)) continue
+        permissions[kind][effect] = [
+          ...new Set(
+            scoped.flatMap((rules) =>
+              (rules[effect] ?? []).map((path) =>
+                kind === "network" || path === "*" ? path : normPath(projectBase, path)
+              )
+            )
+          ),
+        ]
+      }
+    }
+    return (this.#config = { ...config, permissions })
   }
 
   get state(): JsonFile<State, State> {
@@ -116,45 +128,31 @@ export class ConfigManager {
     return this.#project
   }
 
-  get workspace(): ConfigFile<"workspace"> | undefined {
-    return this.#workspace
-  }
-
   get models(): JsonFile<ModelsJson, ModelsJson> {
     return this.#models
   }
 
-  async update(patch: Config, scope: "user" | "project" = "user"): Promise<void> {
+  async update(patch: ConfigPatch, scope: "user" | "project" = "user"): Promise<void> {
     const file = scope === "user" ? this.#user : this.#project
     await file.update(patch)
     this.#config = undefined
     this.#resources = undefined
+    void this.emit("update", { patch, scope })
   }
 
   async refresh(): Promise<this> {
-    this.#user = await ConfigFile.load(zalyPaths.env, "user", this.#opts.logger)
-    this.#project = await ConfigFile.load(this.#paths.env, "project", this.#opts.logger)
-    this.#models = await loadJsonFile(zalyPaths.models, {
-      default: {} as ModelsJson,
-      logger: this.#opts.logger.child("models"),
-      validate: (data) =>
-        import("./schemas/gen/models.ts").then(({ validateModels }) => validateModels(data)),
-    })
-    if (this.#opts.workspace) {
-      const wsPaths = zalyPaths.project(this.#opts.workspace)
-      if (wsPaths.dotZaly !== this.#paths.dotZaly) {
-        this.#workspace = await ConfigFile.load(wsPaths.env, "workspace", this.#opts.logger)
-      }
+    if (this.#loaded) {
+      this.#paths = zalyPaths.project(this.#cwd)
+      // Reload project config if the project path has changed (e.g., a new .zaly was created in a parent directory)
+      if (this.#project.paths.config !== this.#paths.env.config)
+        this.#project = new ConfigFile(this.#paths.env, "project", this.#opts.logger, this.#user)
     }
-    this.#state = new JsonFile(zalyPaths.state, {
-      default: {},
-      logger: this.#opts.logger.child("state"),
-      validate: (data) =>
-        import("./schemas/gen/state.ts").then(({ validateState }) => validateState(data)),
-    })
-    await this.#state.refresh()
+    await this.#user.refresh()
+    await Promise.all([this.#project.refresh(), this.#models.refresh(), this.#state.refresh()])
     this.#config = undefined
     this.#resources = undefined
+    if (this.#loaded) await this.emit("refresh", { config: this.config })
+    this.#loaded = true
     return this
   }
 }

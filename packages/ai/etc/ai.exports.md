@@ -1,41 +1,36 @@
-# @zaly/ai (133)
+# @zaly/ai (164)
 
-## Classes (3)
+## Classes (5)
 
 - AiError
+- AuthManager
 - ContentTransform
 - Model
+- ModelCatalog
 
-## Functions (52)
+## Functions (50)
 
 - attachmentToMeta
-- authenticate
-- builtinProviders
-- chainAuth
 - compressImages
 - createTransform
 - defineTool
+- downloadCatalog
 - dropAttachments
 - errorToMeta
 - errorToMetaPart
 - extractToolCalls
 - extractToolResults
 - fileToMetaPart
-- filterModel
-- filterModels
 - getModel
 - hasAttachments
-- hasAuth
 - inlineFile
 - inlineFileSources
 - isAttachment
 - isContentPart
 - isContextOverflow
 - isErrorInfo
-- isStreamable
 - justText
-- listModelIds
-- listModels
+- loadCatalog
 - loadModel
 - metaToText
 - metaToTextPart
@@ -43,8 +38,11 @@
 - pairedToolIds
 - parseJson
 - parseModelId
-- registerSecrets
+- reasoningLevels
 - renderMetaPart
+- resolveApiKey
+- resolveModels
+- resolveReasoning
 - runTool
 - safeParseToolParams
 - sanitizeText
@@ -54,39 +52,48 @@
 - toErrorPart
 - toErrorResult
 - toImagePart
+- toModelSpec
 - toParts
 - toPdfPart
+- toToolResult
 - toXml
 - transformMeta
 - truncateText
 - withRetry
 
-## Constants (1)
+## Constants (3)
 
-- authRegistry
+- DEFAULT_CONTEXT_SIZE
+- DEFAULT_MAX_TOKENS
+- zalyUserAgent
 
-## Types Classes (2)
+## Types Classes (1)
 
 - ModelCollection
-- SecretsManager
 
-## Types Functions (2)
+## Types Functions (3)
 
 - collect
-- secretsAuth
+- filterModel
+- filterModels
 
-## Types (73)
+## Types (102)
 
-- AnyAuthProvider
+- AnyContent
 - AnyPart
+- AnyType
+- ApiKey
+- ApiKeySecret
 - AssistantMessage
 - Attachment
 - AudioPart
-- AuthCredentials
-- AuthLoader
-- AuthProvider
+- AuthLogin
+- AuthLoginMethod
+- AuthManagerOpts
+- AuthSecret
 - AuthSecrets
-- BuiltinAuthProvider
+- AuthSource
+- CatalogModel
 - CollectOptions
 - Content
 - ContentPart
@@ -95,7 +102,6 @@
 - ErrorCode
 - ErrorInfo
 - ErrorPart
-- ExperimentalModes
 - FetchLike
 - FilePart
 - FilePartSource
@@ -103,39 +109,62 @@
 - ImagePart
 - Inlined
 - JsonValue
+- LoginCallbacks
 - Message
+- MessageMeta
+- MessageSource
 - MetaOf
 - MetaPart
 - Modality
-- ModelCatalog
+- ModelCtx
 - ModelFilter
 - ModelInfo
 - ModelOpts
-- ModelProviderOverride
+- ModelProvider
 - ModelSpec
 - ModelStreamOptions
+- ModelsJson
+- OAuthBrowserLogin
+- OAuthBrowserOpts
+- OAuthCallbacks
+- OAuthDeviceCode
+- OAuthDeviceLogin
+- OAuthDeviceOpts
+- OAuthExchangeCodeRequest
+- OAuthLogin
+- OAuthLoginCtx
+- OAuthMethod
 - OAuthOptions
 - OAuthProvider
+- OAuthRequest
+- OAuthResponse
+- OAuthSecret
+- OAuthToken
+- OAuthTokenRequest
+- OAuthTokenResponse
+- OpenAIContentPart
+- OpenAIMessage
 - OverflowCheck
 - ParamsOf
 - ParseResult
 - PdfPart
 - Provider
-- ProviderInfo
+- ProviderApiKey
 - ProviderOptions
+- ProviderOverride
 - ProviderRequest
 - Quirks
 - ReasoningEffort
-- ReasoningOptions
+- ReasoningOption
 - ReasoningPart
 - ResponseFormat
+- ResultOf
 - RetryOptions
+- ReturnOf
 - Role
-- Secret
-- StoredModel
+- SafeParamsOf
 - StreamEvent
 - StreamOptions
-- Streamable
 - TextPart
 - TokenCount
 - Tool
@@ -145,6 +174,8 @@
 - ToolDef
 - ToolResult
 - ToolResultPart
+- ToolReturn
+- ToolUpdate
 - Usage
 - VideoPart
 - WirePart

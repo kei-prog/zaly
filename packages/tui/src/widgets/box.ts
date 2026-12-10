@@ -1,8 +1,9 @@
 import type { RenderCtx } from "../core/ctx.ts"
+import type { Reactive } from "../core/reactive.ts"
 import type { State } from "../core/state.ts"
 import type { BorderSpec, TitleAlign } from "../layout/border.ts"
 import type { RowItem } from "../layout/flex.ts"
-import type { Style } from "../style/types.ts"
+import type { AnyStyle, Style } from "../style/types.ts"
 import type { TextContent } from "./text.ts"
 
 import { stringWidth } from "@zaly/shared/ansi"
@@ -20,7 +21,14 @@ export type Padding =
 
 export interface BoxStyle extends Style {
   flexDirection?: "row" | "column"
+  /** Break row children into lines before flex allocation. Ignored for columns. */
+  flexWrap?: "nowrap" | "wrap"
+  /** Default spacing on both axes, overridden by columnGap and rowGap. */
   gap?: number
+  /** Horizontal spacing between row children. Falls back to gap. */
+  columnGap?: number
+  /** Vertical spacing between column children or wrapped lines. Falls back to gap. */
+  rowGap?: number
   /** Fixed outer height in rows. When unset, the box's height emerges
    *  naturally from its content + padding + border. When set, the
    *  content area is truncated or padded with blank rows to land at
@@ -43,15 +51,33 @@ export interface BoxStyle extends Style {
    * via the active theme) or an inline `Style`. Defaults to the `"border"`
    * theme slot when a border is drawn.
    */
-  borderStyle?: string | Style
+  borderStyle?: Reactive<AnyStyle>
   /**
    * Style applied to the border title. Defaults to the `"borderTitle"` theme
    * slot when a title is set.
    */
-  borderTitleStyle?: string | Style
+  borderTitleStyle?: AnyStyle
+  /** Shared decoration mounted once and repeated between children, except at row breaks. */
+  sep?: Reactive<Node | undefined>
 }
 
 export class Box<T extends object = {}> extends Node<BoxStyle & T> {
+  #sep?: Node
+
+  #layoutNodes(): readonly Node[] {
+    const children = layoutNodes(this.children.filter((node) => node !== this.#sep))
+    const sep = unwrap(this.state.sep)
+    if (sep !== this.#sep) {
+      if (this.#sep) this.remove(this.#sep)
+      this.#sep = sep
+    }
+    if (sep && sep.parent !== this) this.add(sep)
+    return children.flatMap((node, i) => {
+      const separator = i > 0 ? this.#sep : undefined
+      return separator?.visible && separator.layoutNodes.length > 0 ? [separator, node] : [node]
+    })
+  }
+
   protected async _render(ctx: RenderCtx): Promise<string[]> {
     const style = this.state
 
@@ -126,8 +152,8 @@ export class Box<T extends object = {}> extends Node<BoxStyle & T> {
 
     if (bchars) {
       rows = drawBorder(rows, bchars, {
-        borderStyle: ctx.style.add(style.borderStyle ?? "border"),
-        title: await textContent(style.borderTitle, ctx),
+        borderStyle: ctx.style.add(unwrap(style.borderStyle) ?? "border"),
+        title: textContent(style.borderTitle, ctx),
         titleAlign: style.borderTitleAlign,
         titleStyle: ctx.style.add(style.borderTitleStyle ?? "borderTitle"),
       })
@@ -146,8 +172,9 @@ export class Box<T extends object = {}> extends Node<BoxStyle & T> {
    * second render's `transmitOnce` returns no bytes, so the bytes from
    * the discarded measure pass would be lost.
    *
-   * Row direction → bases sum (plus gaps). Column direction → bases
-   * max. Both add chrome (padding + border) at the end.
+   * Row direction → bases sum (plus gaps). Wrapping rows need only
+   * the widest child's minimum to fit on a line. Column direction →
+   * bases max. Both add chrome (padding + border) at the end.
    *
    * Children without `layout()` contribute 0 — the row allocator's
    * render-measure fallback still kicks in for them at allocation
@@ -166,12 +193,13 @@ export class Box<T extends object = {}> extends Node<BoxStyle & T> {
       return { minWidth: w, width: w }
     }
 
-    const kids = layoutNodes(this.children)
+    const kids = this.#layoutNodes()
     if (kids.length === 0) return { minWidth: chrome, width: chrome }
 
     const isRow = (s.flexDirection ?? "column") === "row"
-    const totalGap = isRow ? (s.gap ?? 0) * Math.max(0, kids.length - 1) : 0
+    const totalGap = isRow ? (s.columnGap ?? s.gap ?? 0) * Math.max(0, kids.length - 1) : 0
 
+    const wrap = isRow && s.flexWrap === "wrap"
     let widthAcc = 0
     let minAcc = 0
     for (const k of kids) {
@@ -179,23 +207,26 @@ export class Box<T extends object = {}> extends Node<BoxStyle & T> {
       const l = (await k.getLayout(ctx)) ?? { minWidth: 0, width: 0 }
       if (isRow) {
         widthAcc += l.width
-        minAcc += l.minWidth
+        if (!wrap) minAcc += l.minWidth
+        else if (k !== this.#sep) minAcc = Math.max(minAcc, l.minWidth)
       } else {
         widthAcc = Math.max(widthAcc, l.width)
         minAcc = Math.max(minAcc, l.minWidth)
       }
     }
 
-    return { minWidth: minAcc + totalGap + chrome, width: widthAcc + totalGap + chrome }
+    const minWidth = wrap
+      ? Math.min(minAcc, Math.max(0, ctx.width - chrome)) + chrome
+      : minAcc + totalGap + chrome
+    return { minWidth, width: widthAcc + totalGap + chrome }
   }
 
   async #layoutChildren(innerWidth: number, ctx: RenderCtx): Promise<string[]> {
-    const children = layoutNodes(this.children)
+    const children = this.#layoutNodes()
     if (children.length === 0) return []
-    const gap = this.state.gap ?? 0
     return (this.state.flexDirection ?? "column") === "row"
-      ? this.#layoutRow(children, innerWidth, ctx, gap)
-      : this.#layoutColumn(children, innerWidth, ctx, gap)
+      ? this.#layoutRow(children, innerWidth, ctx)
+      : this.#layoutColumn(children, innerWidth, ctx)
   }
 
   /**
@@ -206,40 +237,32 @@ export class Box<T extends object = {}> extends Node<BoxStyle & T> {
    * at each child's `min-content` floor.
    *
    * Sizing strategy per child:
-   *   1. `node.layout(ctx)` — sync, content-derived. If implemented,
-   *      use directly; no render needed for measurement.
-   *   2. Otherwise fall back to render-at-innerWidth and measure the
-   *      widest emitted row. Cached; the paint pass reuses the result
-   *      whenever the allocated width matches the measurement width.
+   *   1. Use `node.layout(ctx)` when available. Fixed-width children and
+   *      non-fit `fill` children don't need a measurement render either.
+   *   2. If a natural width is still needed, render at innerWidth and
+   *      measure the widest row. Node caches measurement and paint widths.
    *
-   * In `fit` mode the parent has no slack to give, so the allocator's
-   * available is capped at the natural sum.
+   * Wrapping chooses lines from constrained preferred widths before
+   * allocating flex space independently on each line. Fill children have
+   * a zero basis (subject to minima), so growth does not force a line break.
+   * In `fit` mode the allocator's available is capped at the natural sum.
    */
   async #layoutRow(
     children: readonly Node[],
     innerWidth: number,
-    ctx: RenderCtx,
-    gap: number
+    ctx: RenderCtx
   ): Promise<string[]> {
-    // Phase 1: figure out each child's intrinsic size.
-    // - `layout()` short-circuits — sync, no render.
-    // - Fallback: render at the upper bound (innerWidth or fixed spec)
-    //   and measure rows.
+    const gap = this.state.columnGap ?? this.state.gap ?? 0
+    const rowGap = this.state.rowGap ?? this.state.gap ?? 0
+    const fit = this.state.width === "fit"
+    const wrap = this.state.flexWrap === "wrap"
     const intrinsics = await Promise.all(children.map((c) => c.getLayout(ctx)))
-    // For children with intrinsic sizing, skip the measure render
-    // entirely. Others fall back to render-at-upper-bound (their fixed
-    // width, or innerWidth if fluid).
-    const measureWidths = children.map((c, i) => {
-      if (intrinsics[i] !== undefined) return -1
-      if (isFixedWidth(c.state.width)) {
-        return resolveSize(c.state.width, innerWidth) ?? innerWidth
-      }
-      return innerWidth
-    })
     const measureRows = await Promise.all(
-      children.map((c, i): Promise<string[] | undefined> => {
-        if (measureWidths[i] === -1) return Promise.resolve(undefined)
-        return c.render({ ...ctx, width: measureWidths[i] })
+      children.map((c, i) => {
+        const width = c.state.width
+        if (intrinsics[i] !== undefined || isFixedWidth(width) || (!fit && width === "fill"))
+          return Promise.resolve(undefined)
+        return c.render({ ...ctx, width: innerWidth })
       })
     )
     const naturals = children.map((c, i) => {
@@ -261,34 +284,76 @@ export class Box<T extends object = {}> extends Node<BoxStyle & T> {
       return {
         flexGrow: s.flexGrow,
         flexShrink: s.flexShrink,
-        intrinsicMin: intrinsics[i]?.minWidth,
+        intrinsicMin: wrap
+          ? Math.min(intrinsics[i]?.minWidth ?? 0, innerWidth)
+          : intrinsics[i]?.minWidth,
         maxWidth: s.maxWidth,
         minWidth: s.minWidth,
         natural: naturals[i],
         width: s.width,
       }
     })
-    const allocAvailable =
-      this.state.width === "fit"
-        ? naturals.reduce((a, b) => a + b, 0) + gap * Math.max(0, children.length - 1)
-        : innerWidth
-    const widths = allocateRow(items, { contentWidth: allocAvailable, gap })
-    // Phase 2: paint at allocated widths. Reuse the measure-render when
-    // the allocation matches; otherwise render fresh (cached).
-    const childRows = await Promise.all(
-      children.map((c, i): Promise<string[]> => {
-        const cached = measureRows[i]
-        if (cached !== undefined && widths[i] === measureWidths[i]) {
-          return Promise.resolve(cached)
-        }
-        return c.render({ ...ctx, width: widths[i] })
+    const preferred = items.map((item, i) =>
+      clamp(item.width === "fill" ? 0 : naturals[i], {
+        available: innerWidth,
+        max: item.maxWidth,
+        min: Math.max(item.intrinsicMin ?? 0, resolveSize(item.minWidth, innerWidth) ?? 0),
       })
     )
-    // `zipRow` expects rows to be exactly `widths[i]` wide. Children
-    // that emit natural-width rows (text default, code default) get
-    // padded here so the contract holds; over-wide rows get clipped.
-    const padded = childRows.map((rows, i) => rows.map((row) => padRow(row, widths[i])))
-    return zipRow(padded, { gap, widths })
+    const lines: number[][] = [[]]
+    let used = 0
+    for (let i = 0; i < children.length; i++) {
+      if (this.#sep === children[i]) continue
+      const separator = i > 0 && this.#sep === children[i - 1] ? i - 1 : undefined
+      let line = lines.at(-1)!
+      const spacing = separator === undefined ? gap : gap * 2 + preferred[separator]
+      if (wrap && line.length > 0 && used + spacing + preferred[i] > innerWidth) {
+        line = []
+        lines.push(line)
+        used = 0
+      }
+      if (line.length > 0 && separator !== undefined) {
+        used += gap + preferred[separator]
+        line.push(separator)
+      }
+      used += (line.length > 0 ? gap : 0) + preferred[i]
+      line.push(i)
+    }
+
+    const rows = await Promise.all(
+      lines.map(async (line) => {
+        const natural =
+          line.reduce((sum, i) => sum + naturals[i], 0) + gap * Math.max(0, line.length - 1)
+        const available = fit ? natural : innerWidth
+        const allocAvailable = wrap ? Math.min(innerWidth, available) : available
+        const widths = allocateRow(
+          line.map((i) => items[i]),
+          { contentWidth: allocAvailable, gap }
+        )
+        // Reuse a measurement render when its width matches the final allocation.
+        const childRows = await Promise.all(
+          line.map((i, j) => {
+            const cached = measureRows[i]
+            return cached !== undefined && widths[j] === innerWidth
+              ? Promise.resolve(cached)
+              : children[i].render({ ...ctx, width: widths[j] })
+          })
+        )
+        const padded = childRows.map((child, i) => child.map((row) => padRow(row, widths[i])))
+        return zipRow(padded, { gap, widths })
+      })
+    )
+    if (!wrap) return rows[0]
+    const target = fit
+      ? rows.reduce(
+          (max, line) => line.reduce((width, row) => Math.max(width, stringWidth(row)), max),
+          0
+        )
+      : innerWidth
+    return stackColumn(
+      rows.map((line) => line.map((row) => padRow(row, target))),
+      { gap: rowGap, width: target }
+    )
   }
 
   /**
@@ -306,9 +371,9 @@ export class Box<T extends object = {}> extends Node<BoxStyle & T> {
   async #layoutColumn(
     children: readonly Node[],
     innerWidth: number,
-    ctx: RenderCtx,
-    gap: number
+    ctx: RenderCtx
   ): Promise<string[]> {
+    const gap = this.state.rowGap ?? this.state.gap ?? 0
     const widths = children.map((c) => {
       const s = c.state
       const fixed = isFixedWidth(s.width) ? resolveSize(s.width, innerWidth) : undefined
@@ -343,9 +408,7 @@ type Child = Node | false | null | undefined
  * conditional JSX-like composition: `box({}, cond && child)`.
  */
 export function box(style: State<BoxStyle>, ...children: Child[]): Box {
-  const b = new Box(style)
-  for (const c of children) if (c) b.add(c)
-  return b
+  return new Box(style, ...children.filter((c): c is Node => !!c))
 }
 
 /**

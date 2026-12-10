@@ -11,11 +11,11 @@ import type {
 import { toError } from "@zaly/shared"
 import { sliceAnsi } from "@zaly/shared/ansi"
 import { argsUsage } from "@zaly/shared/args"
-import { codeToAnsi } from "@zaly/tui"
+import { codeToAnsi, shikiTheme } from "@zaly/tui"
 import { text } from "@zaly/tui/widgets/text"
 import { defineCommand, renderUsage } from "citty"
 
-const actionRe = () => /^(\/)([a-zA-Z_:-]+)(?:\s+(.*))?$/
+const actionRe = () => /^(\/)([a-zA-Z0-9_:-]+)(?:\s+([\s\S]*))?$/
 
 export class ActionsComposer implements ComposerPlugin {
   name = "actions"
@@ -29,9 +29,9 @@ export class ActionsComposer implements ComposerPlugin {
     const s = ctx.style
     const cmd = actionMatch[2]
     const args = actionMatch[3] || ""
-    value = await codeToAnsi(`${cmd} ${args}`, "bash", { theme: s.theme.shiki })
+    value = await codeToAnsi(`${cmd} ${args}`, "bash", { theme: shikiTheme(s.theme) })
     value = s.primary(cmd) + sliceAnsi(value, cmd.length)
-    return `${s.divider(actionMatch[1])}${value}`
+    return `${s.delim(actionMatch[1])}${value}`
   }
 
   validate(value: string, ctx: ComposerCtx): true | string {
@@ -56,7 +56,7 @@ export class ActionsComposer implements ComposerPlugin {
       ctx.app.notify(`Unknown action: \`${name}\`.`, { level: "error" })
       return
     }
-    const actionCtx: ActionCtx = { id: action.id, source: "input" }
+    const actionCtx: ActionCtx = { id: action.id, rawArgs: args, source: "input" }
     if (action.args) {
       const { argsParse } = await import("@zaly/shared/args")
       const def: ArgsOpts = { help: { short: "h", type: "boolean" }, ...action.args }
@@ -70,9 +70,11 @@ export class ActionsComposer implements ComposerPlugin {
 
       if (err !== undefined || actionCtx.args?.help) {
         const usage = argsUsage(`:${name}`, def)
+        const style = ctx.app.renderer.ctx.style
+
         ctx.app.ctx[err === undefined ? "success" : "error"](
           ...(err === undefined ? [] : [err]),
-          text(async ({ style }) => (await this.format(usage, { ...ctx, style })) ?? usage),
+          text((await this.format(usage, { ...ctx, style })) ?? usage),
           text(await renderHelp(action, def))
         )
         return

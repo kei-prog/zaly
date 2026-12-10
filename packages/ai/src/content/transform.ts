@@ -1,4 +1,4 @@
-import type { AnyPart, ContentPart, Message } from "../types.ts"
+import type { AnyContent, AnyPart, ContentPart, Message } from "../types.ts"
 
 /**
  * Composable content-transform pipeline.
@@ -23,7 +23,7 @@ import type { AnyPart, ContentPart, Message } from "../types.ts"
  * // type of `cleanForWire`:
  * //   ContentTransform<Exclude<ContentPart, { type: "error"|"audio"|"video" }> | MetaPart>
  *
- * const cleaned = await cleanForWire.run(message.content as ContentPart[])
+ * const cleaned = await cleanForWire.run(message.content)
  * ```
  *
  * Build once, run many: `cleanForWire` is a value; you can pass it
@@ -47,6 +47,13 @@ export class ContentTransform<T extends AnyPart = ContentPart> {
    *  "strip diagnostic ErrorParts before sending to the model". */
   drop<K extends T["type"]>(kind: K): ContentTransform<Exclude<T, { type: K }>> {
     return this.#stage((parts) => parts.filter((p) => p.type !== kind))
+  }
+
+  /** Keep only parts for which `fn` returns true. The output type
+   *  doesn't narrow, but the runtime filter can be used to implement
+   *  arbitrary predicates (e.g. "keep only images smaller than 1MB"). */
+  filter(fn?: (part: T) => boolean): ContentTransform<T> {
+    return fn === undefined ? this : this.#stage((parts) => parts.filter((p) => fn(p as T)))
   }
 
   /** Replace each part of `kind` with the result of `fn`. The function
@@ -149,12 +156,12 @@ export class ContentTransform<T extends AnyPart = ContentPart> {
    *  array. Stages execute sequentially; the output of stage `i`
    *  becomes the input of stage `i + 1`.
    *
-   *  Input is the wide `ContentPart[]` — pipelines accept arbitrary
-   *  content. The chain's narrowing applies to the *output* (`T`),
+   *  Strings are treated as a single text part. The chain's narrowing
+   *  applies to the *output* (`T`),
    *  not the input: dropping `image` doesn't mean callers can't feed
    *  images, just that images won't appear in the result. */
-  async run(content: readonly AnyPart[]): Promise<T[]> {
-    let parts: AnyPart[] = [...content]
+  async run(content: AnyContent): Promise<T[]> {
+    let parts = normalize(content)
     for (const stage of this.#stages) {
       // Sequential — each stage feeds the next.
       // eslint-disable-next-line no-await-in-loop
@@ -171,8 +178,8 @@ export class ContentTransform<T extends AnyPart = ContentPart> {
    *  afford to be async. The runtime guard keeps the contract honest:
    *  swapping in an async stage will fail loudly instead of returning
    *  a `Promise` that callers silently stringify as `[object Promise]`. */
-  runSync(content: readonly AnyPart[]): T[] {
-    let parts: AnyPart[] = [...content]
+  runSync(content: AnyContent): T[] {
+    let parts = normalize(content)
     for (const stage of this.#stages) {
       const result = stage(parts)
       if (result instanceof Promise) {
@@ -185,16 +192,13 @@ export class ContentTransform<T extends AnyPart = ContentPart> {
     return parts as T[]
   }
 
-  async runMessage<M extends Message = Message>(message: M): Promise<M | undefined> {
-    if (typeof message.content === "string") return message
-    const parts = await this.run(message.content as AnyPart[])
-    return parts.length > 0 ? { ...message, content: parts } : undefined
+  /** Transform the content and retain the rest of the message envelope. */
+  async runMessage<M extends Message = Message>(message: M): Promise<WithParts<M, T> | undefined> {
+    return withParts(message, await this.run(message.content))
   }
 
-  runMessageSync<M extends Message = Message>(message: M): M | undefined {
-    if (typeof message.content === "string") return message
-    const parts = this.runSync(message.content as AnyPart[])
-    return parts.length > 0 ? { ...message, content: parts } : undefined
+  runMessageSync<M extends Message = Message>(message: M): WithParts<M, T> | undefined {
+    return withParts(message, this.runSync(message.content))
   }
 
   // Append a stage; returns a new instance with a (possibly) different
@@ -208,6 +212,21 @@ export class ContentTransform<T extends AnyPart = ContentPart> {
 
 export function createTransform<T extends AnyPart = ContentPart>(): ContentTransform<T> {
   return ContentTransform.create() as unknown as ContentTransform<T>
+}
+
+type WithParts<M extends Message, T extends AnyPart> = {
+  [K in keyof M]: K extends "content" ? T[] : M[K]
+}
+
+function withParts<M extends Message, T extends AnyPart>(
+  message: M,
+  parts: T[]
+): WithParts<M, T> | undefined {
+  if (parts.length > 0) return { ...message, content: parts } as WithParts<M, T>
+}
+
+function normalize(content: AnyContent): AnyPart[] {
+  return typeof content === "string" ? [{ text: content, type: "text" }] : [...content]
 }
 
 type Stage<P extends AnyPart> = (parts: P[]) => P[] | Promise<P[]>

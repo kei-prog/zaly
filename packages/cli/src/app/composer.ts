@@ -8,11 +8,13 @@ import type { CompletionSource } from "@zaly/tui/widgets/autocomplete"
 import type { Input, InputValue } from "@zaly/tui/widgets/input"
 import type { App } from "./app.ts"
 
+import { toAccessor } from "@zaly/tui"
 import { input } from "@zaly/tui/widgets/input"
 import { ActionsComposer } from "./composer/actions.ts"
 import { BashComposer } from "./composer/bash.ts"
 import { FilesComposer } from "./composer/files.ts"
 import { MessageComposer } from "./composer/message.ts"
+import { messageWidgets } from "./message.ts"
 
 export type FileRef = {
   ref: string
@@ -22,10 +24,11 @@ export type FileRef = {
 }
 
 export type ComposerCtx = {
+  cwd?: string
   value: string
   app: App
-  input: Input
   message?: Message<"user">
+  input: Input
   stop: () => void
 }
 
@@ -33,13 +36,15 @@ export type ComposerFormatCtx = ComposerCtx & {
   style: StyleBuilder
 }
 
-export type ComposerRenderCtx = Omit<ComposerCtx, "message"> & {
+export type ComposerRenderCtx = ComposerCtx & {
   message: Message<"user">
 }
 
 export type ComposerSubmitCtx = ComposerCtx &
   InputValue & {
-    agent: Agent
+    extra: Message[]
+    agent?: Agent
+    send?: boolean
   }
 
 export type ComposerPlugin = {
@@ -121,7 +126,7 @@ export class Composer {
 
   async format(
     value: string,
-    opts: { style: StyleBuilder; message?: Message<"user"> }
+    opts: { cwd?: string; style: StyleBuilder; message?: Message<"user"> }
   ): Promise<string> {
     const ctx = this.ctx({ value, ...opts })
     for (const plugin of this.plugins("format", ctx)) {
@@ -147,7 +152,7 @@ export class Composer {
 
   async render(
     value: string,
-    opts: { style: StyleBuilder; message: Message<"user"> }
+    opts: { cwd?: string; style: StyleBuilder; message: Message<"user"> }
   ): Promise<Node[]> {
     const ctx = this.ctx({ value, ...opts })
     const nodes: Node[] = []
@@ -161,19 +166,49 @@ export class Composer {
 
   async submit(value: InputValue): Promise<void> {
     if (value.value.trim() === "") return
-    const ctx = this.ctx({ ...value, agent: this.#app.agent })
+    const ctx = this.ctx({
+      ...value,
+      agent: this.#app.acp ? undefined : this.#app.agent,
+      extra: [],
+      send: true,
+    })
     for (const plugin of this.plugins("submit", ctx)) {
       if (plugin === false) return
       await plugin.submit(value.value, ctx)
     }
     void this.#app.renderer.stream.scrollBottom()
-    this.#app.agent.send()
-    void this.#app.agent.waitIdle()
+
+    const messages: Message[] = []
+    if (ctx.message) messages.push(ctx.message)
+    messages.push(...ctx.extra)
+    if (!messages.length) return
+
+    if (ctx.send) {
+      if (this.#app.acp) {
+        this.#app.acp.send(messages)
+        void this.#app.acp.waitIdle()
+      } else {
+        this.#app.agent.send(messages)
+        void this.#app.agent.waitIdle()
+      }
+    } else {
+      const entries = messageWidgets(messages, ctx.app, {
+        cwd: ctx.app.config.paths.cwd,
+      })
+      for (const { widgets } of entries)
+        for (const node of widgets) ctx.app.renderer.stream.append(node)
+    }
   }
 
   get ui() {
+    const cliCtx = this.#app.ctx as App["ctx"] | undefined
+    const agentLabel = cliCtx?.effectiveAgent ?? cliCtx?.flags.agent?.trim() ?? ""
+    const placeholder = cliCtx?.isAcp
+      ? ` Ask ${agentLabel || "agent"} anything… (/ for actions)`
+      : " Ask zaly anything… (/ for actions)"
     const ret = (this.#input = input({
       canAttach: (att) => {
+        if (this.#app.acp) return att.type === "image" && this.#app.acp.supportsImage
         const model = this.#app.agent.model
         if (!model) return false
         if (att.type === "image" && model.canAttach("image")) return true
@@ -182,15 +217,21 @@ export class Composer {
       },
       format: (value, ctx) => this.format(value, ctx),
       history: this.#app.config.state.$.inputHistory ?? [],
-      placeholder: " Ask zaly anything… (/ for actions)",
+      maxHeight: toAccessor(() => Math.max(1, Math.floor(this.#app.renderer.terminal.rows / 3))),
+      placeholder,
       validate: (value: string) => this.validate(value),
-    }).on("submit", (value) => this.submit(value))).on("history", ({ added }) =>
-      this.#app.config.state.update((s) => {
-        const history = [...(s?.inputHistory ?? []), added].slice(-100)
-        ret.history = history
-        return { ...s, inputHistory: history }
+    }).on("submit", (value) => this.submit(value)))
+      .on("attach", ({ attachment }) => {
+        if (attachment.type === "paste")
+          this.#app.notify("Paste again to expand the content.", { level: "info" })
       })
-    )
+      .on("history", ({ added }) =>
+        this.#app.config.state.update((s) => {
+          const history = [...(s?.inputHistory ?? []), added].slice(-100)
+          ret.history = history
+          return { ...s, inputHistory: history }
+        })
+      )
     return this.#input
   }
 

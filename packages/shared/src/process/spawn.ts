@@ -138,6 +138,8 @@ export class Spawn<O = Buffer, E = Buffer> {
 
     this.child = nodeSpawn(scmd, sargs, {
       cwd: opts.cwd,
+      // POSIX gives each spawn its own process group, including shell descendants.
+      detached: process.platform !== "win32",
       env: opts.env,
       shell: shell === true,
       stdio,
@@ -181,8 +183,17 @@ export class Spawn<O = Buffer, E = Buffer> {
     })
 
     this.child.once("close", (code, signal) => {
+      // Descendants that closed or redirected their pipes can outlive the leader.
+      if (this.#escalationTimer && process.platform !== "win32") this.#signal("SIGKILL")
       this.#cleanup()
       this.#finalize({ code: code ?? -1, signal: signal ?? undefined })
+    })
+
+    this.child.stdin?.on("error", (error: NodeJS.ErrnoException) => {
+      // A child may exit or close stdin before consuming all input.
+      if (error.code === "EPIPE") return
+      this.#spawnError ??= error
+      this.abort()
     })
 
     if (opts.stdin !== undefined && this.child.stdin) {
@@ -281,8 +292,15 @@ export class Spawn<O = Buffer, E = Buffer> {
     if (this.#exited) return
     this.#killed = true
     this.#killReason ??= reason
+    this.#signal(signal)
+  }
+
+  #signal(signal: NodeJS.Signals): void {
+    const pid = this.child.pid
+    if (pid === undefined) return
     try {
-      this.child.kill(signal)
+      if (process.platform === "win32") this.child.kill(signal)
+      else process.kill(-pid, signal)
     } catch {
       /* already gone */
     }
@@ -299,11 +317,10 @@ export class Spawn<O = Buffer, E = Buffer> {
     this.#escalationTimer = setTimeout(() => {
       this.#escalationTimer = undefined
       if (this.#exited) return
-      try {
-        this.child.kill("SIGKILL")
-      } catch {
-        /* already gone */
-      }
+      this.#signal("SIGKILL")
+      // A process that escaped the group can still hold these pipes open.
+      this.child.stdout?.destroy()
+      this.child.stderr?.destroy()
     }, delay)
     // Don't keep the event loop alive just for this timer — if the
     // process exits cleanly before the deadline, we don't care.

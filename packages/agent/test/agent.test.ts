@@ -1,17 +1,75 @@
-import type { Message } from "@zaly/ai"
+import type { Message, ProviderRequest } from "@zaly/ai"
 
-import { defineTool, stringifyContent } from "@zaly/ai"
+import { defineTool, Model, stringifyContent } from "@zaly/ai"
 import { Type } from "typebox"
 import { describe, expect, test } from "vitest"
-import { mockModel, runAgent, throwingModel } from "./helpers.ts"
+import { MemoryStore } from "../src/session/index.ts"
+import { loadAgent, mockModel, runAgent, throwingModel } from "./helpers.ts"
 
 const Add = defineTool({
-  call: ({ a, b }) => a + b,
+  call: ({ a, b }) => ({ content: [{ format: "json", text: String(a + b), type: "text" }] }),
   name: "add",
   params: Type.Object({ a: Type.Number(), b: Type.Number() }),
 })
 
 describe("Agent — no tool calls", () => {
+  test("uses the session id for conversation identity and provider caching", async () => {
+    const model = mockModel([
+      [{ finishReason: "stop", type: "finish", usage: { input: 10, output: 2 } }],
+    ])
+    const agent = await loadAgent({ messages: [{ content: "hi", role: "user" }], model })
+    let cacheKey: string | undefined
+    let sessionId: string | undefined
+    agent.on("context", (ctx) => {
+      cacheKey = ctx.cacheKey
+      sessionId = ctx.sessionId
+    })
+
+    await agent.run()
+
+    expect(cacheKey).toBe(agent.ctx.session.id)
+    expect(sessionId).toBe(agent.ctx.session.id)
+  })
+
+  test("keeps conversation identity across turns, compaction, and resume", async () => {
+    const finish = {
+      finishReason: "stop",
+      type: "finish",
+      usage: { input: 10, output: 2 },
+    } as const
+    const model = mockModel([
+      [{ delta: "Hello", type: "text-delta" }, finish],
+      [{ delta: "Summary", type: "text-delta" }, finish],
+      [{ delta: "Next", type: "text-delta" }, finish],
+      [{ delta: "Resumed", type: "text-delta" }, finish],
+    ])
+    const requests: ProviderRequest[] = []
+    const stream = model.provider.stream
+    model.provider.stream = (req) => {
+      requests.push(req)
+      return stream(req)
+    }
+    const store = new MemoryStore()
+    const agent = await loadAgent({
+      compaction: { keepTokens: 0 },
+      messages: [{ content: "hi", role: "user" }],
+      model,
+      session: { store },
+    })
+    await agent.run()
+    await agent.compact()
+    agent.send({ content: "next", role: "user" })
+    await agent.run()
+    const resumed = await loadAgent({ model, session: { store } })
+    resumed.send({ content: "continue", role: "user" })
+    await resumed.run()
+
+    expect(requests).toHaveLength(4)
+    expect(requests.map((r) => r.ctx.sessionId)).toEqual(Array(4).fill(agent.session.id))
+    expect(resumed.session.id).toBe(agent.session.id)
+    expect(requests[1].opts.caching).toBe(false)
+  })
+
   test("completes in one step when the model stops", async () => {
     const model = mockModel([
       [
@@ -26,6 +84,45 @@ describe("Agent — no tool calls", () => {
     expect(result.steps).toBe(1)
     expect(result.stopReason).toBe("natural")
     expect(result.messages.at(-1)?.role).toBe("assistant")
+  })
+})
+
+describe("Agent — effective reasoning", () => {
+  test("context and model changes expose the effective effort without losing the preference", async () => {
+    const base = mockModel([])
+    const always = new Model({
+      id: base.id,
+      provider: base.provider,
+      spec: {
+        ...base.spec,
+        reasoning: true,
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      },
+    })
+    const agent = await loadAgent({ model: always, request: { reasoning: "off" } })
+    expect(agent.ctx.reasoning).toBe("low")
+    const changes: string[] = []
+    agent.ctx.on("reasoning", ({ reasoning }) => {
+      changes.push(reasoning)
+    })
+    const toggle = new Model({
+      id: base.id,
+      provider: base.provider,
+      spec: {
+        ...base.spec,
+        reasoning: true,
+        reasoning_options: [
+          { type: "toggle" },
+          { type: "effort", values: ["low", "medium", "high"] },
+        ],
+      },
+    })
+    agent.ctx.model = toggle
+    expect(agent.ctx.reasoning).toBe("off")
+    expect(changes).toEqual(["off"])
+    agent.ctx.reasoning = "max"
+    expect(agent.ctx.reasoning).toBe("high")
+    expect(changes).toEqual(["off", "high"])
   })
 })
 

@@ -1,5 +1,6 @@
 import type { Node } from "../../src/core/node.ts"
 
+import { EventEmitter } from "node:events"
 import { describe, expect, test, vi } from "vitest"
 import { createRenderer } from "../../src/index.ts"
 import { box } from "../../src/widgets/box.ts"
@@ -14,6 +15,121 @@ async function renderer() {
     stdout: new MockWriter(40, 20),
   })
 }
+
+test("start and stop do not leak unhandled rejection listeners", async () => {
+  const r = await renderer()
+  const before = process.listenerCount("unhandledRejection")
+  for (let i = 0; i < 2; i++) {
+    r.start()
+    try {
+      expect(process.listenerCount("unhandledRejection")).toBe(before + 1)
+    } finally {
+      r.stop()
+    }
+    expect(process.listenerCount("unhandledRejection")).toBe(before)
+  }
+})
+
+test("negotiates Kitty Shift+Enter and restores keyboard mode during terminal handoff", async () => {
+  const stdin = Object.assign(new EventEmitter(), { isTTY: true })
+  const stdout = new MockWriter()
+  const r = await createRenderer({ altScreen: true, hookSignals: false, stdin, stdout })
+  const composer = input({ cursor: 2, value: "hi" })
+  const submitted: string[] = []
+  composer.on("submit", ({ value }) => submitted.push(value))
+  r.ui.root.add(composer)
+  r.start()
+  try {
+    expect(stdout.all).toContain("\x1b[?u")
+    expect(stdout.all).not.toContain("\x1b[>1u")
+    stdin.emit("data", "\x1b[?0u")
+    await r.render()
+    expect(stdout.all).toContain("\x1b[>1u")
+    r.input.focus(composer)
+    stdin.emit("data", "\x1b[13;2u")
+    expect(composer.state.value).toBe("hi\n")
+    stdin.emit("data", "\r")
+    expect(submitted).toEqual(["hi\n"])
+
+    stdout.clear()
+    await r.withTerminal(async () => {
+      expect(stdout.all).toMatch(/\x1b\[<1u[\s\S]*\x1b\[\?1049l/)
+      stdout.clear()
+    })
+    expect(stdout.all).toMatch(/\x1b\[\?1049h[\s\S]*\x1b\[\?u/)
+    stdin.emit("data", "\x1b[?0u")
+    await r.render()
+    expect(stdout.all).toContain("\x1b[>1u")
+  } finally {
+    r.stop()
+  }
+  expect(stdout.all).toMatch(/\x1b\[<1u[\s\S]*\x1b\[\?1049l/)
+})
+
+test("does not enable Kitty keyboard mode after the renderer stops", async () => {
+  const stdin = Object.assign(new EventEmitter(), { isTTY: true })
+  const stdout = new MockWriter()
+  const r = await createRenderer({ hookSignals: false, stdin, stdout })
+  r.start()
+  stdin.emit("data", "\x1b[?0u")
+  r.stop()
+  await Promise.resolve()
+  expect(stdout.all).not.toContain("\x1b[>1u")
+  expect(stdout.all).not.toContain("\x1b[<1u")
+})
+
+test("withTerminal pauses painting and restores the mounted UI after failure", async () => {
+  const stdout = new MockWriter(40, 20)
+  const r = await createRenderer({ hookSignals: false, stdin: new MockReader(), stdout })
+  const n = input({ value: "before" })
+  r.ui.root.add(n)
+  r.start()
+  try {
+    await r.render()
+    await expect(
+      r.withTerminal(async () => {
+        expect(n.mounted).toBe(true)
+        expect(stdout.all).toContain("\x1b_Ga=d,d=a,q=2\x1b\\")
+        expect(stdout.all).not.toContain("\x1b_Ga=d,d=A,q=2\x1b\\")
+        stdout.clear()
+        n.state.value = "after"
+        await r.render()
+        expect(stdout.all).toBe("")
+        throw new Error("editor failed")
+      })
+    ).rejects.toThrow("editor failed")
+    await r.render()
+    expect(n.mounted).toBe(true)
+    expect(stdout.all).toContain("after")
+    expect(stdout.all).not.toContain("\x1b_Ga=d,d=A,q=2\x1b\\")
+  } finally {
+    r.stop()
+  }
+  expect(stdout.all).toContain("\x1b_Ga=d,d=A,q=2\x1b\\")
+})
+
+test("stdin inactivity ends an unfinished paste without cutting off active chunks", async () => {
+  const stdin = new EventEmitter()
+  const r = await createRenderer({ hookSignals: false, stdin, stdout: new MockWriter() })
+  r.start()
+  const dispatch = vi.spyOn(r.input, "dispatch")
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    stdin.emit("data", "\x1b[200~hello")
+    vi.advanceTimersByTime(750)
+    stdin.emit("data", " world")
+    vi.advanceTimersByTime(750)
+    expect(dispatch).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(250)
+    expect(dispatch).toHaveBeenCalledTimes(1)
+    expect(dispatch).toHaveBeenCalledWith({ text: "hello world", type: "paste" })
+    stdin.emit("data", "x")
+    expect(dispatch).toHaveBeenLastCalledWith(expect.objectContaining({ type: "key" }))
+  } finally {
+    r.stop()
+    vi.useRealTimers()
+  }
+})
 
 describe("renderer.getNode — lookup by id", () => {
   test("finds a node tagged with id anywhere in the UI tree", async () => {

@@ -283,7 +283,7 @@ export function resolveModels(
 
 function toProviderInfo(p?: CatalogProvider): ModelProvider<true> | undefined {
   if (!p) return
-  const api = npmToApi[p.npm]
+  const api = builtinOverrides[p.id]?.api ?? npmToApi[p.npm]
   if (!api) return
   const models: ModelInfo[] = []
   for (const m of Object.values(p.models)) {
@@ -321,6 +321,7 @@ function toModelInfo(m: CatalogModel, pid: string): ModelInfo {
     open_weights: m.open_weights,
     output: m.modalities.output,
     reasoning: m.reasoning ?? false,
+    reasoning_options: m.reasoning_options,
     release_date: m.release_date,
   }
 }

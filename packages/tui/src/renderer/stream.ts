@@ -6,6 +6,7 @@ import type { Renderer } from "./renderer.ts"
 import type { Point } from "./surface.ts"
 import type { Terminal } from "./terminal.ts"
 
+import { stripAnsi } from "@zaly/shared/ansi"
 import { throttle } from "@zaly/shared/throttle"
 import {
   createNode,
@@ -15,6 +16,7 @@ import {
   withOwner,
 } from "../core/reactive.ts"
 import { bumpPlacements as bumpKittyPlacements } from "../image/kitty.ts"
+import { formatText } from "../layout/text.ts"
 import { Surface } from "./surface.ts"
 
 export type StreamEvents = {
@@ -31,6 +33,7 @@ type StreamSnapshot = {
   top: number
   virtual: boolean
   visible: string[]
+  visibleStartRow: number
 }
 
 type StreamRenderPlan = {
@@ -47,6 +50,7 @@ type RenderState = {
   commit: number
   dirty: boolean
   live: boolean
+  markCommitted: boolean
   node: Node
   /** Per-state Suspense boundary. Installed at `append` time inside
    *  the appended subtree's Owner scope, so descendant `createAsync`
@@ -57,7 +61,38 @@ type RenderState = {
   boundary: SuspenseBoundary
   /** Undefined until the first render pass populates it. */
   rows?: string[]
+  spanEnd?: number
+  spanRecord?: StreamSpan
+  spanStart?: number
+  width?: number
   freeze: () => void
+}
+
+type StreamMark = {
+  mark: string
+  row: number
+}
+
+export type StreamSpan = {
+  /** 1-based inclusive last non-blank history row. */
+  endRow: number
+  /** Node id (`node.id()`), if set. */
+  id?: string
+  /** Scroll/tag mark (`node.state.mark`), if set. */
+  mark?: string
+  /** 1-based inclusive first non-blank history row. */
+  startRow: number
+}
+
+export type StreamVisibleWindow = {
+  /** 1-based screen row of the bottom of the stream viewport. */
+  bottom: number
+  /** 1-based inclusive last history row visible in the viewport. */
+  endRow: number
+  /** 1-based inclusive first history row visible in the viewport. */
+  startRow: number
+  /** 1-based screen row where `startRow` is painted. */
+  top: number
 }
 
 export type StreamOptions = {
@@ -121,11 +156,17 @@ export class Stream extends Surface<StreamEvents> {
     top: 1,
     virtual: false,
     visible: [],
+    visibleStartRow: 0,
   }
   #opts: StreamOptions
   #scrollback: string[] = []
+  #committedMarks: StreamMark[] = []
+  #marks: StreamMark[] = []
+  #committedSpans: StreamSpan[] = []
+  #spans: StreamSpan[] = []
   /** 0 = follow live bottom; otherwise 1-based top row inside history. */
   #scrollTop = 0
+  #scrollTarget?: number
   #scrollAnim?: { cancel: () => void }
 
   constructor(renderer: Renderer, opts: Partial<StreamOptions> = {}) {
@@ -173,7 +214,7 @@ export class Stream extends Surface<StreamEvents> {
       this.invalidate()
     }
 
-    const state = {
+    const state: RenderState = {
       boundary,
       commit: 0,
       dirty: true,
@@ -184,6 +225,7 @@ export class Stream extends Surface<StreamEvents> {
       get live() {
         return this.boundary.active() || this.dirty || !!this.node.state.sticky
       },
+      markCommitted: false,
       node: resolved,
     }
 
@@ -252,17 +294,40 @@ export class Stream extends Surface<StreamEvents> {
     })
   }
 
-  scroll(lines = 0.5): Promise<void> {
-    const amount = Math.trunc(Math.abs(lines) < 1 ? lines * this.liveHeight : lines)
-    if (amount === 0) return Promise.resolve()
+  /** Return 1-based history rows for all nodes tagged with `mark`, oldest first. */
+  getMarks(mark: string): number[] {
+    const out: number[] = []
+    for (const entry of this.#marks) {
+      if (entry.mark === mark) out.push(entry.row)
+    }
+    return out
+  }
 
-    const total = this.#historyLength
-    const maxTop = Math.max(1, total - this.liveHeight + 1)
-    const current = this.#scrollTop === 0 ? maxTop : this.#scrollTop
-    const target = Math.max(1, Math.min(maxTop, current + amount))
-    if (target === current) return Promise.resolve()
+  /** Return 1-based history row spans for all nodes with an `id` or `mark`, oldest first. */
+  getSpans(mark?: string): StreamSpan[] {
+    const out: StreamSpan[] = []
+    for (const span of this.#spans) {
+      if (mark !== undefined && span.mark !== mark) continue
+      out.push({ ...span })
+    }
+    return out
+  }
 
+  /** Return the currently visible 1-based history row window and screen bounds, if non-empty. */
+  getVisibleWindow(): StreamVisibleWindow | undefined {
+    const { bottom, top, visible, visibleStartRow } = this.#snapshot
+    if (visible.length === 0 || visibleStartRow <= 0) return undefined
+    return {
+      bottom,
+      endRow: visibleStartRow + visible.length - 1,
+      startRow: visibleStartRow,
+      top,
+    }
+  }
+
+  #animateTo(target: number, current: number): Promise<void> {
     this.#scrollAnim?.cancel()
+    this.#scrollTarget = target
 
     const ret = Promise.withResolvers<void>()
 
@@ -277,6 +342,7 @@ export class Stream extends Surface<StreamEvents> {
       const remaining = Math.abs(target - top)
       if (remaining === 0) {
         this.#scrollTop = target >= lastTop ? 0 : target
+        this.#scrollTarget = undefined
         this.emitScroll()
         ret.resolve()
         this.#scrollAnim = undefined
@@ -294,6 +360,7 @@ export class Stream extends Surface<StreamEvents> {
       this.#scrollAnim = {
         cancel: () => {
           clearTimeout(t)
+          this.#scrollTarget = undefined
           ret.resolve()
           this.#scrollAnim = undefined
         },
@@ -302,6 +369,72 @@ export class Stream extends Surface<StreamEvents> {
 
     tick()
     return ret.promise
+  }
+
+  scroll(lines = 0.5): Promise<void> {
+    const amount = Math.trunc(Math.abs(lines) < 1 ? lines * this.liveHeight : lines)
+    if (amount === 0) return Promise.resolve()
+
+    const total = this.#historyLength
+    const maxTop = Math.max(1, total - this.liveHeight + 1)
+    const current = this.#scrollTop === 0 ? maxTop : this.#scrollTop
+    const target = Math.max(1, Math.min(maxTop, current + amount))
+    if (target === current) return Promise.resolve()
+
+    return this.#animateTo(target, current)
+  }
+
+  /** Scroll so that 1-based history `row` is aligned at the top of the viewport. */
+  scrollTo(row: number): Promise<void> {
+    const total = this.#historyLength
+    const maxTop = Math.max(1, total - this.liveHeight + 1)
+    const current = this.#scrollTop === 0 ? maxTop : this.#scrollTop
+    const target = Math.max(1, Math.min(maxTop, Math.trunc(row)))
+    if (target === current) {
+      this.#scrollAnim?.cancel()
+      this.#scrollTarget = undefined
+      return Promise.resolve()
+    }
+    return this.#animateTo(target, current)
+  }
+
+  /**
+   * Jump to the previous or next node tagged with `mark`, aligning its start
+   * row to the top of the viewport. When jumping `"next"` past the last
+   * jumpable mark while scrolled up, returns to the live bottom.
+   */
+  async scrollMark(mark: string, direction: "prev" | "next"): Promise<boolean> {
+    const total = this.#historyLength
+    const maxTop = Math.max(1, total - this.liveHeight + 1)
+    const base = this.#scrollTarget ?? (this.#scrollTop === 0 ? maxTop : this.#scrollTop)
+    const rows = this.getMarks(mark)
+
+    if (direction === "prev") {
+      let target: number | undefined
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i] < base) {
+          target = rows[i]
+          break
+        }
+      }
+      if (target === undefined) return false
+      await this.scrollTo(target)
+      return true
+    }
+
+    const next = rows.find((row) => row > base && row <= maxTop)
+    if (next !== undefined) {
+      await this.scrollTo(next)
+      return true
+    }
+    if (
+      this.#scrollTop !== 0 ||
+      (this.#scrollTarget !== undefined && this.#scrollTarget < maxTop)
+    ) {
+      await this.scrollBottom()
+      return true
+    }
+    return false
   }
 
   async scrollBottom(): Promise<void> {
@@ -326,22 +459,34 @@ export class Stream extends Surface<StreamEvents> {
     return this.scroll(lines)
   }
 
-  async #render(): Promise<{ commitLimit: number; rows: string[] }> {
+  async #render(): Promise<{
+    commitLimit: number
+    rows: string[]
+    ends: number[]
+    liveMarks: { mark: string; rowOffset: number; state: RenderState }[]
+    liveSpans: {
+      contentOffsets: number[]
+      id?: string
+      mark?: string
+      state: RenderState
+    }[]
+  }> {
     const ctx = this.$r.ctx
 
     // Render tracked nodes. Node.render() owns cache invalidation, so clean
-    // nodes return cached rows immediately; Stream only preserves the
-    // previous row count when a node shrinks so stale terminal rows clear.
+    // nodes return cached rows immediately. Once a node has committed
+    // rows, keep its layout width: offsets into that layout cannot be
+    // applied to a fresh wrap at a different width.
     await Promise.all(
       this.#state.map(async (s) => {
         const prev = s.rows ?? []
-        const len = prev.length
+        const width = s.commit === 0 ? ctx.width : (s.width ?? ctx.width)
         const frozen = prev.slice(0, s.commit)
         s.dirty = false
-        const rendered = await s.node.render(ctx)
+        const rendered = await s.node.render(width === ctx.width ? ctx : { ...ctx, width })
         const mutableStart = s.commit === 0 ? 0 : findFrozenPrefixEnd(rendered, frozen)
+        s.width = width
         s.rows = [...frozen, ...rendered.slice(mutableStart)]
-        if (s.rows.length < len) s.rows.push(...Array(len - s.rows.length).fill(""))
       })
     )
 
@@ -362,19 +507,59 @@ export class Stream extends Surface<StreamEvents> {
     this.#state = [...states]
 
     const rows: string[] = []
+    const ends: number[] = []
+    const liveMarks: { mark: string; rowOffset: number; state: RenderState }[] = []
+    const liveSpans: {
+      contentOffsets: number[]
+      id?: string
+      mark?: string
+      state: RenderState
+    }[] = []
     let commitLimit: number | undefined
     for (const s of this.#state) {
       if (commitLimit === undefined && s.live) commitLimit = rows.length
-      if (s.rows) rows.push(...s.rows)
+      const narrow = (s.width ?? ctx.width) > ctx.width
+      const mark = s.node.state.mark
+      const id = s.node.id()
+      const trackSpan = id !== undefined || mark !== undefined
+      const contentOffsets: number[] = []
+      const stateRows = s.rows ?? []
+      let markSourceIndex = -1
+      if (mark && !s.markCommitted && stateRows.length > 0) {
+        const firstNonBlank = stateRows.findIndex((r) => r.trim().length > 0)
+        markSourceIndex = firstNonBlank === -1 ? 0 : firstNonBlank
+      }
+      const uncommitted = stateRows.slice(s.commit)
+      for (let j = 0; j < uncommitted.length; j++) {
+        if (s.commit + j === markSourceIndex) {
+          liveMarks.push({ mark: mark!, rowOffset: rows.length, state: s })
+        }
+        const row = uncommitted[j]
+        if (narrow) {
+          const wrapped = formatText(row.trimEnd(), { width: ctx.width, wrap: "char" })
+          for (const w of wrapped) {
+            const idx = rows.length
+            rows.push(w)
+            if (trackSpan && stripAnsi(w).trim().length > 0) contentOffsets.push(idx)
+          }
+        } else {
+          const idx = rows.length
+          rows.push(row)
+          if (trackSpan && stripAnsi(row).trim().length > 0) contentOffsets.push(idx)
+        }
+        ends.push(rows.length)
+      }
+      if (trackSpan && (contentOffsets.length > 0 || s.spanStart !== undefined)) {
+        liveSpans.push({ contentOffsets, id, mark, state: s })
+      }
     }
-    return { commitLimit: commitLimit ?? rows.length, rows }
+    return { commitLimit: commitLimit ?? rows.length, ends, liveMarks, liveSpans, rows }
   }
 
   async _render(frame: RenderFrame): Promise<void> {
-    const { commitLimit, rows: allRows } = await this.#render()
+    const { commitLimit, ends, liveMarks, liveSpans, rows: allRows } = await this.#render()
     const old = this.#snapshot
     const liveHeight = this.liveHeight
-    const committed = this.#committedRows()
 
     // Commit threshold = the *full terminal minus the baseline footer
     // height*. Steady state (footer == fixedFooterHeight) keeps
@@ -384,17 +569,81 @@ export class Stream extends Surface<StreamEvents> {
     // shrinks back. `fixedFooterHeight = 0` reduces to "commit at the
     // full terminal" (old behavior).
     const commitThreshold = Math.max(1, this.terminal.rows - this.#opts.fixedFooterHeight)
-    const liveStart = Math.min(commitLimit, Math.max(committed, allRows.length - commitThreshold))
-    const commit = allRows.slice(committed, liveStart)
+    const target = Math.min(commitLimit, allRows.length - commitThreshold)
+    // Never commit only half of a source row after projecting it to a narrower screen.
+    const firstUncommitted = ends.findIndex((end) => end > target)
+    const count = firstUncommitted === -1 ? ends.length : firstUncommitted
+    const liveStart = count > 0 ? ends[count - 1] : 0
+    const prevScrollbackLen = this.#scrollback.length
+    const commit = allRows.slice(0, liveStart)
     this.#scrollback.push(...commit)
+    const uncommittedMarks: StreamMark[] = []
+    for (const m of liveMarks) {
+      const row = prevScrollbackLen + m.rowOffset + 1
+      if (m.rowOffset < liveStart) {
+        m.state.markCommitted = true
+        this.#committedMarks.push({ mark: m.mark, row })
+      } else {
+        uncommittedMarks.push({ mark: m.mark, row })
+      }
+    }
+    this.#marks = [...this.#committedMarks, ...uncommittedMarks]
+    const uncommittedSpans: StreamSpan[] = []
+    for (const sp of liveSpans) {
+      let committedFirst = sp.state.spanStart
+      let committedLast = sp.state.spanEnd
+      let liveFirst: number | undefined
+      let liveLast: number | undefined
+
+      for (const off of sp.contentOffsets) {
+        const row = prevScrollbackLen + off + 1
+        if (off < liveStart) {
+          committedFirst ??= row
+          committedLast = row
+        } else {
+          liveFirst ??= row
+          liveLast = row
+        }
+      }
+
+      if (committedFirst !== undefined && committedLast !== undefined) {
+        sp.state.spanStart = committedFirst
+        sp.state.spanEnd = committedLast
+        const endRow = liveLast ?? committedLast
+        if (sp.state.spanRecord) {
+          sp.state.spanRecord.endRow = endRow
+          sp.state.spanRecord.id = sp.id
+          sp.state.spanRecord.mark = sp.mark
+        } else {
+          const rec: StreamSpan = {
+            endRow,
+            id: sp.id,
+            mark: sp.mark,
+            startRow: committedFirst,
+          }
+          sp.state.spanRecord = rec
+          this.#committedSpans.push(rec)
+        }
+      } else if (liveFirst !== undefined && liveLast !== undefined) {
+        uncommittedSpans.push({
+          endRow: liveLast,
+          id: sp.id,
+          mark: sp.mark,
+          startRow: liveFirst,
+        })
+      }
+    }
+    this.#spans = [...this.#committedSpans, ...uncommittedSpans]
     const liveRows = allRows.slice(liveStart)
     const historyLength = this.#scrollback.length + liveRows.length
     const maxTop = Math.max(1, historyLength - liveHeight + 1)
     if (this.#scrollTop > maxTop) this.#scrollTop = 0
 
-    // Bottom-anchored slice of (post-commit) addressable: the rows
-    // that actually paint in the scroll region.
-    let newVisible = liveRows.slice(-liveHeight)
+    const rows = [...this.#scrollback, ...liveRows]
+    // Fullscreen can backfill from retained history when reflow or a taller
+    // viewport leaves room. Normal-screen mode must not repeat committed rows
+    // that already exist in the terminal's physical scrollback.
+    let newVisible = (this.terminal.altScreen ? rows : liveRows).slice(-liveHeight)
     const historyChanged = this.#historyLength !== historyLength
 
     let deleteImages: (() => string) | undefined
@@ -422,15 +671,22 @@ export class Stream extends Surface<StreamEvents> {
       }
     }
 
+    let visibleStartRow = 0
+    if (newVisible.length > 0) {
+      visibleStartRow =
+        this.#scrollTop > 0 ? this.#scrollTop : Math.max(1, historyLength - newVisible.length + 1)
+    }
+
     const next: StreamSnapshot = {
       bottom: liveHeight,
       deleteVirtualPlacements: deleteImages,
       historyLength,
-      rows: [...this.#scrollback, ...liveRows],
+      rows,
       scrollTop: this.#scrollTop === 0 ? maxTop : this.#scrollTop,
       top: liveHeight - newVisible.length + 1,
       virtual: this.#scrollTop > 0,
       visible: newVisible,
+      visibleStartRow,
     }
 
     const plan: StreamRenderPlan = {
@@ -443,7 +699,7 @@ export class Stream extends Surface<StreamEvents> {
     this.#paint(plan)
 
     this.#snapshot = next
-    this.#advanceCommits(commit.length)
+    this.#advanceCommits(count)
     this.#dropCommittedStates()
 
     if (!this.pending) void this.emit("idle")
@@ -554,10 +810,6 @@ export class Stream extends Surface<StreamEvents> {
     }
   }
 
-  #committedRows(): number {
-    return this.#state.reduce((sum, s) => sum + s.commit, 0)
-  }
-
   get pending() {
     return this.active
   }
@@ -569,8 +821,8 @@ export class Stream extends Surface<StreamEvents> {
   /**
    * Terminal was resized. Forget only the paint mirror that mapped stream
    * rows onto the old screen geometry. App scrollback and per-state commit
-   * boundaries are preserved; retained nodes re-render at the new width
-   * through Node.render()'s cache key.
+   * boundaries are preserved. Nodes that haven't committed reflow at the
+   * new width; partially committed nodes retain their original layout.
    *
    * Paired with a screen-clear in the Renderer's resize handler — this
    * method only resets our mirror of what's on screen; the actual wipe
@@ -589,6 +841,7 @@ export class Stream extends Surface<StreamEvents> {
       top: 1,
       virtual: false,
       visible: [],
+      visibleStartRow: 0,
     }
     this.#scrollAnim?.cancel()
     this.invalidate()
@@ -597,9 +850,20 @@ export class Stream extends Surface<StreamEvents> {
   reset(opts: { keepNodes?: boolean } = {}): void {
     this.resetPaint()
     this.#scrollback = []
+    this.#committedMarks = []
+    this.#marks = []
+    this.#committedSpans = []
+    this.#spans = []
     this.#snapshot.historyLength = 0
     this.#scrollTop = 0
-    for (const s of this.#state) s.commit = 0
+    this.#scrollTarget = undefined
+    for (const s of this.#state) {
+      s.commit = 0
+      s.markCommitted = false
+      s.spanEnd = undefined
+      s.spanRecord = undefined
+      s.spanStart = undefined
+    }
     if (!opts.keepNodes) {
       for (const s of this.#state) s.freeze()
       this.#state = []

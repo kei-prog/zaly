@@ -29,16 +29,20 @@ export async function contextTree(app: App) {
   if (!model) {
     return app.notify("No model selected. Please select a model first.", { level: "error" })
   }
-  const prompt = await app.ctx.prompts().then((p) => p.render({ cwd: app.agent.ctx.cwd, model }))
+  const prompt = await app.ctx
+    .prompts()
+    .then((p) => p.render({ cwd: app.agent.ctx.cwd, model, session: app.agent.ctx.session }))
   const tools = await app.ctx.tools().then((t) => t.load())
   const masker = await app.agent.ctx.masker()
 
   const collapsed = new Set<string>(["tool-result", "compaction-summary", "user-tool-use", "task"])
   const expand = (c: TokenCount) => !collapsed.has(c.type) && !(c.kind && collapsed.has(c.kind))
 
-  const all = tokenStats(app.agent.messages, { expand, prompt, tools })
+  const estimate = { model: model.spec, reasoning: app.agent.ctx.reasoning }
+  const all = tokenStats(app.agent.messages, { ...estimate, expand, prompt, tools })
   const effective = masker?.enabled
     ? tokenStats(await masker.mask(app.agent.messages), {
+        ...estimate,
         expand,
         prompt,
         tools,

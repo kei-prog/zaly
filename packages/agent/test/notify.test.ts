@@ -101,24 +101,24 @@ describe("Notifier — event-driven lifecycle", () => {
     await session.start()
     expect(findTag(notifications, "session-start")).toBeDefined()
     expect(findTag(notifications, "session-start")?.data).toMatchObject({
-      date: expect.any(String),
-      time: expect.any(String),
+      action: "new",
+      time: { date: expect.any(String), time: expect.any(String) },
     })
   })
 
-  test("session-resume event triggers a 'session-resume' notification", async () => {
+  test("resuming triggers a session-start notification with the resume action", async () => {
     // Phase 1: build a session with prior messages so the store has real
     // active-chain content. Collect its nodes for use as a seed.
     const seed = await Session.load({ store: new MemoryStore() })
     await seed.start()
     await seed.add({ content: "hi", role: "user" })
     const seedNodes: SessionNode[] = []
-    for await (const n of seed.nodes()) seedNodes.push(n)
+    for (const n of await seed.nodes({ scope: "full" })) seedNodes.push(n)
 
     // Phase 2: load via the seeded store — Session.load runs #rebuild()
-    // so view.messages reflects the hydrated content. Subsequent autostart
-    // sees messages.length > 0 and fires session-resume (not session-start).
-    const session = await Session.load({ store: new MemoryStore(seedNodes) })
+    // so autostart sees the previously hydrated history.
+    // Searches are newest-first; a store seed is in append order.
+    const session = await Session.load({ store: new MemoryStore(seedNodes.toReversed()) })
     const notifications: Omit<MetaPart, "type">[] = []
     const agent = {
       ctx: {
@@ -141,8 +141,7 @@ describe("Notifier — event-driven lifecycle", () => {
     new Notifier().attach(agent)
 
     await session.add({ content: "follow-up", role: "user" })
-    expect(findTag(notifications, "session-resume")).toBeDefined()
-    expect(findTag(notifications, "session-start")).toBeUndefined()
+    expect(findTag(notifications, "session-start")?.data).toMatchObject({ action: "resume" })
   })
 
   test("compact event triggers 'compacted' notification + resets pressure", async () => {

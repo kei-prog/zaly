@@ -67,7 +67,14 @@ export class Masker {
   constructor(agent: Agent, opts: MaybeGetter<MaskerOptions> = {}) {
     this.#o = opts
     this.#agent = agent
-    agent.on("context", async (ctx) => (ctx.messages = await this.mask(ctx.messages)))
+    agent.on(
+      "context",
+      async (ctx) =>
+        (ctx.messages = await this.mask(ctx.messages, {
+          prompt: ctx.prompt,
+          tools: ctx.tools,
+        }))
+    )
     agent.ctx.on("session", () => this.reset())
   }
 
@@ -83,15 +90,15 @@ export class Masker {
     return this.#agent.session
   }
 
-  #maskOpts(opts?: MaskOpts): Required<MaskOpts> {
+  async #maskOpts(opts?: MaskOpts): Promise<Required<MaskOpts>> {
     const pressure = this.#agent.pressure
     return {
       force: false,
       limit: pressure.limit,
-      prompt: this.#agent.prompt,
       ratio: pressure.ratio,
-      tools: this.#agent.tools,
       ...opts,
+      prompt: opts?.prompt ?? (await this.#agent.prompt()),
+      tools: opts?.tools ?? (await this.#agent.tools()),
     }
   }
 
@@ -126,7 +133,7 @@ export class Masker {
   async mask(messages: readonly Message[], opts?: MaskOpts): Promise<Message[]> {
     if (!this.enabled || messages.length === 0) return [...messages]
 
-    const resolved = this.#maskOpts(opts)
+    const resolved = await this.#maskOpts(opts)
 
     // Masker has not yet been initialized for this session.
     // Use the session's mask checkpoint to restore the last threshold
@@ -149,11 +156,11 @@ export class Masker {
 
     // If the current pressure ratio exceeds the threshold, rebuild the mask decisions.
     if (resolved.ratio >= this.#threshold || resolved.force) {
-      const messageId = messages.at(-1)?.id
-      if (!messageId) throw new Error("Message in masker without ID. Should never happen.")
+      const m = this.#agent.session.messages.at(-1)
+      if (!m?.id) throw new Error("Message in masker without ID. Should never happen.")
       // Create a checkpoint first, with the CURRENT threshold, not the new one.
       await this.#session.addMaskCheckpoint({
-        messageId,
+        messageId: m.id,
         threshold: this.#threshold,
       })
       this.#update(messages, resolved)
@@ -172,12 +179,13 @@ export class Masker {
     this.#masked.clear()
     this.#stats.clear()
     this.#threshold = this.#opts.target + this.#opts.delta
-    const usage = tokenStats(messages, { prompt: opts.prompt, tools: opts.tools })
+
+    const estimate = { model: this.#agent.model?.spec, reasoning: this.#agent.ctx.reasoning }
+    const usage = tokenStats(messages, { ...estimate, prompt: opts.prompt, tools: opts.tools })
     // `pressure.ratio` is based on the current projected/masked request,
     // not the raw session. Raw history may exceed model context; masking
     // only needs to keep the projected request in a safe band.
-    const targetRatio = Math.max(this.#opts.target, this.#threshold - this.#opts.delta)
-    const target = opts.limit * targetRatio
+    const target = opts.limit * this.#opts.target
 
     // Return when already under target.
     if (usage.tokens <= target) return
@@ -207,7 +215,7 @@ export class Masker {
 
       if (p.turn <= this.#opts.keepTurns) continue
 
-      const tokens = estimatePart(p.part).tokens
+      const tokens = estimatePart(p.part, { ...estimate, message: p.message }).tokens
       if (tokens < this.#opts.minTokens) continue
 
       const part = p.mask()
@@ -220,7 +228,7 @@ export class Masker {
         `${p.part.type}${p.part.type === "tool-result" || p.part.type === "tool-call" ? `:${p.part.name}` : ""}`
       )
       this.#masked.set(id, msgParts)
-      const delta = tokens - estimatePart(part).tokens
+      const delta = tokens - estimatePart(part, { ...estimate, message: p.message }).tokens
       masked += delta
       mask -= delta
     }

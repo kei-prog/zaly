@@ -1,7 +1,8 @@
-import type { AnyTool, PermissionPresetName } from "@zaly/agent"
+import type { AnyTool, PathRules, PermissionPresetName, SearchOptions } from "@zaly/agent"
 import type { ReasoningEffort } from "@zaly/ai"
 import type { DeepPartial, Simplify } from "@zaly/shared"
-import type { KeyPatterns } from "@zaly/tui"
+import type { JsonObject } from "@zaly/shared/json"
+import type { KeyPatterns, ShikiSelection } from "@zaly/tui"
 
 export type ResourceFilter = {
   /** Whether the plugin is enabled. Defaults to true. */
@@ -13,17 +14,74 @@ export type ResourceFilter = {
    * `["skills"]` will disable all skills from the plugin.
    * Exclude is applied after include. */
   exclude?: string[]
+  /** When no include list is set, whether to load resources that are not excluded.
+   * Defaults to true for user resources. Project resources require an include list. */
+  default?: boolean
+  /** Approved revision of a project config. Managed by the resource picker. */
+  configHash?: string
+}
+
+export type FooterConfig = {
+  left: string[]
+  right: string[]
+}
+
+export type AcpAgentConfig = {
+  /** Command and arguments used to spawn the ACP stdio server. */
+  command: string[]
+  /** Extra environment variables merged into the ACP subprocess environment. */
+  env?: Record<string, string>
+  /** Short display label shown in the statusline (defaults to the agent key). */
+  label?: string
+}
+
+export type McpOAuthConfig = {
+  /** Pre-registered OAuth client ID (Dynamic Client Registration is used when omitted). */
+  clientId?: string
+  /** Optional OAuth client secret (supports `${ENV_VAR}` expansion). */
+  clientSecret?: string
+  /** Space-separated OAuth scopes to request (discovered automatically when omitted). */
+  scope?: string
+}
+
+export type McpServerConfig = {
+  /** Forward this remote MCP server to external ACP agents (e.g. `agy`).
+   *  Defaults to `false` to avoid duplicating servers already configured in the ACP agent. */
+  acp?: boolean
+  /** Set to `false` to disable this MCP server without removing it. Defaults to `true`. */
+  enabled?: boolean
+  /** Optional HTTP headers sent with every request (values support `${ENV_VAR}` expansion). */
+  headers?: Record<string, string>
+  /** Enable OAuth 2.1 browser authentication (also auto-detected when the server responds with HTTP 401). */
+  oauth?: boolean | McpOAuthConfig
+  /** Per-request timeout in milliseconds (defaults to 30000). */
+  timeoutMs?: number
+  /** Remote MCP Streamable HTTP endpoint URL (e.g. `https://mcp.example.com/mcp`). */
+  url: string
 }
 
 export type ResolvedConfig = {
-  /** Defaul model to use for the agent **/
+  /** Default external ACP agent name (e.g. "agy", "opencode"), or "local" for zaly's built-in agent. */
+  agent?: string
+  /** External ACP agent definitions selectable via `--agent <name>`. */
+  agents?: Record<string, AcpAgentConfig>
+  /** Expose selected built-in Zaly tools (default: grep, find, fetch) to ACP agents via local HTTP MCP.
+   *  Set to `false` to run the ACP agent in pure standard mode without Zaly tools or prompt hints. */
+  agentTools?: boolean | string[]
+  /** External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL. */
+  editor?: string
+  /** Remote MCP (Streamable HTTP) servers available to Zaly's built-in agent.
+   *  Not forwarded to ACP agents unless an entry sets `acp: true`. */
+  mcpServers?: Record<string, McpServerConfig>
+  /** Default model to use for the agent. */
   model?: string
-  /** Default reasoning effort **/
+  /** Default reasoning effort. */
   reasoning: ReasoningEffort
   tools: string[]
+  /** Backend configuration for the web search tool. */
+  search?: SearchOptions
   ui: {
-    /** scrollback: preserves terminal scrollback/search; footer scrolls away with mouse wheel because the terminal is scrolling
-   /* fullscreen: alternate screen + mouse; footer stays fixed; dedicated app viewport */
+    /** Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer. */
     mode: "scrollback" | "fullscreen"
     copyOnSelect: boolean
     /** Tools whose result body should be hidden in the UI. */
@@ -36,10 +94,15 @@ export type ResolvedConfig = {
     reasoning: boolean
     /** Theme name or path to custom theme file */
     theme: string
+    /** Syntax highlighting: auto uses the theme's Shiki counterpart or generates from its syntax slots; a bundled name overrides it. */
+    shiki: ShikiSelection
     /** What messages to show in the session tree. Defaults to assistant, reasoning, and tools. */
     sessionTree: ("assistant" | "reasoning" | "tools" | "system")[]
+    /** Make the background transparent. Defaults to false. */
+    transparent: boolean
     /** Maximum number of visible rows in the session tree. */
     treeHeight: number
+    footer: FooterConfig
   }
   skills: {
     /** Allow skills to be used by the agent. Defaults to true. */
@@ -49,7 +112,7 @@ export type ResolvedConfig = {
     /** Prefix for command actions. Defaults to `skill:`, e.g `/skill:SKILL_NAME` */
     actionPrefix?: string
   }
-  /** Template commands **/
+  /** Template commands. */
   commands: {
     /** Prefix for command actions. Defaults to `` */
     actionPrefix?: string
@@ -59,6 +122,10 @@ export type ResolvedConfig = {
     expr?: boolean
   }
   compaction: {
+    /** Start automatic compaction without pausing the foreground agent. */
+    backgroundEnabled: boolean
+    /** Context ratio at which background compaction starts. */
+    backgroundThreshold: number
     /** Enable automatic compaction when context is full */
     enabled: boolean
     /** Existing messages up to this many tokens will be preserved in the context */
@@ -67,7 +134,7 @@ export type ResolvedConfig = {
     reasoning: ReasoningEffort
     /** Maximum number of tokens to use for the generated summary */
     summaryTokens: number
-    /** Threshold for automatic compaction. */
+    /** Context ratio at which the agent waits for compaction before continuing. */
     threshold: number
   }
   masking: {
@@ -90,14 +157,18 @@ export type ResolvedConfig = {
   permissions: {
     /** Permissions preset to use. Defaults to "permissive". */
     preset: PermissionPresetName
-    allow?: string[]
-    deny?: string[]
-    ask?: string[]
+    network?: PathRules
+    read?: PathRules
+    write?: PathRules
   }
   plugins?: string[]
   keymap?: Record<string, KeyPatterns>
   /** Resource configuration for zaly. */
   resources?: Record<string, ResourceFilter>
+  bash: {
+    /** Additional environment variables to set when running bash commands. */
+    env?: Record<string, string>
+  }
   /** System integrations and external commands used by zaly. */
   system: {
     /** Command used by the bash tool. */
@@ -115,13 +186,14 @@ export type Config = Simplify<
   }
 >
 
-export type TypiaConfig = Omit<Config, "keymap"> & {
+export type ConfigInput = Omit<Config, "keymap"> & {
   keymap?: Record<string, string | string[]>
 }
 
-export type ConfigScope = "user" | "workspace" | "project"
+export type ConfigScope = "user" | "project"
 
 export type State = {
   lastModel?: string
   inputHistory?: string[]
+  custom?: Record<string, JsonObject>
 }

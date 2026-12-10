@@ -1,10 +1,10 @@
 import type { RenderCtx } from "../core/ctx.ts"
-import type { Accessor } from "../core/reactive.ts"
+import type { Accessor, Reactive } from "../core/reactive.ts"
 import type { State } from "../core/state.ts"
 import type { WrapMode } from "../layout/text.ts"
 import type { MarkdownRenderer } from "../markdown/renderer.ts"
 import type { MdOptions } from "../markdown/types.ts"
-import type { ShikiTheme } from "../shiki/types.ts"
+import type { ShikiThemeInput } from "../shiki/types.ts"
 import type { AnyStyle } from "../style/types.ts"
 import type { Image } from "./image.ts"
 import type { TextContent } from "./text.ts"
@@ -13,9 +13,10 @@ import { hasColors } from "@zaly/shared/env"
 import { Node } from "../core/node.ts"
 import { createAsync, signal, unwrap, useContext } from "../core/reactive.ts"
 import { RenderContext } from "../core/render.ts"
-import { calcLayout, expandTabs, formatText } from "../layout/text.ts"
+import { calcLayout, expandTabs, formatLines, formatText } from "../layout/text.ts"
 import { shikiWorker } from "../shiki/client.ts"
 import { codeToAnsi } from "../shiki/shiki.ts"
+import { shikiTheme } from "../shiki/theme.ts"
 import { textContent } from "./text.ts"
 
 export interface MarkdownState {
@@ -23,6 +24,8 @@ export interface MarkdownState {
    *  pass `signal()` / `memo()` for streaming content that re-parses on
    *  each render and subscribes the node to the signal. */
   content: TextContent
+  /** Base directory for relative file links. Defaults to process.cwd(). */
+  cwd?: Reactive<string>
   /** Options forwarded to `renderMarkdown`. */
   options?: MdOptions
   /**
@@ -32,6 +35,8 @@ export interface MarkdownState {
    * as plain text.
    */
   syntax?: boolean
+  /** Maximum rendered rows after wrapping, followed by a count of omitted rows. */
+  limit?: number
   wrap?: WrapMode
   style?: AnyStyle
 }
@@ -40,7 +45,7 @@ type ShikiCode = {
   key: string
   code: string
   lang: string
-  theme?: ShikiTheme
+  theme?: ShikiThemeInput
   inflight?: Promise<string>
   ac?: AbortController
   result?: string
@@ -97,7 +102,7 @@ export class Markdown extends Node<MarkdownState> {
   /** Find a highlighted result for a prefix of `code` in the cache. This
    * handles streaming updates where the full code block isn't available yet
    * and prevents flashing un-highlighted text on each update. */
-  #streamingHighlight(code: string, lang: string, theme?: ShikiTheme) {
+  #streamingHighlight(code: string, lang: string, theme?: ShikiThemeInput) {
     let ret: ShikiCode | undefined
     for (const c of this.#code.values()) {
       if (!c.result || c.lang !== lang || c.theme !== theme) continue
@@ -107,7 +112,7 @@ export class Markdown extends Node<MarkdownState> {
     return ret?.result ? ret.result + code.slice(ret.code.length) : code
   }
 
-  #highlight(code: string, lang?: string, theme?: ShikiTheme): string {
+  #highlight(code: string, lang?: string, theme?: ShikiThemeInput): string {
     if (!lang) return code
     const key = shikiWorker.key({ code, lang, theme })
     const ret = this.#code.get(key)
@@ -122,7 +127,7 @@ export class Markdown extends Node<MarkdownState> {
       const { MarkdownRenderer } = await import("../markdown/renderer.ts")
       this.#renderer = new MarkdownRenderer({ ...this.state.options, parent: this })
     }
-    let source = await textContent(this.state.content, ctx)
+    let source = textContent(this.state.content, ctx)
     source = expandTabs(source)
     let formatted: string
 
@@ -132,7 +137,8 @@ export class Markdown extends Node<MarkdownState> {
 
       formatted = await this.#renderer.render(source, {
         ...ctx,
-        highlight: (code, lang) => this.#highlight(code, lang, ctx.style.theme.shiki),
+        cwd: unwrap(this.state.cwd),
+        highlight: (code, lang) => this.#highlight(code, lang, shikiTheme(ctx.style.theme)),
         images: unwrap(this.#images) ?? true,
       })
 
@@ -150,17 +156,19 @@ export class Markdown extends Node<MarkdownState> {
       }
     }
 
-    return formatText(formatted, {
+    const rows = formatText(formatted, {
       indent: true,
       style: this.state.style ? ctx.style.add(this.state.style) : undefined,
       width: ctx.width,
       wrap: this.state.wrap,
       wrapBg: true,
     })
+    const limit = this.state.limit
+    return limit === undefined ? rows : formatLines(rows, { limit, style: ctx.style.muted })
   }
 
   override async layout(ctx: RenderCtx) {
-    return calcLayout(await textContent(this.state.content, ctx))
+    return calcLayout(textContent(this.state.content, ctx))
   }
 }
 

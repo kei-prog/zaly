@@ -1,41 +1,49 @@
 import type { LogLevel } from "@zaly/shared/logger"
-import type { RenderCtx } from "../core/ctx.ts"
 import type { Node } from "../core/node.ts"
 import type { State } from "../core/state.ts"
+import type { StyleBuilder } from "../style/builder.ts"
 import type { Color } from "../style/types.ts"
 import type { TextContent } from "./text.ts"
 
 import { stringWidth } from "@zaly/shared/ansi"
 import { hasColors } from "@zaly/shared/env"
+import { memo, unwrap } from "../core/reactive.ts"
+import { isMarkdown } from "../style/inspect.ts"
 import { box } from "./box.ts"
 import { markdown } from "./markdown.ts"
+import { show } from "./show.ts"
 import { text } from "./text.ts"
 import { widget } from "./widget.ts"
 
 export type LogStyle = "badge" | "icon" | "prompt" | "title" | "text" | "notif"
 
+const BULLET = "●"
+
 export interface LogState {
   level: LogLevel
   content: TextContent
+  /** Base directory for relative links in Markdown content. */
+  cwd?: string
   title?: string
   /** Rendering of the per-level prefix chunk. Defaults by level. */
   style?: LogStyle
   /** Single-glyph icon for `icon` / `prompt` styles. */
   icon?: string
   /** Theme slot or color name used to tint the prefix. */
-  color?: Color
+  color?: Color<false>
   /** Extra plain text prepended to the auto prefix (unstyled). */
   prefix?: string
   /** Theme slot or color name for the body text. Defaults by level, except */
-  textColor?: Color
+  textColor?: Color<false>
   markdown?: boolean
+  bullet?: boolean
 }
 
 interface LevelDefaults {
   style: LogStyle
   icon?: string
-  color?: Color
-  textColor?: Color
+  color?: Color<false>
+  textColor?: Color<false>
 }
 
 /** Per-level default prefix style + icon + color. Matches rekal's
@@ -46,13 +54,13 @@ const defaultLogStyles: Record<LogLevel, LevelDefaults> = {
   error: { color: "error", icon: "✖ ", style: "badge", textColor: "error" },
   fatal: { color: "error", icon: "☢ ", style: "badge" },
   info: { color: "info", icon: "ℹ ", style: "icon" },
-  log: { color: "muted", icon: "●", style: "icon" },
+  log: { color: "muted", icon: BULLET, style: "icon" },
   success: { color: "success", icon: "✔ ", style: "icon" },
   trace: { color: "muted", icon: "⠿", style: "icon", textColor: "muted" },
   warn: { color: "warn", icon: "⚠", style: "badge", textColor: "warn" },
 }
 
-const noColorStyles: Record<LogStyle, LogStyle> = {
+const noColorStyles: Record<LogStyle, LogStyle | undefined> = {
   badge: "title",
   icon: "text",
   notif: "text",
@@ -61,34 +69,42 @@ const noColorStyles: Record<LogStyle, LogStyle> = {
   title: "text",
 }
 
-function renderPrefix(s: LogState, ctx: RenderCtx): string {
-  const style = ctx.style
-
+function getLogStyle(s: LogState): LogStyle {
   const base = defaultLogStyles[s.level]
-  let ls: LogStyle = s.style ?? base.style
-  if (!hasColors) ls = noColorStyles[ls]
+  const ls: LogStyle = s.style ?? base.style
+  return hasColors ? ls : (noColorStyles[ls] ?? ls)
+}
 
+function renderPrefix(s: LogState, style: StyleBuilder): string {
+  const base = defaultLogStyles[s.level]
+  const ls = getLogStyle(s)
   let icon = s.icon ?? base.icon ?? ""
-  icon = icon === "" ? "" : `${icon}${" ".repeat(2 - stringWidth(icon))}`
-  const color: Color = s.color ?? base.color ?? "inherit"
+  const color: Color<false> = s.color ?? base.color ?? "inherit"
+
+  const parts: string[] = []
+  if (s.bullet && !(icon && (ls === "icon" || ls === "prompt")))
+    parts.push(style.fg(color)(` ${BULLET}`))
+  icon = icon ? `${" ".repeat(Math.max(0, 2 - stringWidth(icon)))}${icon}` : ""
 
   // text doesn't get a prefix
-  let styledPrefix = ""
   if (ls === "badge") {
-    styledPrefix = style.bg(color).fg("black").bold(` ${s.level} `)
-  } else if (ls === "icon") {
-    styledPrefix = style.fg(color)(icon)
+    parts.push(style.bg(color).fg(color).darken(60).bold(` ${s.level} `))
+  } else if (ls === "icon" && icon) {
+    parts.push(style.fg(color)(icon))
   } else if (ls === "prompt") {
-    styledPrefix = style.fg(color).bold(`${icon} ${s.level}`)
+    if (icon) parts.push(style.fg(color)(icon))
+    parts.push(style.fg(color).bold(s.level))
   } else if (ls === "title") {
-    styledPrefix = style.fg(color).bold(`${s.level}:`)
+    parts.push(style.fg(color).bold(`${s.level}:`))
   } else if (ls === "notif") {
-    styledPrefix = style.fg(color).bold(`${icon} ${s.title ?? s.level}`)
+    if (icon) parts.push(style.fg(color)(icon))
+    parts.push(style.fg(color).bold(s.title ?? s.level))
   }
 
-  if (s.prefix) styledPrefix = s.prefix + styledPrefix
-  if (s.title && ls !== "notif") styledPrefix += style.bold(` ${s.title}`)
-  return styledPrefix
+  if (s.prefix) parts.unshift(s.prefix)
+  if (s.title && ls !== "notif") parts.push(style.bold(s.title))
+
+  return parts.join(" ")
 }
 
 /**
@@ -114,22 +130,23 @@ export const log = widget((state: State<LogState>, ...children: Node[]) => {
       : undefined,
     width: "fill",
   } as const
-  if (state.content !== "") {
-    children = [
-      (state.markdown ?? true) ? markdown(state.content, style) : text(state.content, style),
-      ...children,
-    ]
-  }
+
+  const useMarkdown = memo(() => {
+    const content = unwrap(state.content)
+    return (state.markdown ?? true) && (typeof content !== "string" || isMarkdown(content))
+  })
+
+  const hasPrefix = !(getLogStyle(s) === "text" && !state.prefix && !state.title)
+
   return box(
     {
       ...(s.style === "notif"
         ? {
             border: "single",
             borderStyle: { fg: color },
-            borderTitle: (ctx) => renderPrefix(state, ctx),
+            borderTitle: (ctx) => renderPrefix(state, ctx.style),
             borderTitleAlign: "center",
             padding: [0, 1],
-            //style: "overlay",
             width: "fill",
           }
         : undefined),
@@ -137,9 +154,19 @@ export const log = widget((state: State<LogState>, ...children: Node[]) => {
       gap: 1,
       visible: state.visible,
     },
-    s.style === "notif"
-      ? undefined
-      : text((ctx) => renderPrefix(state, ctx), { flexShrink: 0, wrap: "none" }),
-    box({ flexDirection: "column", flexGrow: 1, gap: 1 }, ...children)
+    text((ctx) => renderPrefix(state, ctx.style), {
+      flexShrink: 0,
+      visible: s.style !== "notif" && hasPrefix,
+      wrap: "none",
+    }),
+    box(
+      { flexDirection: "column", flexGrow: 1, gap: 1 },
+      show({
+        children: () => markdown(state.content, { ...style, cwd: state.cwd }),
+        fallback: () => text(state.content, style),
+        when: useMarkdown,
+      }),
+      ...children
+    )
   )
 })

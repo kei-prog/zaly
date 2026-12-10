@@ -11,11 +11,14 @@
  */
 
 import type { MaybePromise, Simplify } from "@zaly/shared"
-import type { Static, TObject, TSchema } from "typebox/type"
+import type { JsonObject } from "@zaly/shared/json"
+import type { Static, TObject } from "typebox/type"
 import type { ApiKey } from "./auth/manager.ts"
 import type { OAuthOptions } from "./auth/oauth/types.ts"
+import type { AiError } from "./error.ts"
 import type { ModelCatalog } from "./models/catalog.ts"
 import type { FinishReason, Usage } from "./provider.ts"
+import type { OpenAIMessage } from "./providers/openai.ts"
 import type { AnyProvider } from "./providers/registry.ts"
 
 /** Plain text in user, assistant, or tool-result content. */
@@ -30,7 +33,8 @@ export interface TextPart {
 }
 
 export type WirePart = {
-  /** Provider specific private wire data that travels with the message */
+  /** Provider-specific round-trip data, valid only for the originating model.
+   *  Model.stream strips it from foreign-model tool calls before replay. */
   wire?: Record<string, unknown>
 }
 
@@ -93,6 +97,12 @@ export interface ToolCallPart<N extends string = string, A = unknown> extends Wi
   id: string
   name: N
   params: A
+  /** Host execution identity, independent of the provider-facing call id. */
+  taskId?: string
+  /** Pre-hook cleaned arguments, present only when a hook changed the effective params. */
+  originalParams?: unknown
+  /** Blocks execution. A string records the reason, including an empty string. */
+  aborted?: boolean | string
 }
 
 export type ErrorCode = Uppercase<string>
@@ -143,14 +153,20 @@ export type Content = string | ContentPart[]
  *      parts (images / pdf / audio / video). */
 export type ToolResultPart<N extends string = string, M extends object = object> = {
   type: "tool-result"
+  /** Matches the originating call's host execution identity. */
+  taskId?: string
   id: string
   name: N
   content: Content
   isError?: boolean
+  /** Structured result retained alongside its model-facing JSON content. */
+  result?: JsonObject
+  /** True for a non-final execution snapshot. */
+  partial?: boolean
   /** Set when `isError: true` and a structured `AiError` was caught.
    *  Invisible to providers — pure metadata for downstream consumers. */
   error?: ErrorInfo
-  /** Sidecar payload the tool wrote to `ctx.meta` during the call —
+  /** Sidecar payload returned by the tool —
    *  not serialized to the wire, not shown to the model. Rides alongside
    *  this result in the message list so other tools and the TUI can
    *  inspect it later (e.g. file freshness derives the most recent
@@ -174,15 +190,32 @@ export interface ReasoningPart {
    *  — Model.stream's transform drops reasoning whose owning model id
    *  doesn't match before forwarding to the provider. */
   signature?: string
+  /** Opaque Anthropic redacted thinking data. Never display or modify it. */
+  redacted?: string
+}
+
+export type MessageSource =
+  | `plugin:${string}`
+  | `composer:${string}`
+  | `agent:${string}`
+  | `command:${string}`
+
+export type MessageMeta = {
+  source?: MessageSource
+  /** UI visibility hint. Does not affect model context or persistence. */
+  visible?: boolean
+  [key: string]: unknown
 }
 
 type MessageBase = {
   /** Stable session-scoped identifier. Set by `Session.add`. */
   id?: string
+  /** Application-defined message kind, used to select custom renderers.
+   *  Does not affect the message's role or model-context participation. */
+  kind?: string
   /** Wall-clock commit time (ms). Set by `Session.add`. */
   ts?: number
-  /** Hint for renderers to skip this message. */
-  hidden?: boolean
+  meta?: MessageMeta
 } & (
   | {
       role: "system"
@@ -193,12 +226,10 @@ type MessageBase = {
        *  transforms it (see `errorToMeta()`) — until that's wired up
        *  end-to-end, provider adapters throw on a raw `ErrorPart`. */
       content: string | (TextPart | MetaPart | ErrorPart)[]
-      meta?: Record<string, unknown> & { kind?: string }
     }
   | {
       role: "user"
       content: string | (TextPart | MetaPart | Attachment | ErrorPart)[]
-      meta?: Record<string, unknown>
     }
   | {
       role: "assistant"
@@ -253,7 +284,7 @@ export type AnyPart = Exclude<AnyContent[number], string>
  *  // in @zaly/agent/src/types.ts
  *  declare module "@zaly/ai" {
  *    interface ToolContext {
- *      perms?: PermissionManager
+ *      permissions?: ToolPermissions
  *      spawns?: SpawnRegistry
  *      files?: FileTracker
  *    }
@@ -262,41 +293,53 @@ export type AnyPart = Exclude<AnyContent[number], string>
  *
  *  After the augmenting module is imported anywhere in the project,
  *  tools see fully-typed access to those keys without casts. */
-export interface ToolContext<M extends object = object> {
+export interface ToolContext {
+  /** Tool name — matches the `ToolDef.name` that produced this call. */
+  name?: string
   /** Session cwd — anchor for path resolution and bash-spawn cwd. */
   cwd?: string
   /** Agent-level abort. Tools that spawn long-running work should pass
    *  this through to `Spawn`/`fetch` so cancellation propagates. */
   signal?: AbortSignal
-  /** Per-call sidecar slot. `runTool` initialises this to a fresh `{}`
-   *  on a per-call copy of the ctx; tools mutate it during execution
-   *  (`ctx.meta.file = { ... }`) to record machine-readable breadcrumbs
-   *  that survive into `ToolResultPart.meta`. Wire-invisible — the model
-   *  never sees this. */
-  meta?: M
+  /** Publish a non-final replacement snapshot. Metadata-only updates are renderer-only.
+   * Provided by the harness; optional for tools invoked directly. */
+  update?: (update: ToolUpdate) => void
+  /** Register one synchronous model-facing result producer (last registration wins).
+   * Called for initial delivery, changed task polls, and successful completion, never for live rendering.
+   * The returned value may consume unread output; canonical live/final results stay separate. */
+  onPoll?: (produce: () => ToolReturn) => void
 }
-export type StaticOf<T> = T extends TSchema ? Static<T> : unknown
 export type ToolDef<
   Params extends TObject = TObject,
-  Result extends TSchema | undefined = undefined,
-  Meta extends object = object,
+  Result extends ToolReturn = ToolReturn,
   Args = Static<Params>,
-  Ret = StaticOf<Result>,
 > = {
   desc?: string
-  call: (args: Args, ctx: ToolContext<Meta>) => MaybePromise<Ret>
-  preflight?: (args: Args, ctx: ToolContext<Meta>) => void | Promise<void>
+  call: (args: Args, ctx: ToolContext) => MaybePromise<Result>
+  preflight?: (args: Args, ctx: ToolContext) => void | Promise<void>
   name: string
   params: Params
   parallel?: boolean
-  result?: Result
+  /** Include this tool in the default toolset for the agent. */
+  default?: boolean
 }
 
-export interface Tool<Params = unknown, Result = unknown, Meta extends object = object> {
+export interface Tool<
+  Params = unknown,
+  Result = unknown,
+  Meta extends object = ReturnMeta<Result>,
+> {
+  /** Type-only inference metadata; never created or read at runtime. */
+  readonly _types?: {
+    params: Params
+    return: Result
+    meta: Meta
+  }
   name: string
   desc?: string
+  /** Include this tool in the default toolset for the agent. */
+  default?: boolean
   params: Params
-  result?: unknown
   /** When `true`, multiple in-flight calls of this tool from the same
    *  assistant message run concurrently. When `false` (default), the
    *  harness chains them: a slow call promotes to a background task and
@@ -305,70 +348,89 @@ export interface Tool<Params = unknown, Result = unknown, Meta extends object = 
    *  should keep the default; pure-read tools (read, fetch, list) can opt
    *  in by setting `parallel: true`. */
   parallel?: boolean
-  /** Per-tool validator. Owns the params/result compile state and
-   *  lazy-loads typebox on first call. Created by `defineTool`. */
+  /** Per-tool params validator. Lazy-loads typebox on first call. */
   validator: {
     validateParams: (params: unknown) => Promise<Params>
-    validateResult: (result: unknown) => Promise<Awaited<Result>>
     cleanParams: (params: unknown) => Promise<unknown>
   }
   // oxlint-disable-next-line typescript/method-signature-style
-  call(params: Params, ctx: ToolContext<Meta>): Promise<Result>
+  call(params: Params, ctx: ToolContext): Promise<Result>
   // oxlint-disable-next-line typescript/method-signature-style
-  preflight?(params: Params, ctx: ToolContext<Meta>): void | Promise<void>
+  preflight?(params: Params, ctx: ToolContext): void | Promise<void>
 }
 
-export type ParamsOf<T extends Tool = Tool> = unknown extends Parameters<T["call"]>[0]
-  ? unknown
-  : Parameters<T["call"]>[0]
+export type ParamsOf<T extends Tool = Tool> = NonNullable<T["_types"]>["params"]
 
-export type ResultOf<T extends Tool = Tool> =
-  unknown extends Awaited<ReturnType<T["call"]>> ? unknown : Awaited<ReturnType<T["call"]>>
+/** Author-facing return, before normalization. */
+export type ReturnOf<T extends Tool = Tool> = NonNullable<T["_types"]>["return"]
+
+type ReturnMeta<R> = ReturnedMeta<R>
+
+type NormalizedResult<R, M extends object> = unknown extends R
+  ? ToolResultBase<M>
+  : [R] extends [never]
+    ? ToolResult<{ error: ErrorInfo; meta?: M }>
+    : R extends ToolReturn
+      ? ToolResult<R>
+      : ToolResultBase<M>
+
+/** Normalized result inferred from the tool's return type. */
+export type ResultOf<T extends Tool = Tool> = NormalizedResult<ReturnOf<T>, MetaOf<T>>
 
 export type SafeParamsOf<T extends Tool = Tool> = Partial<ParamsOf<T>> | undefined
 
-export type MetaOf<T extends Tool = Tool> = T extends Tool<unknown, unknown, infer M> ? M : object
+export type MetaOf<T extends Tool = Tool> = NonNullable<T["_types"]>["meta"]
 
-/** A long-running tool result. Tools that may take longer than the
- *  harness's grace window return one of these instead of a `ToolResult`,
- *  letting the harness race completion against the grace and either
- *  surface the final result or promote the work to a background task.
- *
- *  - `poll()` is synchronous and returns the current state — partial or
- *    final. After `running` flips to `false`, subsequent calls return
- *    the same final snapshot. **Advances any internal cursor**: a tool
- *    that streams incremental output (bash) returns only what's new
- *    since the previous poll.
- *  - `hasNew?()` is the non-consuming companion: returns `true` if a
- *    `poll()` right now would produce non-empty new content. Heartbeats
- *    use it to flag tasks worth polling. Tools without progressive
- *    output can omit it; consumers fall back to "no hint".
- *  - `done` resolves when `poll().running` would flip to `false`. Never
- *    rejects — completion is reflected in the snapshot, not as an error.
- *  - `abort()` requests termination of the underlying work. Idempotent.
- *
- *  Tool authors don't need to know about Tasks or the agent loop — they
- *  return a Streamable, the harness handles the rest. The runtime guard
- *  `isStreamable` (in `@zaly/ai/tools`) detects this shape. */
-export interface Streamable {
-  poll: () => ToolResult & { running: boolean }
-  hasNew?: () => boolean
-  done: Promise<void>
-  abort: () => void
-}
+/** Author-facing return value. Strings/arrays are content; objects are explicit envelopes. */
+export type ToolReturn<Meta extends object = object> =
+  | Content
+  | ({ meta?: Meta } & (
+      | { content: Content; result?: never; error?: never }
+      | { result: JsonObject; content?: never; error?: never }
+      | { error: ErrorInfo | AiError; content?: never; result?: never }
+    ))
 
-/** Normalised tool execution outcome — maps 1:1 to `ToolResultPart`.
- *  `isError: true` is the LLM-facing signal that the call failed; the
- *  `content` field carries the tool's success output (string or rich
- *  part array) or a formatted error payload the model should read.
- *  `error` carries structured info for richer downstream rendering;
- *  `meta` is wire-invisible sidecar data the tool wrote to `ctx.meta`. */
-export interface ToolResult<T extends object = object> {
-  isError?: boolean
-  content: Content
-  error?: ErrorInfo
-  meta?: T
-}
+/** A replacement progress snapshot. Metadata-only snapshots never become model output. */
+export type ToolUpdate<Meta extends object = object> =
+  | ToolReturn<Meta>
+  | { meta: Meta; content?: never; result?: never; error?: never }
+
+type ReturnedMeta<R> = [R] extends [never]
+  ? object
+  : R extends { meta?: infer M extends object }
+    ? M
+    : object
+
+type ToolResultBase<M extends object = object> = Omit<
+  ToolResultPart,
+  "id" | "taskId" | "name" | "type" | "meta"
+> & { meta?: M }
+
+type ResultMeta<R> = "meta" extends keyof R ? Pick<R, Extract<keyof R, "meta">> : { meta?: object }
+
+type ResultValue<R> = R extends { result: infer Value } ? { result: Value } : { result?: never }
+
+/** Normalized tool outcome. `error` discriminates failures; metadata may be absent on errors.
+ * Only `content` is model-facing. `result` and `meta` retain structured data for consumers. */
+export type ToolResult<R extends ToolReturn = ToolReturn> = [R] extends [never]
+  ? {
+      content: Content
+      error: ErrorInfo
+      meta?: object
+      result?: never
+      isError?: boolean
+      partial?: boolean
+    }
+  : ToolReturn<ReturnedMeta<Exclude<R, Content>>> extends R
+    ? ToolResultBase<ReturnedMeta<Exclude<R, Content>>>
+    : R extends ToolReturn
+      ? { content: Content; isError?: boolean; partial?: boolean } & (
+          | (R extends { error: ErrorInfo | AiError }
+              ? never
+              : ResultValue<R> & ResultMeta<R> & { error?: never })
+          | (Partial<ResultMeta<R>> & { error: ErrorInfo; result?: never })
+        )
+      : never
 
 // ── Catalog types ────────────────────────────────────────────────────────
 //
@@ -404,6 +466,25 @@ export type Cost = {
   output_audio?: number
 }
 
+/** Reasoning controls advertised by models.dev for a provider/model. */
+export type ReasoningOption =
+  | { type: "toggle" }
+  | {
+      type: "effort"
+      values: (
+        | "none"
+        | "minimal"
+        | "low"
+        | "medium"
+        | "high"
+        | "xhigh"
+        | "max"
+        | "default"
+        | null
+      )[]
+    }
+  | { type: "budget_tokens"; min?: number; max?: number }
+
 /** Metadata for one model. One-to-one with the models.dev `Model`
  *  schema. Loaded lazily per-provider via `getModel(id)` or eagerly
  *  via `listModels()`.
@@ -426,6 +507,8 @@ export type ModelInfo = {
   contextSize?: number
   /** Emits reasoning / thinking tokens. */
   reasoning?: boolean
+  /** Provider-specific controls. Optional for older catalogs and custom models. */
+  reasoning_options?: ReasoningOption[]
   /** Knowledge cutoff in `YYYY-MM` or `YYYY-MM-DD`. */
   knowledge?: string
   /** Release date in `YYYY-MM` or `YYYY-MM-DD`. Informational. */
@@ -504,6 +587,9 @@ export interface ProviderOptions {
  *
  *  Add new axes here as they surface; start minimal. */
 export type Quirks = {
+  /** Header carrying the conversation identity. Independent of prompt caching. */
+  sessionHeader?: string
+
   /** Which wire field carries the max-output-tokens cap, per adapter
    *  family.
    *
@@ -539,6 +625,13 @@ export type Quirks = {
    *  - `"reasoning_details"` (structured form on a few providers)
    *  If unset, adapter accepts any of the three. */
   reasoningField?: "reasoning" | "reasoning_content" | "reasoning_details"
+
+  /** Runtime hook applied to each translated OpenAI Chat Completions message.
+   *  Return the original or a replacement message. Code-only; not JSON config. */
+  onOpenAIMessage?: (
+    message: OpenAIMessage,
+    ctx: { source: Message; model: ModelSpec }
+  ) => MaybePromise<OpenAIMessage>
 
   /** Model accepts `temperature`. Default derived from
    *  `ModelInfo.temperature` (catalog field); set here to override. */
@@ -613,4 +706,11 @@ export type ProviderOverride<S extends boolean = boolean> = Partial<
   replaceModels?: boolean
 }
 
-export type ModelsJson = Record<string, Simplify<Omit<ProviderOverride<true>, "id" | "oauth">>>
+export type ModelsJson = Record<
+  string,
+  Simplify<
+    Omit<ProviderOverride<true>, "id" | "oauth" | "quirks"> & {
+      quirks?: Omit<Quirks, "onOpenAIMessage">
+    }
+  >
+>

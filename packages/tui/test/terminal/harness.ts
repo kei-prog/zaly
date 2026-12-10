@@ -12,6 +12,7 @@
  */
 
 import type { GhosttyCell, GhosttyTerminal } from "ghostty-web"
+import type { RendererOptions } from "../../src/renderer/renderer.ts"
 import type { TerminalReader, TerminalWriter } from "../../src/renderer/terminal.ts"
 
 import { Ghostty } from "ghostty-web"
@@ -59,6 +60,10 @@ async function loadGhostty(): Promise<Ghostty> {
 }
 
 export interface HarnessOpts {
+  altScreen?: boolean
+  defaultStyle?: RendererOptions["defaultStyle"]
+  theme?: RendererOptions["theme"]
+  transparent?: RendererOptions["transparent"]
   cols?: number
   rows?: number
   /** Scrollback capacity in lines. Default: 1000. */
@@ -145,6 +150,10 @@ export async function makeHarness(opts: HarnessOpts = {}): Promise<Harness> {
   }
 
   const renderer = new Renderer({
+    altScreen: opts.altScreen,
+    defaultStyle: opts.defaultStyle,
+    theme: opts.theme,
+    transparent: opts.transparent,
     fixedFooterHeight: opts.fixedFooterHeight,
     hookSignals: false,
     stdin,

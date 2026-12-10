@@ -4,16 +4,17 @@ import type { PropPath, PropValue } from "@zaly/shared/prop"
 import type { RenderCtx } from "@zaly/tui"
 import type { ToggleItem } from "@zaly/tui/services/picker"
 import type { PickerItem } from "@zaly/tui/widgets/picker"
-import type { OptionRenderCtx } from "@zaly/tui/widgets/select"
+import type { OptionRenderCtx, Select } from "@zaly/tui/widgets/select"
 import type { App } from "./app.ts"
 
-import { toolRegistry } from "@zaly/agent"
+import { searchRegistry } from "@zaly/agent"
 import { defaultSettings } from "@zaly/config"
 import { fitAnsi, stringWidth } from "@zaly/shared/ansi"
 import { propGet } from "@zaly/shared/prop"
-import { inspect } from "@zaly/tui"
+import { createRef, inspect, signal, unwrap } from "@zaly/tui"
 import { isDeepStrictEqual as is } from "node:util"
-import { REASONING_EFFORTS } from "../context.ts"
+import { REASONING_EFFORTS } from "../types.ts"
+import { getFooterWidgets } from "./widgets/footer.ts"
 
 type ConfigProp<T = unknown> = PropPath<Config, T>
 type ConfigValue<T extends ConfigProp> = PropValue<Config, T>
@@ -31,7 +32,7 @@ type ConfigItem<T extends ConfigProp = ConfigProp, V = ConfigValue<T>> = PickerI
 }
 type OptionOpts<T extends ConfigProp> = Partial<ConfigItem<T>> &
   Pick<ConfigItem<T>, "name" | "prop" | "desc"> &
-  (Pick<ConfigItem<T>, "options"> | Pick<ConfigItem<T>, "toggle">)
+  (Pick<ConfigItem<T>, "options"> | Pick<ConfigItem<T>, "toggle">) & { inherit?: boolean }
 type ToggleOpts<T extends ConfigProp<boolean>> = Omit<OptionOpts<T>, "options" | "toggle">
 
 type SessionTreeSection = ResolvedConfig["ui"]["sessionTree"][number]
@@ -83,13 +84,114 @@ function renderer() {
   }
 }
 
-export async function pickTools(tools: string[] | undefined, app: App): Promise<string[]> {
+function normalizeFooterGroup(group: string): string {
+  return group.trim().split(/\s+/).filter(Boolean).join(" ")
+}
+
+async function pickFooter(side: "left" | "right", spec: string[], app: App): Promise<string[]> {
+  const all = getFooterWidgets(app.ctx.widgets)
+  const used = new Set(spec.map(normalizeFooterGroup).filter(Boolean))
+  const defaults = defaultSettings.ui.footer
+  const available = [...all.keys()].filter((name) => name !== "sep")
+  const candidates = new Set([...used, ...defaults.left, ...defaults.right, ...available, "*"])
+  const items: ToggleItem[] = [...candidates].map((group) => {
+    const names = group.split(" ")
+    const unknown = names.filter((name) => name !== "*" && !all.has(name))
+    let desc = all.get(group)?.desc ?? group
+    if (group === "*") desc = "All other registered footer widgets"
+    else if (names.length > 1) desc = "Widget group; moves and toggles as a unit"
+    if (unknown.length)
+      desc = `Unknown footer widgets: ${unknown.join(", ")}. Is their plugin loaded?`
+    return { desc, enabled: used.has(group), name: group, text: group }
+  })
+
+  const [ordered, setOrdered] = signal(items)
+  const selected = () => ordered().flatMap((item) => (item.enabled && item.name ? [item.name] : []))
+  const preview = () => {
+    app.state.footer = { ...app.state.footer, [side]: selected() }
+  }
+  let moved: ToggleItem | undefined
+  const ref = createRef<Select<ToggleItem>>(undefined, {
+    onSet: (select) => {
+      select.on("changed", () => {
+        if (!moved) return
+        const results = unwrap(select.state.items)
+        const current = ordered()
+        if (results.length !== current.length || results.some((item, i) => item !== current[i]))
+          return
+        const target = moved
+        moved = undefined
+        select.active = results.indexOf(target)
+      })
+    },
+  })
+  const move = (select: Select<ToggleItem>, delta: number) => {
+    const active = select.item
+    if (!active) return
+    const next = [...ordered()]
+    const index = next.indexOf(active)
+    const target = index + delta
+    if (index === -1 || target < 0 || target >= next.length) return
+    next.splice(index, 1)
+    next.splice(target, 0, active)
+    moved = active
+    setOrdered(next)
+    preview()
+  }
+
+  await app.pick({
+    actions: {
+      "footer.down": {
+        desc: "Move widget down",
+        fn: ({ node: select }) => move(select, 1),
+        keys: ["ctrl-down", "ctrl-j"],
+        priority: 10,
+      },
+      "footer.toggle": {
+        desc: "Toggle widget or group",
+        fn: ({ node: select }) => {
+          const active = select.item
+          if (!active) return
+          active.enabled = !active.enabled
+          select.invalidate()
+          preview()
+        },
+        keys: ["tab", "enter"],
+        priority: 10,
+      },
+      "footer.up": {
+        desc: "Move widget up",
+        fn: ({ node: select }) => move(select, -1),
+        keys: ["ctrl-up", "ctrl-k"],
+        priority: 10,
+      },
+    },
+    details:
+      "Toggle widgets with Tab/Enter; reorder with Ctrl-↑/↓ or Ctrl-K/J. Groups move and toggle together.",
+    filter: false,
+    items: ordered,
+    maxHeight: app.$.ui.listHeight,
+    multi: { action: false },
+    ref,
+    sort: false,
+    title: "Pick Footer Widgets",
+    whichKey: true,
+  })
+  return selected()
+}
+
+export async function pickTools(value: string[] | undefined, app: App): Promise<string[]> {
   const items: ToggleItem[] = []
-  const all = await Promise.all(toolRegistry.keys().map((t) => toolRegistry.load(t)))
-  const used = tools ?? defaultSettings.tools
+  const tools = await app.ctx.tools()
+  const available = await tools.load(tools.list())
+  const defaults = new Set(tools.defaults)
+  const used = new Set([...tools.resolve(value ?? ["*"]), ...tools.missing(value ?? ["*"])])
   const seen = new Set<string>()
-  for (const tool of all) {
-    const enabled = used.includes(tool.name)
+  const all = new Set(used)
+
+  for (const tool of available) {
+    all.add(tool.name)
+    const enabled = used.has(tool.name)
     if (enabled) seen.add(tool.name)
     items.push({
       desc: tool.desc,
@@ -98,6 +200,7 @@ export async function pickTools(tools: string[] | undefined, app: App): Promise<
       text: tool.name,
     })
   }
+
   for (const name of used) {
     if (seen.has(name)) continue
     items.unshift({
@@ -107,6 +210,7 @@ export async function pickTools(tools: string[] | undefined, app: App): Promise<
       text: name,
     })
   }
+
   await app.pick({
     details: "Toggle tools to enable or disable them.",
     items,
@@ -114,9 +218,23 @@ export async function pickTools(tools: string[] | undefined, app: App): Promise<
     multi: true,
     title: "Pick Tools",
   })
-  const enabled: string[] = []
-  for (const item of items) if (item.enabled && item.name) enabled.push(item.name)
-  return enabled
+
+  const ret: string[] = []
+  const enabled = new Set(
+    items.filter((item) => item.enabled && item.name).map((item) => item.name as string)
+  )
+  if (enabled.size === 0) {
+    // If no tools are enabled, return an empty list.
+  } else if (enabled.size === defaults.size && enabled.isSubsetOf(defaults)) ret.push("*")
+  else {
+    ret.push("*")
+    for (const name of all) {
+      const use = enabled.has(name)
+      if (!use && defaults.has(name)) ret.push(`-${name}`)
+      else if (use && !defaults.has(name)) ret.push(`+${name}`)
+    }
+  }
+  return ret
 }
 
 export async function pickSessionTree(
@@ -132,11 +250,11 @@ export async function pickSessionTree(
     text: name,
   }))
   await app.pick({
-    details: "Toggle tools to enable or disable them.",
+    details: "Toggle sections to show or hide them in the session tree.",
     items,
     maxHeight: app.$.ui.listHeight,
     multi: true,
-    title: "Pick Tools",
+    title: "Pick Session Tree Sections",
   })
   return items
     .filter((item) => item.enabled && item.name)
@@ -148,7 +266,9 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
   const config = app.config[scope]
 
   function option<T extends ConfigProp>(item: OptionOpts<T>): ConfigItem<T> {
-    const def = propGet(defaultSettings as Config, item.prop) as ConfigValue<T>
+    const def = (
+      item.inherit ? undefined : propGet(defaultSettings as Config, item.prop)
+    ) as ConfigValue<T>
     if (def !== undefined && item.options && item.options.find((o) => is(o, def)) === undefined)
       throw new Error(
         `Default value ${inspect(def)} not in options for ${inspect(item.prop)}\n${inspect(item.options)}`
@@ -217,6 +337,41 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
       },
     }),
     option({
+      desc: "Provider that receives web search queries; unset uses the configured defaults",
+      // Explicit auto can override an inherited backend; reset clears the override.
+      inherit: true,
+      name: "Search Backend",
+      prop: ["search", "provider"],
+      async toggle() {
+        const choices = [
+          {
+            desc: "Select a built-in backend based on available API keys",
+            id: "auto",
+            text: "auto",
+          },
+          ...searchRegistry
+            .keys()
+            .toSorted()
+            .map((id) => {
+              const { env } = searchRegistry.load(id)
+              const envKey = env?.[0]
+              return {
+                desc: envKey ? `${envKey} (${process.env[envKey] ? "set" : "not set"})` : undefined,
+                id,
+                text: id,
+              }
+            }),
+        ]
+        const selected = await app.pick({
+          active: choices.findIndex((item) => item.id === (this.value ?? "auto")),
+          items: choices,
+          maxHeight: app.$.ui.listHeight,
+          title: "Search Backend",
+        })
+        if (selected) this.value = selected.id
+      },
+    }),
+    option({
       desc: "Color theme for the UI",
       name: "Theme",
       prop: ["ui", "theme"],
@@ -224,6 +379,46 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
         const { pickTheme } = await import("./themes.ts")
         const theme = await pickTheme(app)
         if (theme) this.value = theme
+      },
+    }),
+    option({
+      desc: "Widgets to show in the left side of the footer",
+      name: "Footer Left",
+      prop: ["ui", "footer", "left"],
+      async toggle() {
+        this.value = await pickFooter("left", this.value ?? defaultSettings.ui.footer.left, app)
+      },
+    }),
+    option({
+      desc: "Widgets to show in the right side of the footer",
+      name: "Footer Right",
+      prop: ["ui", "footer", "right"],
+      async toggle() {
+        this.value = await pickFooter("right", this.value ?? defaultSettings.ui.footer.right, app)
+      },
+    }),
+    option({
+      desc: "Syntax highlighting theme; auto follows the UI theme or generates from its syntax colors",
+      name: "Shiki Theme",
+      prop: ["ui", "shiki"],
+      async toggle() {
+        const { shikiThemes } = await import("@zaly/tui")
+        const themes = await shikiThemes()
+        const choices = [
+          {
+            desc: "Follow the UI theme or generate from its syntax colors",
+            id: "auto" as const,
+            text: "auto",
+          },
+          ...themes.map(({ id, name }) => ({ desc: name, id, text: id })),
+        ]
+        const selected = await app.pick({
+          active: choices.findIndex((item) => item.id === this.value),
+          items: choices,
+          maxHeight: app.$.ui.listHeight,
+          title: "Shiki Theme",
+        })
+        if (selected) this.value = selected.id
       },
     }),
     option({
@@ -259,6 +454,15 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
       desc: "Render images, if supported by the terminal",
       name: "Show Images",
       prop: ["ui", "images"],
+    }),
+    option({
+      desc: "Make the background transparent",
+      name: "Transparent Background",
+      prop: ["ui", "transparent"],
+      async toggle() {
+        this.value = !this.value
+        app.renderer.transparent = this.value
+      },
     }),
     toggle({
       desc: "Copy selected text to clipboard (only relevant for fullscreen mode)",
@@ -320,6 +524,18 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
       name: "Auto Compaction",
       prop: ["compaction", "enabled"],
     }),
+    toggle({
+      desc: "Start compaction early without pausing the foreground agent",
+      name: "Background Compaction",
+      prop: ["compaction", "backgroundEnabled"],
+    }),
+    option({
+      desc: "Context usage at which background compaction starts",
+      name: "Background Compaction Threshold",
+      options: [0.7, 0.75, 0.8, 0.85, 0.9],
+      prop: ["compaction", "backgroundThreshold"],
+      render: renderPct,
+    }),
     option({
       desc: "Existing messages up to this many tokens will be preserved in the context",
       name: "Compaction Keep Tokens",
@@ -339,8 +555,8 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
       prop: ["compaction", "summaryTokens"],
     }),
     option({
-      desc: "Threshold for automatic compaction",
-      name: "Compaction Threshold",
+      desc: "Context usage at which the agent waits for compaction",
+      name: "Compaction Blocking Threshold",
       options: [0.75, 0.85, 0.95],
       prop: ["compaction", "threshold"],
       render: renderPct,
@@ -386,6 +602,10 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
           const active = select.item
           if (!active) return
           active.value = active.default
+          const [section, key, side] = active.prop
+          if (section === "ui" && key === "footer" && (side === "left" || side === "right")) {
+            app.state.footer = { ...app.state.footer, [side]: defaultSettings.ui.footer[side] }
+          }
           select.invalidate()
         },
         keys: ["ctrl-x"],

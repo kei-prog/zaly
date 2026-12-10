@@ -1,11 +1,18 @@
-import { describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test } from "vitest"
 import { Terminal } from "../../src/renderer/terminal.ts"
 import { MockReader, MockWriter } from "./mock.ts"
+
+const terminals: Terminal[] = []
+afterEach(() => {
+  for (const terminal of terminals) terminal.stop()
+  terminals.length = 0
+})
 
 function makeTerminal(cols = 80, rows = 24, reserveBottom = 0) {
   const stdout = new MockWriter(cols, rows)
   const stdin = new MockReader()
   const terminal = new Terminal({ hookSignals: false, reserveBottom, stdin, stdout })
+  terminals.push(terminal)
   return { stdout, terminal }
 }
 
@@ -38,6 +45,7 @@ describe("Terminal.start / stop", () => {
     expect(stdout.all).toContain("\x1b[r")
     expect(stdout.all).toContain("\x1b[?7h")
     expect(stdout.all).toContain("\x1b[?25h")
+    expect(stdout.all).toContain("\x1b[?2031l")
   })
 
   test("no DECSTBM emitted when reserveBottom is 0", () => {

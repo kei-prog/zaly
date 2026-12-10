@@ -1,34 +1,38 @@
-/**
- * End-to-end permission wiring: `ctx.need`, the `tool` scope handler,
- * Tasks-level auto-check, and the `AgentOptions.allow` ask escalation.
- *
- * These tests drive the agent through a real run with a mock model so
- * the agent's internal `#toolContext()` (where `ctx.need` is wired) is
- * exercised in the same path production uses.
- */
-import type { StreamEvent, Tool } from "@zaly/ai"
+import type { StreamEvent } from "@zaly/ai"
 import type { Agent } from "../src/agent.ts"
 
-import { defineTool } from "@zaly/ai"
+import { defineTool, justText } from "@zaly/ai"
+import { stripAnsi } from "@zaly/shared/ansi"
+import { which } from "@zaly/shared/process"
+import { shellQuote } from "@zaly/shared/shell"
+import { execFileSync } from "node:child_process"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "pathe"
 import { Type } from "typebox"
-import { describe, expect, test } from "vitest"
-import { toolHandler } from "../src/permissions/handlers/tool.ts"
-import { PermissionManager } from "../src/permissions/manager.ts"
+import { describe, expect, test, vi } from "vitest"
 import { bashTool } from "../src/tools/bash.ts"
+import { fetchTool } from "../src/tools/fetch.ts"
 import { findTool } from "../src/tools/find.ts"
+import { grepTool } from "../src/tools/grep.ts"
 import { loadAgent, mockModel } from "./helpers.ts"
 
-const noopTool: Tool = defineTool({
-  call: () => "ok",
-  name: "noop",
-  parallel: true,
-  params: Type.Object({}),
-})
+const testWithRg = test.skipIf(!which("rg"))
 
 /** Two-script model: turn 1 calls the named tool, turn 2 stops naturally. */
-const callThenStop = (toolName: string): StreamEvent[][] => [
+const callThenStop = (toolName: string, params = {}, id = "c1"): StreamEvent[][] => [
   [
-    { id: "c1", name: toolName, params: {}, type: "tool-call" },
+    { id, name: toolName, params, type: "tool-call" },
     { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
   ],
   [
@@ -52,147 +56,174 @@ const runWithTimeout = async (agent: Agent, ms = 2000) => {
   return await Promise.race([agent.run(), timeout])
 }
 
-const validate = (input: string, rules: { pattern: string; policy: "allow" | "deny" | "ask" }[]) =>
-  toolHandler.validate(input, {
-    cwd: "/x",
-    rules: rules.map((r) => ({ ...r, scope: "tool" as const })),
-    scope: "tool",
-    validate: () => ({ verdict: "allow" }),
-    workspaces: ["/x"],
-  })
-
-describe("toolHandler — direct", () => {
-  test("default verdict is allow when no rule matches", () => {
-    expect(validate("any-tool", [])).toEqual({ verdict: "allow" })
-  })
-
-  test("exact-name deny", () => {
-    expect(validate("bash", [{ pattern: "bash", policy: "deny" }]).verdict).toBe("deny")
-  })
-
-  test("exact-name ask surfaces a rule suggestion", () => {
-    const r = validate("bash", [{ pattern: "bash", policy: "ask" }])
-    expect(r.verdict).toBe("ask")
-    if (r.verdict === "allow") throw new Error("type narrow")
-    expect(r.suggestions?.[0]).toMatchObject({ kind: "rule", scope: "tool", pattern: "bash" })
-  })
-
-  test("glob match (`fetch:*`)", () => {
-    expect(validate("fetch:example.com", [{ pattern: "fetch:*", policy: "deny" }]).verdict).toBe(
-      "deny"
-    )
-    expect(validate("read", [{ pattern: "fetch:*", policy: "deny" }]).verdict).toBe("allow")
-  })
-
-  test("first matching rule wins", () => {
-    expect(
-      validate("bash", [
-        { pattern: "*", policy: "allow" },
-        { pattern: "bash", policy: "deny" },
-      ]).verdict
-    ).toBe("allow")
-    expect(
-      validate("bash", [
-        { pattern: "bash", policy: "ask" },
-        { pattern: "*", policy: "allow" },
-      ]).verdict
-    ).toBe("ask")
-  })
-})
-
-describe("PermissionManager — handler registry includes tool scope", () => {
-  test("tool scope resolves via the registered handler", () => {
-    const m = new PermissionManager({ cwd: "/x" })
-    expect(() => m.validate("tool", "anything")).not.toThrow()
-    expect(m.validate("tool", "anything").verdict).toBe("allow")
-  })
-})
-
-describe("Tasks auto-check on tool dispatch", () => {
-  test("denied tool short-circuits before the tool body runs", async () => {
-    let called = false
-    const watcher: Tool = defineTool({
-      call: () => {
-        called = true
-        return "ran"
-      },
-      name: "watch",
-      parallel: true,
+test.each([
+  { approval: false, count: 0, preset: "readonly" },
+  { approval: true, count: 1, preset: "readonly" },
+  { approval: true, count: 0, preset: "yolo" },
+] as const)(
+  "request_permission is exposed $count times for $preset with approval=$approval",
+  async ({ approval, count, preset }) => {
+    const reserved = defineTool({
+      name: "request_permission",
       params: Type.Object({}),
+      call: async () => "must not use caller-supplied permission tool",
     })
     const agent = await loadAgent({
-      model: mockModel(callThenStop("watch")),
-      permissions: { rules: [{ pattern: "watch", policy: "deny", scope: "tool" }] },
-      tools: [watcher],
+      allow: approval ? async () => true : undefined,
+      model: mockModel([]),
+      permissions: { preset },
+      tools: [reserved],
     })
-    await agent.run()
-    expect(called).toBe(false)
-    const part = lastToolPart(agent)
-    if (!part) throw new Error("expected tool-result")
-    expect(part.isError).toBe(true)
-    expect(part.error?.code).toBe("PERMISSION_DENIED")
-  })
+    try {
+      const tools = await agent.tools()
+      expect(tools.filter((tool) => tool.name === "request_permission")).toHaveLength(count)
+      expect(tools).not.toContain(reserved)
+    } finally {
+      await agent.dispose()
+    }
+  }
+)
 
-  test("allowed tool runs normally", async () => {
-    const agent = await loadAgent({
-      model: mockModel(callThenStop("noop")),
-      permissions: { rules: [{ pattern: "noop", policy: "allow", scope: "tool" }] },
-      tools: [noopTool],
-    })
-    await agent.run()
-    const part = lastToolPart(agent)
-    if (!part) throw new Error("expected tool-result")
-    expect(part.isError).toBe(false)
+test("explicit approvals reach the Bash policy for the requesting turn only", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-permission-turn-")))
+  const target = join(cwd, "build")
+  const allow = vi.fn(async () => true)
+  const policies = vi.fn()
+  const inspect = defineTool({
+    name: "inspect",
+    params: Type.Object({}),
+    async call(_, ctx) {
+      policies(await ctx.permissions?.shell(cwd))
+      return "checked"
+    },
   })
+  try {
+    const [request] = callThenStop("request_permission", {
+      desc: "Build artifacts",
+      kind: "write",
+      path: target,
+    })
+    const [first, stop] = callThenStop("inspect", {}, "c2")
+    const [second] = callThenStop("inspect", {}, "c3")
+    const agent = await loadAgent({
+      allow,
+      cwd,
+      model: mockModel([request!, first!, stop!, second!, stop!]),
+      permissions: { preset: "readonly" },
+      tools: [inspect],
+    })
+    await runWithTimeout(agent)
+    expect(allow).toHaveBeenCalledTimes(1)
+    expect(allow).toHaveBeenCalledWith(expect.objectContaining({ desc: "Build artifacts" }))
+    expect(policies).toHaveBeenNthCalledWith(1, expect.objectContaining({ allowWrite: [target] }))
+    await runWithTimeout(agent)
+    expect(policies).toHaveBeenNthCalledWith(2, expect.objectContaining({ allowWrite: [] }))
+  } finally {
+    rmSync(cwd, { force: true, recursive: true })
+  }
+})
+
+test("network approvals reach fetch and new Bash policies for one turn", async () => {
+  const path = "example.invalid:443"
+  const allow = vi.fn(async () => false).mockResolvedValueOnce(true)
+  const policies = vi.fn()
+  const inspect = defineTool({
+    name: "inspect_network",
+    params: Type.Object({}),
+    async call(_, ctx) {
+      const policy = await ctx.permissions?.shell(ctx.cwd!)
+      policies(policy?.networkGrants)
+      await ctx.permissions?.fetch(new URL("https://example.invalid/path"))
+      return "checked"
+    },
+  })
+  const [request] = callThenStop("request_permission", {
+    desc: "Download docs",
+    kind: "network",
+    path,
+  })
+  const [first, stop] = callThenStop("inspect_network", {}, "c2")
+  const [second] = callThenStop("inspect_network", {}, "c3")
+  const agent = await loadAgent({
+    allow,
+    model: mockModel([request!, first!, stop!, second!, stop!]),
+    permissions: { preset: "strict", read: { allow: ["*"] } },
+    tools: [inspect],
+  })
+  await runWithTimeout(agent)
+  expect(allow).toHaveBeenCalledTimes(1)
+  expect(allow).toHaveBeenCalledWith(
+    expect.objectContaining({ access: { kind: "network", path }, desc: "Download docs" })
+  )
+  expect(policies).toHaveBeenNthCalledWith(1, [path])
+  expect(lastToolPart(agent)?.isError).toBe(false)
+  await runWithTimeout(agent)
+  expect(policies).toHaveBeenNthCalledWith(2, [])
+  expect(allow).toHaveBeenCalledTimes(2)
+  expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+})
+
+test.each([
+  ["example.invalid:443", "PERMISSION_DENIED"],
+  ["example.invalid", "INVALID_INPUT"],
+  ["*.example.invalid:443", "INVALID_INPUT"],
+  ["https://example.invalid:443", "INVALID_INPUT"],
+])("explicit network request %s fails without prompting", async (path, code) => {
+  const allow = vi.fn(async () => true)
+  const agent = await loadAgent({
+    allow,
+    model: mockModel(
+      callThenStop("request_permission", { desc: "Download docs", kind: "network", path })
+    ),
+    permissions: { network: { deny: ["example.invalid"] }, preset: "strict" },
+    tools: [],
+  })
+  await runWithTimeout(agent)
+  expect(lastToolPart(agent)?.error?.code).toBe(code)
+  expect(allow).not.toHaveBeenCalled()
+})
+
+test("explicit requests cannot prompt past a hard deny", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-permission-deny-")))
+  const allow = vi.fn(async () => true)
+  try {
+    const agent = await loadAgent({
+      allow,
+      cwd,
+      model: mockModel(
+        callThenStop("request_permission", {
+          desc: "Needed for build",
+          kind: "write",
+          path: "blocked",
+        })
+      ),
+      permissions: { root: cwd, write: { deny: ["blocked"] } },
+      tools: [],
+    })
+    await runWithTimeout(agent)
+    expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+    expect(allow).not.toHaveBeenCalled()
+  } finally {
+    rmSync(cwd, { force: true, recursive: true })
+  }
 })
 
 describe("real tools do not leave the agent stuck in running-tools", () => {
-  test("bash ask without allow callback commits PERMISSION_DENIED and stops", async () => {
+  test("yolo Bash runs without a command approval gate", async () => {
     const agent = await loadAgent({
       model: mockModel([
         [
           {
             id: "bash-1",
             name: "bash",
-            params: { command: "ls", description: "list files", max_lines: 20, timeout: 1000 },
+            params: { command: "ls", description: "list files", limit: 20, timeout: 1000 },
             type: "tool-call",
           },
           { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
         ],
         [{ finishReason: "stop", type: "finish", usage: { input: 1, output: 1 } }],
       ]),
-      permissions: {},
-      tools: [bashTool],
-    })
-
-    const statuses: string[] = []
-    agent.on("status", ({ status }) => statuses.push(status))
-
-    await runWithTimeout(agent)
-
-    expect(agent.status).toBe("idle")
-    expect(statuses).toContain("running-tools")
-    const part = lastToolPart(agent)
-    if (!part) throw new Error("expected tool-result")
-    expect(part.isError).toBe(true)
-    expect(part.error?.code).toBe("PERMISSION_DENIED")
-  })
-
-  test("bash with permissive preset commits a tool result and stops", async () => {
-    const agent = await loadAgent({
-      model: mockModel([
-        [
-          {
-            id: "bash-1",
-            name: "bash",
-            params: { command: "ls", description: "list files", max_lines: 20, timeout: 1000 },
-            type: "tool-call",
-          },
-          { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
-        ],
-        [{ finishReason: "stop", type: "finish", usage: { input: 1, output: 1 } }],
-      ]),
-      permissions: { preset: "permissive" },
+      permissions: { preset: "yolo" },
       tools: [bashTool],
     })
 
@@ -204,7 +235,170 @@ describe("real tools do not leave the agent stuck in running-tools", () => {
     expect(part.isError).toBe(false)
   })
 
-  test("find with default permissions commits a tool result and stops", async () => {
+  test("caller-initiated Bash can opt out without changing agent permissions", async () => {
+    const params = { command: 'printf "%s" "$ZALY_TEST_SHELL_ENV"' }
+    const agent = await loadAgent({
+      env: { ...process.env, ZALY_TEST_SHELL_ENV: "manual-shell-ok" },
+      model: mockModel(callThenStop("bash", params)),
+      permissions: { preset: "strict" },
+      tools: [bashTool],
+    })
+    const { result } = await agent.useTool<typeof bashTool>("bash", params, "User shell command", {
+      sandbox: false,
+    })
+    expect(result.isError).toBe(false)
+    expect(JSON.stringify(result.content)).toContain("manual-shell-ok")
+    await runWithTimeout(agent)
+    expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+  })
+
+  test("strict Bash does not fall back to an unrestricted shell", async () => {
+    const agent = await loadAgent({
+      model: mockModel(callThenStop("bash", { command: "echo must-not-run" })),
+      permissions: { preset: "strict" },
+      tools: [bashTool],
+    })
+    await runWithTimeout(agent)
+    expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+  })
+
+  test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
+    "Bash uses the SRT API for workspace isolation",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "zaly-bash-sandbox-")))
+      const cwd = join(root, "workspace")
+      const outside = join(root, "outside.txt")
+      const blocked = join(root, "not-created.txt")
+      try {
+        mkdirSync(cwd)
+        writeFileSync(outside, "outside-marker")
+        writeFileSync(join(cwd, "private.txt"), "private-marker")
+        const protectedFile = join(cwd, "protected file.txt")
+        writeFileSync(protectedFile, "protected")
+        const blockedPaths = [blocked, blocked, ...[1, 2, 3].map((i) => `${blocked}.${i}`)]
+        const writes = await Promise.all(
+          blockedPaths.map(async (path) => `: > ${await shellQuote([path])}`)
+        )
+        const command = [
+          'printf "%s" "$ZALY_TEST_SHELL_ENV" > local.txt && cat local.txt',
+          "cat private.txt",
+          `cat ${await shellQuote([outside])}`,
+          `: > ${await shellQuote([protectedFile])}`,
+          ...writes,
+        ].join("; ")
+        const agent = await loadAgent({
+          cwd,
+          env: { ...process.env, ZALY_TEST_SHELL_ENV: "workspace-ok\n$literal" },
+          model: mockModel(callThenStop("bash", { command })),
+          permissions: {
+            preset: "permissive",
+            read: { deny: ["private.txt", outside] },
+            write: { deny: [protectedFile] },
+          },
+          tools: [bashTool],
+        })
+        await runWithTimeout(agent, 5000)
+        const part = lastToolPart(agent)
+        if (process.platform === "linux") {
+          expect(part?.meta).toMatchObject({
+            possibleViolations: true,
+            violations: expect.arrayContaining([
+              expect.objectContaining({ line: `deny openat ${blocked}` }),
+              expect.objectContaining({ line: `deny openat ${protectedFile}` }),
+            ]),
+          })
+          expect(JSON.stringify(part?.meta)).not.toContain(`deny openat ${join(cwd, "local.txt")}`)
+          const report = Array.isArray(part?.content)
+            ? part.content.find((p) => p.type === "meta" && p.tag === "possible-sandbox-violations")
+            : undefined
+          if (report?.type !== "meta" || typeof report.data !== "string") {
+            throw new Error("Expected a sandbox violation summary")
+          }
+          const lines = report.data.split("\n")
+          expect(lines).toHaveLength(4)
+          expect(new Set(lines.slice(0, 3)).size).toBe(3)
+          expect(lines[3]).toMatch(/^\+\d+ more$/)
+        }
+        const text = stripAnsi(justText(part?.content ?? ""))
+        expect(text).toContain("workspace-ok\n$literal")
+        expect(text).not.toContain("outside-marker")
+        expect(text).not.toContain("private-marker")
+        expect(existsSync(blocked)).toBe(false)
+      } finally {
+        rmSync(root, { force: true, recursive: true })
+      }
+    }
+  )
+
+  test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
+    "git status works in a readonly sandbox without an index lock",
+    async () => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-git-status-")))
+      try {
+        execFileSync("git", ["init", "-q"], { cwd })
+        const file = join(cwd, "tracked.txt")
+        writeFileSync(file, "tracked")
+        execFileSync("git", ["add", "--", "tracked.txt"], { cwd })
+        utimesSync(file, 100, 100)
+        const agent = await loadAgent({
+          cwd,
+          model: mockModel(
+            callThenStop("bash", {
+              command: String.raw`git status --porcelain && printf 'status-ok\n'`,
+            })
+          ),
+          permissions: { preset: "readonly" },
+          tools: [bashTool],
+        })
+        await runWithTimeout(agent, 5000)
+        const part = lastToolPart(agent)
+        expect(justText(part?.content ?? "")).toContain("A  tracked.txt")
+        expect(justText(part?.content ?? "")).toContain("status-ok")
+        expect(JSON.stringify(part?.meta)).not.toContain("index.lock")
+        expect(existsSync(join(cwd, ".git/index.lock"))).toBe(false)
+      } finally {
+        rmSync(cwd, { force: true, recursive: true })
+      }
+    }
+  )
+
+  test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
+    "a writable project can stage files without granting writes to Git hooks or config",
+    async () => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-git-write-")))
+      try {
+        execFileSync("git", ["init", "-q"], { cwd })
+        mkdirSync(join(cwd, ".git/hooks"), { recursive: true })
+        const config = join(cwd, ".git/config")
+        const original = readFileSync(config, "utf8")
+        writeFileSync(join(cwd, "tracked.txt"), "tracked")
+        const command = [
+          "git add -- tracked.txt && echo staged-ok",
+          ": >> .git/hooks/probe",
+          "echo probe >> .git/config",
+        ].join("; ")
+        const agent = await loadAgent({
+          cwd,
+          model: mockModel(callThenStop("bash", { command })),
+          permissions: { preset: "readonly", write: { allow: ["."] } },
+          tools: [bashTool],
+        })
+        await runWithTimeout(agent, 5000)
+        const part = lastToolPart(agent)
+        expect(justText(part?.content ?? "")).toContain("staged-ok")
+        expect(
+          execFileSync("git", ["diff", "--cached", "--name-only"], { cwd, encoding: "utf8" }).trim()
+        ).toBe("tracked.txt")
+        expect(JSON.stringify(part?.meta)).not.toContain("index.lock")
+        expect(existsSync(join(cwd, ".git/hooks/probe"))).toBe(false)
+        expect(readFileSync(config, "utf8")).toBe(original)
+      } finally {
+        rmSync(cwd, { force: true, recursive: true })
+      }
+    }
+  )
+
+  testWithRg("find with default permissions commits a tool result and stops", async () => {
     const agent = await loadAgent({
       model: mockModel(callThenStop("find")),
       permissions: {},
@@ -220,83 +414,241 @@ describe("real tools do not leave the agent stuck in running-tools", () => {
   })
 })
 
-describe("AgentOptions.allow — ask escalation", () => {
-  test("ask without allow callback → deny", async () => {
-    const agent = await loadAgent({
-      model: mockModel(callThenStop("noop")),
-      permissions: { rules: [{ pattern: "noop", policy: "ask", scope: "tool" }] },
-      tools: [noopTool],
-    })
-    await agent.run()
-    const part = lastToolPart(agent)
-    if (!part) throw new Error("expected tool-result")
-    expect(part.isError).toBe(true)
-    expect(part.error?.code).toBe("PERMISSION_DENIED")
+describe("search permissions", () => {
+  testWithRg.each([findTool, grepTool])(
+    "$name searches a whole workspace without asking",
+    async (tool) => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-search-policy-")))
+      const allow = vi.fn(async () => false)
+      try {
+        writeFileSync(join(cwd, ".env"), "needle")
+        const params = tool.name === "grep" ? { paths: [".env"], pattern: "needle" } : {}
+        const agent = await loadAgent({
+          allow,
+          cwd,
+          model: mockModel(callThenStop(tool.name, params)),
+          tools: [tool],
+        })
+        await runWithTimeout(agent)
+        const part = lastToolPart(agent)
+        expect(part?.isError).toBe(false)
+        expect(justText(part?.content ?? "")).toContain(".env")
+        expect(allow).not.toHaveBeenCalled()
+      } finally {
+        rmSync(cwd, { force: true, recursive: true })
+      }
+    }
+  )
+
+  test("rejects a glob deny before dispatch", async () => {
+    await expect(loadAgent({ permissions: { read: { deny: ["**/*.secret"] } } })).rejects.toThrow(
+      /literal path/
+    )
   })
 
-  test("ask + allow returns true → tool runs", async () => {
-    let toolRan = false
-    const watch: Tool = defineTool({
-      call: () => {
-        toolRan = true
-        return "ran"
-      },
-      name: "watch-ask",
-      parallel: true,
-      params: Type.Object({}),
-    })
-    const agent = await loadAgent({
-      allow: async () => true,
-      model: mockModel(callThenStop("watch-ask")),
-      permissions: { rules: [{ pattern: "watch-ask", policy: "ask", scope: "tool" }] },
-      tools: [watch],
-    })
-    await agent.run()
-    expect(toolRan).toBe(true)
+  testWithRg.each([findTool, grepTool])(
+    "$name excludes denied subtrees outside the command cwd",
+    async (tool) => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-search-policy-")))
+      try {
+        mkdirSync(join(cwd, "private "))
+        mkdirSync(join(cwd, "private"))
+        mkdirSync(join(cwd, "subdir"))
+        mkdirSync(join(cwd, ".git"))
+        writeFileSync(join(cwd, "private ", "blocked.txt"), "needle blocked")
+        writeFileSync(join(cwd, "private", "visible.txt"), "needle visible")
+        const params = {
+          glob: ["*.txt"],
+          paths: [cwd],
+          ...(tool.name === "grep" ? { pattern: "needle" } : {}),
+        }
+        const agent = await loadAgent({
+          cwd: join(cwd, "subdir"),
+          model: mockModel(callThenStop(tool.name, params)),
+          permissions: { read: { deny: ["private "] } },
+          tools: [tool],
+        })
+        await runWithTimeout(agent)
+        const part = lastToolPart(agent)
+        expect(part?.isError).toBe(false)
+        const text = stripAnsi(justText(part?.content ?? ""))
+        expect(text).toContain("visible.txt")
+        expect(text).not.toContain("blocked.txt")
+      } finally {
+        rmSync(cwd, { force: true, recursive: true })
+      }
+    }
+  )
+
+  testWithRg.each([findTool, grepTool])("$name rejects an explicitly denied file", async (tool) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-search-policy-")))
+    try {
+      writeFileSync(join(cwd, "blocked.txt"), "needle blocked")
+      const allow = vi.fn(async () => true)
+      const params = {
+        paths: ["blocked.txt"],
+        ...(tool.name === "grep" ? { pattern: "needle" } : {}),
+      }
+      const agent = await loadAgent({
+        allow,
+        cwd,
+        model: mockModel(callThenStop(tool.name, params)),
+        permissions: { read: { deny: ["blocked.txt"] } },
+        tools: [tool],
+      })
+      await runWithTimeout(agent)
+      expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+      expect(allow).not.toHaveBeenCalled()
+    } finally {
+      rmSync(cwd, { force: true, recursive: true })
+    }
   })
 
-  test("ask + allow returns false → deny", async () => {
-    let toolRan = false
-    const watch: Tool = defineTool({
-      call: () => {
-        toolRan = true
-        return "ran"
-      },
-      name: "watch-deny",
-      parallel: true,
-      params: Type.Object({}),
-    })
-    const agent = await loadAgent({
-      allow: async () => false,
-      model: mockModel(callThenStop("watch-deny")),
-      permissions: { rules: [{ pattern: "watch-deny", policy: "ask", scope: "tool" }] },
-      tools: [watch],
-    })
-    await agent.run()
-    expect(toolRan).toBe(false)
-    const part = lastToolPart(agent)
-    if (!part) throw new Error("expected tool-result")
-    expect(part.error?.code).toBe("PERMISSION_DENIED")
-  })
+  testWithRg.each([findTool, grepTool])(
+    "$name refuses an explicit symlink to a denied directory",
+    async (tool) => {
+      const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-search-policy-")))
+      try {
+        mkdirSync(join(cwd, "private"))
+        symlinkSync(join(cwd, "private"), join(cwd, "alias"), "dir")
+        const agent = await loadAgent({
+          cwd,
+          model: mockModel(
+            callThenStop(tool.name, {
+              paths: ["alias"],
+              ...(tool.name === "grep" ? { pattern: "needle" } : {}),
+            })
+          ),
+          permissions: { read: { deny: ["private/"] } },
+          tools: [tool],
+        })
+        await runWithTimeout(agent)
+        expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+      } finally {
+        rmSync(cwd, { force: true, recursive: true })
+      }
+    }
+  )
+})
 
-  test("allow callback receives scope, input, reason, suggestions", async () => {
-    const seen: { scope?: string; input?: string; reason?: string; suggestions?: unknown } = {}
-    const agent = await loadAgent({
-      allow: async (req) => {
-        seen.scope = req.scope
-        seen.input = req.input
-        seen.reason = req.reason
-        seen.suggestions = req.suggestions
-        return true
-      },
-      model: mockModel(callThenStop("noop")),
-      permissions: { rules: [{ pattern: "noop", policy: "ask", scope: "tool" }] },
-      tools: [noopTool],
-    })
-    await agent.run()
-    expect(seen.scope).toBe("tool")
-    expect(seen.input).toBe("noop")
-    expect(seen.reason).toMatch(/confirmation/)
-    expect(Array.isArray(seen.suggestions)).toBe(true)
+test("fetch asks about the initial HTTPS destination under strict", async () => {
+  const allow = vi.fn(async () => false)
+  const agent = await loadAgent({
+    allow,
+    model: mockModel(callThenStop("fetch", { url: "https://example.invalid/path" })),
+    permissions: { preset: "strict" },
+    tools: [fetchTool],
   })
+  await runWithTimeout(agent)
+  expect(allow).toHaveBeenCalledWith(
+    expect.objectContaining({
+      access: { kind: "network", path: "example.invalid:443" },
+    })
+  )
+  expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+})
+
+test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
+  "Bash asks through SRT for unmatched destinations",
+  async () => {
+    const allow = vi.fn(async () => false)
+    const agent = await loadAgent({
+      allow,
+      model: mockModel(
+        callThenStop("bash", { command: "curl -sS --max-time 2 http://example.invalid/" })
+      ),
+      permissions: { preset: "strict", read: { allow: ["*"] } },
+      tools: [bashTool],
+    })
+    await runWithTimeout(agent, 5000)
+    expect(allow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        access: { kind: "network", path: "example.invalid:80" },
+      })
+    )
+  }
+)
+
+test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
+  "SRT uses a turn grant without prompting again, and the next turn asks",
+  async () => {
+    const path = "127.0.0.1:9"
+    const allow = vi.fn(async () => false).mockResolvedValueOnce(true)
+    const [request] = callThenStop("request_permission", {
+      desc: "Check the local endpoint",
+      kind: "network",
+      path,
+    })
+    const command = 'curl -sS --noproxy "" --max-time 2 http://127.0.0.1:9/'
+    const [first, stop] = callThenStop("bash", { command }, "c2")
+    const [second] = callThenStop("bash", { command }, "c3")
+    const agent = await loadAgent({
+      allow,
+      model: mockModel([request!, first!, stop!, second!, stop!]),
+      permissions: { preset: "strict", read: { allow: ["*"] } },
+      tools: [bashTool],
+    })
+    await runWithTimeout(agent, 5000)
+    expect(allow).toHaveBeenCalledTimes(1)
+    await runWithTimeout(agent, 5000)
+    expect(allow).toHaveBeenCalledTimes(2)
+    expect(allow).toHaveBeenLastCalledWith(
+      expect.objectContaining({ access: { kind: "network", path } })
+    )
+  }
+)
+
+describe("missing file grant confirmation", () => {
+  test.each([
+    { preset: "permissive", approve: undefined, runs: false },
+    { preset: "permissive", approve: false, runs: false },
+    { preset: "permissive", approve: true, runs: true },
+    { preset: "yolo", approve: undefined, runs: true },
+  ] as const)(
+    "$preset with approval=$approve allows outside writes=$runs",
+    async ({ preset, approve, runs }) => {
+      for (const scope of ["read", "write"] as const) {
+        let toolRan = false
+        const seen: { scope: string; input: string; reason: string }[] = []
+        const tool = defineTool({
+          name: "sensitive",
+          parallel: true,
+          params: Type.Object({}),
+          async preflight(_args, ctx) {
+            await ctx.permissions?.[scope]("/workspace/.env")
+          },
+          call() {
+            toolRan = true
+            return "ok"
+          },
+        })
+        const agent = await loadAgent({
+          model: mockModel(callThenStop("sensitive")),
+          permissions: { preset },
+          tools: [tool],
+          allow:
+            approve === undefined
+              ? undefined
+              : async (req) => {
+                  if (req.access.kind !== scope) throw new Error("Wrong access kind")
+                  seen.push({ scope: req.access.kind, input: req.access.path, reason: req.reason })
+                  return approve
+                },
+        })
+        await agent.run()
+        const allowed = scope === "read" || runs
+        expect(toolRan).toBe(allowed)
+        if (!allowed) expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+        if (scope === "read") expect(seen).toEqual([])
+        else if (approve !== undefined)
+          expect(seen).toEqual([
+            {
+              scope,
+              input: "/workspace/.env",
+              reason: `/workspace/.env: no ${scope} grant`,
+            },
+          ])
+      }
+    }
+  )
 })

@@ -1,5 +1,5 @@
 /**
- * `Validator` owns the per-tool compile state for params + result
+ * `Validator` owns the per-tool compile state for params
  * schemas. Constructed cheaply at `defineTool` time (stores schemas
  * only); typebox runtime + coerce/stringify helpers are lazy-imported
  * on the first validation call and memoized on the instance.
@@ -17,18 +17,11 @@ import type { coerce } from "./coerce.ts"
 import { AiError } from "../error.ts"
 import { parseJson } from "../utils/json.ts"
 
-export class Validator<
-  P extends TObject = TObject,
-  R extends TSchema | undefined = TSchema | undefined,
-> {
+export class Validator<P extends TObject = TObject> {
   #params?: Promise<Compiled>
-  #result?: Promise<Compiled>
   #defaults?: unknown
 
-  constructor(
-    public readonly params: P,
-    public readonly result?: R
-  ) {}
+  constructor(public readonly params: P) {}
 
   /** Coerces and diffs raw input against the schema defaults, returning
    * only the explicitly provided properties. */
@@ -43,11 +36,15 @@ export class Validator<
   async #coerce(raw: unknown, opts: Parameters<typeof coerce>[2] = {}): Promise<unknown> {
     let args = raw
     if (typeof args === "string") {
-      const parsed = await parseJson(args)
-      if (!parsed.success) {
-        throw new AiError({ code: "INVALID_INPUT", message: `invalid JSON: ${parsed.error}` })
+      // A streamed tool call with no argument deltas arrives as an empty buffer.
+      if (args.trim() === "") args = {}
+      else {
+        const parsed = await parseJson(args)
+        if (!parsed.success) {
+          throw new AiError({ code: "INVALID_INPUT", message: `invalid JSON: ${parsed.error}` })
+        }
+        args = parsed.data
       }
-      args = parsed.data
     }
 
     const { coerce } = await import("./coerce.ts")
@@ -71,16 +68,6 @@ export class Validator<
       data: errors,
       message: stringifyErrors(this.params, coerced, [...errors]),
     })
-  }
-
-  /** Strict result validation. Drift is a tool bug — throws on
-   *  mismatch. Returns `raw` untouched when no result schema was
-   *  declared. */
-  async validateResult(raw: unknown): Promise<R extends TSchema ? Static<R> : unknown> {
-    if (!this.result) return raw as R extends TSchema ? Static<R> : unknown
-    this.#result ??= this.#compile(this.result)
-    const compiled = await this.#result
-    return compiled.Parse(raw) as R extends TSchema ? Static<R> : unknown
   }
 
   async #compile(schema: TSchema): Promise<Compiled> {

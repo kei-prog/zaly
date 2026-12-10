@@ -2,8 +2,10 @@ import type { MetaPart, TextPart, ToolContext } from "@zaly/ai"
 
 import { AiError, defineTool } from "@zaly/ai"
 import { normPath } from "@zaly/shared"
-import { find } from "@zaly/shared/find"
+import { find, FindError } from "@zaly/shared/find"
+import { cleanTextTui } from "@zaly/shared/text"
 import { Type } from "typebox"
+import { searchPaths } from "../permissions/rg.ts"
 import { truncate } from "../utils/truncate.ts"
 
 const DEFAULT_LIMIT = 200
@@ -21,9 +23,10 @@ export type FindToolMeta = {
 export const findTool = defineTool({
   name: "find",
   desc:
-    "Find files using fd/fdfind or rg --files. `glob` is a filename/path glob, " +
+    "Find files using ripgrep (rg --files). `glob` is a filename/path glob, " +
     "array of globs, or plain substring; empty, `*`, or `**/*` lists all files. " +
-    "Respects .gitignore by default; prefer this over bash find for file discovery.",
+    "Includes hidden files and respects .gitignore by default. Does not follow directory symlinks; " +
+    "prefer this over bash find for file discovery.",
   parallel: true,
   // oxlint-disable-next-line sort-keys -- semantic param order
   params: Type.Object({
@@ -34,30 +37,20 @@ export const findTool = defineTool({
           "Filename/path glob, array of globs, or plain substring. Empty, `*`, or `**/*` lists all files.",
       })
     ),
-    cwd: Type.Optional(Type.String({ description: "Directory to search from. Defaults to cwd." })),
     paths: Type.Optional(
       Type.Array(Type.String(), {
         description: "Optional directories to search, relative to cwd or absolute.",
       })
     ),
-    type: Type.Optional(
-      Type.Union([Type.Literal("file"), Type.Literal("dir"), Type.Literal("any")], {
-        default: "file",
-        description: "Entry type to return. `dir` requires fd/fdfind or find fallback.",
-      })
-    ),
-    exclude: Type.Optional(
-      Type.Array(Type.String(), {
-        description: "Patterns to exclude, e.g. [`node_modules`, `dist/**`].",
-      })
-    ),
     hidden: Type.Optional(
-      Type.Boolean({ default: false, description: "Include hidden files/directories." })
+      Type.Boolean({
+        default: true,
+        description: "Include files in hidden directories and dotfiles.",
+      })
     ),
     ignore: Type.Optional(
       Type.Boolean({ default: true, description: "Respect .gitignore/.ignore rules." })
     ),
-    follow: Type.Optional(Type.Boolean({ default: false, description: "Follow symlinks." })),
     limit: Type.Optional(
       Type.Integer({
         default: DEFAULT_LIMIT,
@@ -68,40 +61,58 @@ export const findTool = defineTool({
     ),
   }),
 
-  async preflight(args, ctx: ToolContext<FindToolMeta>) {
-    const cwd = normPath(ctx.cwd, args.cwd ?? ".")
-    await ctx.need?.("read", cwd)
-    const paths = (args.paths?.length ? args.paths : ["."]).map((p) => normPath(cwd, p))
-    await Promise.all(paths.map((path) => Promise.resolve(ctx.need?.("read", path))))
-  },
-
-  async call(args, ctx: ToolContext<FindToolMeta>): Promise<(MetaPart | TextPart)[]> {
-    const cwd = normPath(ctx.cwd, args.cwd ?? ".")
-
-    let result: string[] = []
-    try {
-      const batch = await Array.fromAsync(
-        find({ ...args, cwd, pattern: args.glob, signal: ctx.signal })
-      )
-      result = batch.flat()
-    } catch (error) {
-      throw AiError.from(error)
-    }
+  async call(
+    args,
+    ctx: ToolContext
+  ): Promise<{ content: (MetaPart | TextPart)[]; meta: FindToolMeta }> {
+    const cwd = normPath(ctx.cwd, ".")
 
     const limit = args.limit ?? DEFAULT_LIMIT
+    const result: string[] = []
+    let warning: FindError | undefined
+    try {
+      const search = await searchPaths(ctx, args.paths)
+      for await (const batch of find({
+        ...args,
+        ...search,
+        backend: "rg",
+        limit: limit + 1,
+        pattern: args.glob,
+        signal: ctx.signal,
+      })) {
+        result.push(...batch)
+      }
+    } catch (error) {
+      if (!(error instanceof FindError) || error.code !== "FIND_FAILED" || !result.length) {
+        throw AiError.from(error)
+      }
+      warning = error
+    }
+
     const summary = truncate(result.join("\n"), {
-      maxLines: limit + 1,
+      maxLines: limit,
       strategy: "head",
     })
 
     const truncated = summary.truncated
-    ctx.meta = {
+    const meta: FindToolMeta = {
       cwd,
       glob: args.glob ?? "",
       matches: summary.origLines,
       truncated,
     }
 
-    return [{ text: summary.text || "No files found.", type: "text" }]
+    const parts: (MetaPart | TextPart)[] = []
+    if (warning) {
+      parts.push({ data: { error: warning.data, incomplete: true }, tag: "find", type: "meta" })
+    }
+    parts.push({ text: summary.text || "No files found.", type: "text" })
+    if (warning) {
+      parts.push({
+        text: `Warning: Search incomplete.\n${cleanTextTui(warning.message)}`,
+        type: "text",
+      })
+    }
+    return { content: parts, meta }
   },
 })

@@ -1,3 +1,4 @@
+import { once } from "node:events"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "pathe"
@@ -112,6 +113,34 @@ describe("Spawn — basics", () => {
     expect(r.killReason).toBe("timeout")
   })
 
+  test.skipIf(process.platform === "win32")(
+    "timeout closes pipes inherited by a shell descendant",
+    async () => {
+      const p = new Spawn("sleep 4 & printf ready; wait", [], { bash: ["sh"], timeout: 500 })
+      const result = await p.result
+      expect(result.killReason).toBe("timeout")
+      expect(result.stdout.toString()).toBe("ready")
+    },
+    2500
+  )
+
+  test.skipIf(process.platform === "win32")(
+    "abort escalates against descendants even after the shell exits",
+    async () => {
+      const p = new Spawn("sh", ["-c", "(trap '' TERM; printf ready; exec sleep 4) & wait"])
+      try {
+        await once(p.child.stdout!, "data")
+        p.abort({ delay: 50 })
+        const result = await p.result
+        expect(result.killReason).toBe("manual")
+        expect(result.signal).toBe("SIGTERM")
+      } finally {
+        if (!p.done) p.kill("SIGKILL")
+      }
+    },
+    2500
+  )
+
   test("AbortSignal terminates a running process", async () => {
     const ac = new AbortController()
     const p = new Spawn("sleep", ["5"], { signal: ac.signal })
@@ -200,6 +229,43 @@ describe("spawnText", () => {
   })
   test("returns undefined when binary is missing", async () => {
     expect(await spawnText("__definitely_not_a_real_binary__")).toBeUndefined()
+  })
+})
+
+describe("stdin errors", () => {
+  test.each([0, 2])(
+    "preserves exit code %i when the child exits without reading stdin",
+    async (code) => {
+      const proc = new Spawn("sh", ["-c", `exit ${code}`], {
+        stdin: "x".repeat(4 * 1024 * 1024),
+      })
+      const result = await proc.result
+      expect(result.code).toBe(code)
+    }
+  )
+
+  test("handles EPIPE on an open stdin stream", async () => {
+    const proc = new Spawn("cat", [], { keepStdinOpen: true })
+    try {
+      proc.child.stdin!.emit("error", Object.assign(new Error("broken pipe"), { code: "EPIPE" }))
+      proc.child.stdin!.end()
+      const result = await proc.result
+      expect(result.code).toBe(0)
+    } finally {
+      proc.abort()
+    }
+  })
+
+  test("rejects other stdin errors through result", async () => {
+    const proc = new Spawn("sh", ["-c", "exit 0"], { keepStdinOpen: true })
+    const error = Object.assign(new Error("stdin failure"), { code: "EIO" })
+    try {
+      const result = proc.result
+      proc.child.stdin!.emit("error", error)
+      await expect(result).rejects.toBe(error)
+    } finally {
+      proc.abort()
+    }
   })
 })
 
@@ -342,6 +408,23 @@ describe("process streams", () => {
       await stream.close?.()
       expect(stream.result).toBe("before after")
       expect(readFileSync(file, "utf8")).toBe("before after")
+    } finally {
+      rmSync(dir, { force: true, recursive: true })
+    }
+  })
+
+  test("bufferedTailStream flushes when tailing starts after finish", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "zaly-buffered-tail-"))
+    const file = join(dir, "out.log")
+    try {
+      const { startTailing, stream } = bufferedTailStream(new TextStream())
+      stream.add(Buffer.from("before"))
+      stream.add(Buffer.from(" finish"))
+      stream.finish()
+      startTailing(file)
+      await stream.close?.()
+      expect(stream.result).toBe("before finish")
+      expect(readFileSync(file, "utf8")).toBe("before finish")
     } finally {
       rmSync(dir, { force: true, recursive: true })
     }

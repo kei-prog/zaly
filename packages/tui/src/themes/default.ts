@@ -1,5 +1,7 @@
-// oxlint-disable typescript/no-deprecated
 import type { Theme } from "./types.ts"
+
+export type CustomTheme = Partial<Pick<Theme<false>, keyof typeof defaultsDark>> &
+  Omit<Theme<false>, keyof typeof defaultsDark> & { $schema?: string }
 
 /**
  * Slot-level fallbacks. Every Theme value is shallow-merged on top of
@@ -10,13 +12,11 @@ import type { Theme } from "./types.ts"
  * Theme bundled as the default palette for `createCtx()` etc.
  */
 // oxlint-disable-next-line sort-keys
-export const defaults: Omit<Theme, "id"> = {
-  // base colors
-  primary: "blue",
-  accent: "brightMagenta",
+export const defaultsDark = {
+  appearance: "dark",
+  shiki: "auto",
 
   // text
-  text: "inherit",
   muted: { dim: true },
   quiet: { dim: true, fg: "muted", italic: true },
   comment: { fg: "muted", italic: true },
@@ -24,44 +24,29 @@ export const defaults: Omit<Theme, "id"> = {
   delim: "muted",
 
   // surface & structure
-  subtle: "brightBlack",
-  ui: { bg: "subtle" },
-  overlay: { bg: "subtle" },
-  highlight: { bg: "subtle" },
+  ui: { bg: "bg+3" },
+  overlay: { bg: "ui" },
+  highlight: { bg: "ui" },
 
   // ui primitives
-  divider: "subtle",
-  selection: { bg: "brightBlue", fg: "black" },
-  gutter: "subtle",
+  divider: "bg-5",
+  gutter: "quiet",
   prompt: "inherit",
-  border: "black",
+  border: "divider",
   borderTitle: "title",
 
   // code
-  code: { bg: "subtle" },
+  code: { bg: "bg+3" },
   codeTitle: "title",
 
-  // log levels
-  success: "green",
-  info: "cyan",
-  warn: "yellow",
-  error: "red",
-
   // syntax
-  syntaxNumber: "brightBlue",
-  syntaxString: "green",
-  syntaxBoolean: "yellow",
-  syntaxFunction: "blue",
-  syntaxField: "white",
-  syntaxConstant: "magenta",
-  syntaxSpecial: "red",
   syntaxDelimiter: "delim",
   syntaxBracket: "delim",
 
   // markdown
   mdBold: { bold: true },
-  mdCode: { bg: "primary+10", fg: "black" },
-  mdCodeBlock: { bg: "highlight", fg: "primary" },
+  mdCode: { bg: "highlight", fg: "primary" },
+  mdCodeBlock: "code",
   mdCodeBlockTitle: "title",
   mdHeading1: "mdHeading",
   mdHeading2: { bold: true, fg: "accent" },
@@ -76,10 +61,13 @@ export const defaults: Omit<Theme, "id"> = {
   mdListBullet: "accent",
   mdListChecked: "primary",
   mdListUnchecked: "primary",
+  mdMath: { fg: "primary" },
   mdQuote: "muted",
   mdStrikethrough: { strikethrough: true },
   mdTable: "accent",
   mdTableHeader: "title",
+  mdTag: "syntaxFunction",
+  mdTagDelimiter: "syntaxDelimiter",
 
   // menu
   optionActive: "selection",
@@ -87,24 +75,59 @@ export const defaults: Omit<Theme, "id"> = {
   optionName: "primary",
 
   // diff
-  diffAdd: { bg: "success-50", fg: "success" },
-  diffContext: "muted",
-  diffDel: { bg: "error-50", fg: "error" },
-  diffLine: "gutter",
-  diffTitle: "title",
-}
+  diffContext: { bg: "code" },
+  diffAddNum: { bg: "diffAdd+10" },
+  diffDelNum: { bg: "diffDel+10" },
+  diffContextNum: { bg: "diffContext+10" },
+} satisfies Partial<Theme<false>>
 
 // oxlint-disable-next-line sort-keys
-export const ansi: Theme = {
-  id: "ansi",
-  name: "ANSI",
-  ...defaults,
-  subtle: "inherit",
+export const defaultsLight = {
+  ...defaultsDark,
+  appearance: "light",
+  shiki: "auto",
+  ui: { bg: "bg-3" },
+  highlight: { bg: "bg-3" },
+  divider: "fg-5",
+  code: { bg: "bg-2" },
+  diffAddNum: { bg: "diffAdd-10" },
+  diffDelNum: { bg: "diffDel-10" },
+  diffContextNum: { bg: "diffContext-10" },
+} satisfies Partial<Theme<false>>
+
+// oxlint-disable-next-line sort-keys
+export const defaultsSystem = {
+  // base colors
+  primary: "blue",
+  accent: "brightMagenta",
+
+  bg: "inherit",
+  fg: "inherit",
+
+  selection: { inverse: true },
+  // log levels
+  success: "green",
+  info: "cyan",
+  warn: "yellow",
+  error: "red",
+
+  // syntax
+  syntaxNumber: "brightBlue",
+  syntaxString: "green",
+  syntaxBoolean: "yellow",
+  syntaxFunction: "blue",
+  syntaxField: "white",
+  syntaxConstant: "magenta",
+  syntaxSpecial: "red",
+} satisfies Partial<Theme>
+
+// oxlint-disable-next-line sort-keys
+export const defaultsAnsi = {
   divider: "brightBlue",
   border: "brightBlue",
   highlight: { bg: "brightBlack" },
-  ui: { bg: "brightBlack" },
-  selection: { inverse: true },
+  ui: {},
+  code: {},
   diffAdd: { fg: "success" },
   diffDel: { fg: "error" },
-}
+} satisfies Partial<Theme>

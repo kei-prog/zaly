@@ -41,7 +41,7 @@ extended.
 
 ## 📋 Requirements
 
-- [Node.js](https://nodejs.org/) **22.11 or newer**
+- [Node.js](https://nodejs.org/) **22.18.0 or newer**
 - Access to at least one supported model provider; credentials where required
 - A modern terminal; mouse, clipboard, and terminal graphics support are
   optional
@@ -57,7 +57,7 @@ npm install -g @zaly/cli
 Or with Bun:
 
 ```sh
-bun add -g @zaly/cli
+bun install -g --trust @zaly/cli
 ```
 
 ## ⚡ Quick start
@@ -109,7 +109,7 @@ complete list together with active keybindings.
 
 | Action or key        | What it does                                             |
 | -------------------- | -------------------------------------------------------- |
-| `/help`, `Ctrl-H`    | Show actions and keyboard shortcuts                      |
+| `/help`              | Show actions and keyboard shortcuts                      |
 | `/login`             | Authenticate with a model provider                       |
 | `/model`             | Browse or switch the model used for future turns         |
 | `/effort`            | Change the model's reasoning effort                      |

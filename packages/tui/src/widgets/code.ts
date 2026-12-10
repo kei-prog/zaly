@@ -1,5 +1,6 @@
 import type { Reactive } from "../core/reactive.ts"
 import type { State } from "../core/state.ts"
+import type { WrapMode } from "../layout/text.ts"
 import type { AnyStyle } from "../style/types.ts"
 
 import { extname } from "pathe"
@@ -7,6 +8,7 @@ import { createAsync, memo, unwrap, useContext } from "../core/reactive.ts"
 import { RenderContext } from "../core/render.ts"
 import { formatLines } from "../layout/text.ts"
 import { codeToAnsi } from "../shiki/shiki.ts"
+import { shikiTheme } from "../shiki/theme.ts"
 import { box } from "./box.ts"
 import { show } from "./show.ts"
 import { text } from "./text.ts"
@@ -22,7 +24,7 @@ export interface CodeState {
   /** Language for syntax highlighting (any shiki-bundled name or
    *  alias). Defaults to `extname(path).slice(1)` when `path` is set.
    *  Unknown langs fall through to plain rendering. */
-  lang?: string
+  lang?: Reactive<string | undefined>
   /** Title line shown above the block. May contain ANSI. Defaults to
    *  `path` when set. */
   title?: Reactive<string>
@@ -34,6 +36,7 @@ export interface CodeState {
   offset?: Reactive<number | undefined>
   limit?: Reactive<number | undefined>
   more?: (more: number, msg: string) => string
+  wrap?: WrapMode
 }
 
 /**
@@ -55,8 +58,12 @@ export interface CodeState {
  * resolved highlight rather than the initial plain source.
  */
 export const code = widget((props: State<CodeState>) => {
-  const path = unwrap(props.path)
-  const lang = props.lang ?? (path !== undefined ? extname(path).slice(1).toLowerCase() : undefined)
+  const lang = memo(() => {
+    const l = unwrap(props.lang)
+    if (l) return l
+    const p = unwrap(props.path)
+    return p !== undefined ? extname(p).slice(1).toLowerCase() : undefined
+  })
   const syntax = props.syntax ?? true
 
   // Theme is sourced from a render-time hook since the async closure
@@ -64,15 +71,18 @@ export const code = widget((props: State<CodeState>) => {
 
   const context = useContext(RenderContext)
 
-  const title = memo(() => unwrap(props.title) ?? path)
+  const title = memo(() => unwrap(props.title) ?? unwrap(props.path))
 
   const plain = () => unwrap(props.code).replace(/\n+$/, "")
 
   const body = createAsync(
     async () => {
       const source = plain()
-      if (!lang || !syntax) return source
-      return await codeToAnsi(source, lang, { theme: context?.style().theme.shiki })
+      const l = lang()
+      if (!l || !syntax) return source
+      return await codeToAnsi(source, l, {
+        theme: context ? shikiTheme(context.style().theme) : undefined,
+      })
     },
     { initialValue: plain() }
   )
@@ -95,9 +105,10 @@ export const code = widget((props: State<CodeState>) => {
       style: props.style === false ? undefined : (props.style ?? "code"),
       width: "fit",
     },
-    show({ when: title }, () =>
-      text((ctx) => ctx.style.codeTitle(title() ?? ""), { wrap: "none" })
-    ),
-    text(formatted, { wrap: "none" })
+    show({
+      children: () => text((ctx) => ctx.style.codeTitle(title() ?? ""), { wrap: "none" }),
+      when: title,
+    }),
+    text(formatted, { wrap: props.wrap ?? "none" })
   )
 })

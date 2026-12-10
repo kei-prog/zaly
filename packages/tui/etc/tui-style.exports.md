@@ -1,7 +1,12 @@
-# @zaly/tui/style (20)
+# @zaly/tui/style (25)
 
-## Functions (7)
+## Classes (1)
 
+- Icons
+
+## Functions (8)
+
+- blend
 - inspect
 - inspectFormat
 - isHexColor
@@ -10,7 +15,7 @@
 - styleBuilder
 - toHex
 
-## Types (13)
+## Types (16)
 
 - AnsiColor
 - AnsiColorName
@@ -20,6 +25,9 @@
 - Color
 - ColorLightness
 - HexColor
+- Icon
+- IconConfig
+- IconName
 - InspectOpts
 - RGB
 - Style

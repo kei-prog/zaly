@@ -3,7 +3,7 @@ import type {
   FinishReason,
   Provider,
   ProviderRequest,
-  ReasoningOptions,
+  ReasoningEffort,
   ResponseFormat,
   StreamEvent,
   TokenCount,
@@ -32,6 +32,8 @@ import {
 } from "../content/compose.ts"
 import { stringifyContent } from "../content/format.ts"
 import { ContentTransform } from "../content/transform.ts"
+import { resolveReasoning } from "../models/reasoning.ts"
+import { requestHeaders } from "../utils/headers.ts"
 
 // ── Content transform ───────────────────────────────────────────────────
 //
@@ -55,12 +57,7 @@ const responsesTransform = ContentTransform.create()
   .pipe(sanitizeText())
   .pipe(truncateText())
 
-async function transformResponses(content: Content) {
-  const parts = typeof content === "string" ? [{ text: content, type: "text" as const }] : content
-  return responsesTransform.run(parts)
-}
-
-export type OpenAIResponsesContent = Awaited<ReturnType<typeof transformResponses>>
+export type OpenAIResponsesContent = Awaited<ReturnType<typeof responsesTransform.run>>
 
 /**
  * OpenAI Responses API adapter.
@@ -88,13 +85,12 @@ export function createOpenAIResponses(config: ProviderOptions = {}): Provider<"o
         apiKey?.key ? { Authorization: `Bearer ${apiKey.key}` } : {}
       const response = await doFetch(`${baseUrl}/responses`, {
         body: safeStringify(body),
-        headers: {
-          Accept: "text/event-stream",
-          "Content-Type": "application/json",
-          ...auth(),
-          ...apiKey?.headers,
-          ...config.headers,
-        },
+        headers: requestHeaders(
+          req,
+          { Accept: "text/event-stream", ...auth() },
+          apiKey?.headers,
+          config.headers
+        ),
         method: "POST",
         signal: req.opts.signal,
       })
@@ -116,13 +112,14 @@ interface ResponsesRequest {
   tool_choice?: "auto" | "required" | "none" | { type: "function"; name: string }
   temperature?: number
   max_output_tokens?: number
-  reasoning?: { effort?: "minimal" | "low" | "medium" | "high"; summary?: string }
+  reasoning?: { effort?: Exclude<ReasoningEffort, "off">; summary?: string }
   text?: {
     format?: ResponsesTextFormat
     verbosity?: "low" | "medium" | "high"
   }
   include?: string[]
   store?: boolean
+  prompt_cache_key?: string
   stream: true
 }
 
@@ -161,7 +158,7 @@ interface ResponsesFunctionCallItem {
 interface ResponsesFunctionCallOutputItem {
   type: "function_call_output"
   call_id: string
-  output: string
+  output: string | ResponsesContentBlock[]
 }
 
 interface ResponsesReasoningItem {
@@ -200,6 +197,7 @@ async function buildRequest(req: ProviderRequest): Promise<ResponsesRequest> {
   const out: ResponsesRequest = {
     input,
     model: model.model,
+    ...(opts.caching !== false && ctx.cacheKey ? { prompt_cache_key: ctx.cacheKey } : {}),
     stream: true,
   }
 
@@ -226,9 +224,8 @@ async function buildRequest(req: ProviderRequest): Promise<ResponsesRequest> {
     const field = quirks.maxTokensField ?? "max_output_tokens"
     // Responses uses `max_output_tokens`; codex backend rejects any
     // max-tokens field, so the override sets `"none"` to suppress.
-    // The other chat-completions values (`max_tokens` /
-    // `max_completion_tokens`) belong to the openai adapter.
-    if (field === "max_output_tokens") out.max_output_tokens = opts.maxTokens
+    // Translate shared Chat Completions quirks to the Responses field name.
+    if (field !== "none") out.max_output_tokens = opts.maxTokens
   }
 
   if (ctx.tools !== undefined && ctx.tools.length > 0) {
@@ -237,7 +234,7 @@ async function buildRequest(req: ProviderRequest): Promise<ResponsesRequest> {
     if (opts.toolChoice !== undefined) out.tool_choice = toResponsesToolChoice(opts.toolChoice)
   }
 
-  const reasoning = buildReasoning(opts.reasoning?.effort, quirks)
+  const reasoning = buildReasoning(resolveReasoning(model, opts.reasoning), quirks)
   if (reasoning !== undefined) out.reasoning = reasoning
 
   if (opts.responseFormat !== undefined) {
@@ -251,7 +248,7 @@ async function buildRequest(req: ProviderRequest): Promise<ResponsesRequest> {
 }
 
 function buildReasoning(
-  effort: ReasoningOptions["effort"],
+  effort: ReasoningEffort | undefined,
   quirks: Quirks
 ): ResponsesRequest["reasoning"] {
   const clamped = clampEffort(effort, quirks.reasoningLevels)
@@ -263,19 +260,15 @@ function buildReasoning(
     // the model default.
     return undefined
   }
-  // `xhigh` / `max` collapse to `"high"` — the public Responses API tops
-  // out there. Codex backend supports `xhigh` via per-model clamping
-  // applied through `reasoningLevels`, which is handled above.
-  const native = clamped === "xhigh" || clamped === "max" ? "high" : clamped
-  const out: NonNullable<ResponsesRequest["reasoning"]> = { effort: native }
+  const out: NonNullable<ResponsesRequest["reasoning"]> = { effort: clamped }
   if (summary !== "off") out.summary = summary
   return out
 }
 
 function clampEffort(
-  effort: ReasoningOptions["effort"],
+  effort: ReasoningEffort | undefined,
   levels: Quirks["reasoningLevels"]
-): ReasoningOptions["effort"] | undefined {
+): ReasoningEffort | undefined {
   if (effort === undefined) return undefined
   if (levels === undefined) return effort
   if (levels.includes(effort)) return effort
@@ -344,7 +337,7 @@ function toResponsesPdfBlock(part: Inlined<PdfPart>): ResponsesContentBlock {
 }
 
 async function toUserContent(content: Content): Promise<ResponsesContentBlock[]> {
-  const transformed = await transformResponses(content)
+  const transformed = await responsesTransform.run(content)
   const parts: ResponsesContentBlock[] = []
   for (const p of transformed) {
     if (p.type === "text") {
@@ -376,17 +369,14 @@ async function toResponsesInputItems(msg: Message): Promise<ResponsesInputItem[]
       return await toAssistantItems(msg)
     }
     case "tool": {
-      // One function_call_output per result. Output is the stringified
-      // content; the Responses API doesn't accept image/file blocks in
-      // tool outputs, so non-text content collapses to a placeholder
-      // marker (matching how chat-completions tool results behave).
+      // Responses supports text, image, and file blocks in function outputs.
       const out: ResponsesInputItem[] = []
       for (const part of msg.content) {
         // eslint-disable-next-line no-await-in-loop
-        const text = await toolResultText(part.content)
+        const output = await toToolOutput(part.content, part.isError === true)
         out.push({
           call_id: part.id,
-          output: part.isError === true ? `ERROR: ${text}` : text,
+          output,
           type: "function_call_output",
         })
       }
@@ -399,17 +389,17 @@ async function toResponsesInputItems(msg: Message): Promise<ResponsesInputItem[]
   }
 }
 
-async function toolResultText(content: Content): Promise<string> {
-  if (typeof content === "string") return content
-  const transformed = await transformResponses(content)
-  const chunks: string[] = []
-  let attachmentSeen = false
-  for (const p of transformed) {
-    if (p.type === "text") chunks.push(p.text)
-    else attachmentSeen = true
+async function toToolOutput(
+  content: Content,
+  isError: boolean
+): Promise<string | ResponsesContentBlock[]> {
+  const blocks = await toUserContent(content)
+  if (blocks.every((block) => block.type === "input_text")) {
+    const text = blocks.map((block) => block.text).join("\n")
+    return isError ? `ERROR: ${text}` : text
   }
-  const body = chunks.join("\n")
-  return attachmentSeen ? `${body}\n[attachments omitted; tool outputs are text-only]` : body
+  if (isError) blocks.unshift({ text: "ERROR:", type: "input_text" })
+  return blocks
 }
 
 async function toAssistantItems(msg: Message<"assistant">): Promise<ResponsesInputItem[]> {
@@ -501,9 +491,8 @@ async function* parseStream(
   let usage: TokenCount = { input: 0, output: 0 }
   let finishReason: FinishReason = "other"
   let finished = false
-  // Track whether the open output item is reasoning summary text vs
-  // actual reasoning text — both stream as separate event families
-  // and we forward both as `reasoning-delta`s.
+  let calledTools = false
+  const reasoning: ReasoningState = { hasText: false, newPart: false }
 
   const reader = body.getReader()
   try {
@@ -520,7 +509,12 @@ async function* parseStream(
         buffer = buffer.slice(idx + 2)
         const evt = parseSseEvent(raw)
         if (evt !== undefined) {
-          for (const out of handleEvent(evt, pendingCalls)) {
+          for (const out of handleEvent(evt, pendingCalls, reasoning)) {
+            if (out.type === "tool-call") calledTools = true
+            if (out.type === "text-delta" || out.type === "tool-call") {
+              reasoning.hasText = false
+              reasoning.newPart = false
+            }
             if (out.type === "finish") {
               finishReason = out.finishReason
               usage = out.usage
@@ -548,6 +542,7 @@ async function* parseStream(
     }
   }
   if (!finished) finishReason = "other"
+  if (finishReason === "stop" && calledTools) finishReason = "tool-calls"
   yield { finishReason, type: "finish", usage }
 }
 
@@ -574,9 +569,16 @@ function parseSseEvent(block: string): ResponsesEvent | undefined {
   }
 }
 
+interface ReasoningState {
+  part?: string
+  hasText: boolean
+  newPart: boolean
+}
+
 function* handleEvent(
   evt: ResponsesEvent,
-  pendingCalls: Map<string, PendingFunctionCall>
+  pendingCalls: Map<string, PendingFunctionCall>,
+  reasoning: ReasoningState
 ): Iterable<StreamEvent> {
   // Codex normalises a few terminal events (`response.done`,
   // `response.incomplete`) onto `response.completed` upstream; the
@@ -588,14 +590,31 @@ function* handleEvent(
       if (delta !== "") yield { delta, type: "text-delta" }
       return
     }
+    case "response.reasoning_summary_part.added": {
+      reasoning.newPart = reasoning.hasText
+      return
+    }
     case "response.reasoning_summary_text.delta":
     case "response.reasoning_text.delta": {
       const delta = typeof evt.delta === "string" ? evt.delta : ""
-      if (delta !== "") yield { delta, type: "reasoning-delta" }
+      if (delta === "") return
+      const part = JSON.stringify([
+        evt.type,
+        evt.item_id ?? evt.output_index,
+        evt.summary_index ?? evt.content_index,
+      ])
+      // Parts are independent prose/Markdown, not adjacent token fragments.
+      const separator =
+        reasoning.hasText && (reasoning.newPart || reasoning.part !== part) ? "\n" : ""
+      reasoning.part = part
+      reasoning.hasText = true
+      reasoning.newPart = false
+      yield { delta: separator + delta, type: "reasoning-delta" }
       return
     }
     case "response.output_item.added": {
       const item = evt.item as { type?: string; id?: string; call_id?: string; name?: string }
+      if (item.type === "reasoning") reasoning.newPart = reasoning.hasText
       if (item.type === "function_call" && typeof item.id === "string") {
         const pending = {
           argsBuffer: "",

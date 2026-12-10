@@ -11,10 +11,10 @@ Hackable terminal coding agent.
 ```sh
 npm install -g @zaly/cli
 # or
-bun add -g @zaly/cli
+bun install -g --trust @zaly/cli
 ```
 
-Node.js 22.11 or newer is required.
+Node.js 22.18.0 or newer is required.
 
 See the [zaly README](https://github.com/folke/zaly#readme) for features, quick
 start, permissions, actions, configuration, and terminal notes.

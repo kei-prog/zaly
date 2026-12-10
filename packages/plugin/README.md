@@ -2,8 +2,10 @@
 
 Plugin-facing API and loader helpers for zaly.
 
-`@zaly/plugin` provides the runtime API surface exposed to plugins and helpers to
-load/dispose plugin modules.
+See the [plugin quickstart](https://zaly.dev/extend/plugins) and
+[Plugin API reference](https://zaly.dev/reference/plugin-api) on zaly.dev.
+Plugin authors import `PluginApi` as a type from `@zaly/plugin`. The host uses
+`@zaly/plugin/host` to load and dispose plugin modules.
 
 > [!WARNING]
 > Alpha package. The plugin API is not frozen.

@@ -1,6 +1,6 @@
 {
   "name": "@zaly/tui",
-  "version": "0.0.6",
+  "version": "0.6.0",
   "description": "Terminal UI framework used by zaly.",
   "keywords": [
     "ansi",
@@ -96,6 +96,10 @@
       "bun": "./src/widgets/box.ts",
       "default": "./dist/widgets/box.mjs"
     },
+    "./widgets/button": {
+      "bun": "./src/widgets/button.ts",
+      "default": "./dist/widgets/button.mjs"
+    },
     "./widgets/code": {
       "bun": "./src/widgets/code.ts",
       "default": "./dist/widgets/code.mjs"
@@ -123,6 +127,10 @@
     "./widgets/divider": {
       "bun": "./src/widgets/divider.ts",
       "default": "./dist/widgets/divider.mjs"
+    },
+    "./widgets/each": {
+      "bun": "./src/widgets/each.ts",
+      "default": "./dist/widgets/each.mjs"
     },
     "./widgets/image": {
       "bun": "./src/widgets/image.ts",
@@ -208,6 +216,7 @@
       "./themes": "./dist/themes.mjs",
       "./widgets/autocomplete": "./dist/widgets/autocomplete.mjs",
       "./widgets/box": "./dist/widgets/box.mjs",
+      "./widgets/button": "./dist/widgets/button.mjs",
       "./widgets/code": "./dist/widgets/code.mjs",
       "./widgets/completions": "./dist/widgets/completions/index.mjs",
       "./widgets/completions/actions": "./dist/widgets/completions/actions.mjs",
@@ -215,6 +224,7 @@
       "./widgets/completions/github": "./dist/widgets/completions/github.mjs",
       "./widgets/diff": "./dist/widgets/diff.mjs",
       "./widgets/divider": "./dist/widgets/divider.mjs",
+      "./widgets/each": "./dist/widgets/each.mjs",
       "./widgets/image": "./dist/widgets/image.mjs",
       "./widgets/input": "./dist/widgets/input.mjs",
       "./widgets/log": "./dist/widgets/log.mjs",
@@ -236,7 +246,6 @@
     "bench": "z bench",
     "build": "z build",
     "build:themes-1-shiki": "bun scripts/themes-shiki.ts",
-    "build:themes-2-nvim": "exit 0; nvim -l scripts/themes-nvim.lua",
     "build:themes-3-tokyonight": "bun scripts/themes-tokyonight.ts",
     "build:themes-4-builtin": "bun scripts/themes-builtin.ts && oxfmt src/themes/builtin.ts",
     "docs:api": "typedoc",
@@ -247,29 +256,27 @@
     "test": "z test"
   },
   "dependencies": {
+    "@mathjax/src": "^4.1.3",
     "@zaly/shared": "workspace:*",
     "diff": "^9.0.0",
-    "marked": "^18.0.6",
+    "marked": "^18.4.0",
     "pathe": "^2.0.3",
-    "shiki": "^4.3.1"
+    "shiki": "^4.6.0"
   },
   "devDependencies": {
-    "@typia/transform": "^12.1.1",
+    "@shikijs/vscode-textmate": "10.1.0",
     "ghostty-web": "^0.4.0",
     "mitata": "^1.0.34",
-    "slice-ansi": "^9.0.0",
-    "string-width": "^8.2.2",
-    "typia": "^13.0.2",
-    "wrap-ansi": "^10.0.0"
+    "slice-ansi": "^10.0.1",
+    "string-width": "^9.0.0",
+    "typebox": "^1.4.8",
+    "wrap-ansi": "^10.0.2"
   },
   "optionalDependencies": {
-    "sharp": "^0.35.3"
+    "sharp": "^0.35.6"
   },
   "engines": {
     "bun": ">=1.2",
-    "node": ">=22.11"
-  },
-  "inlinedDependencies": {
-    "typia": "13.0.2"
+    "node": ">=22.18.0"
   }
 }

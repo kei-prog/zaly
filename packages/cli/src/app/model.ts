@@ -1,9 +1,8 @@
-import type { Agent } from "@zaly/agent"
 import type { Model, ModelSpec } from "@zaly/ai"
 import type { PickerItem } from "@zaly/tui/widgets/picker"
 import type { App } from "./app.ts"
 
-import { formatNumber, toError } from "@zaly/shared"
+import { formatNumber } from "@zaly/shared"
 import { memo, signal } from "@zaly/tui"
 
 type ModelItem = PickerItem & {
@@ -14,6 +13,36 @@ export async function pickModel(
   app: App,
   opts?: { all?: boolean; filter?: string; refresh?: boolean }
 ): Promise<Model | undefined> {
+  const acp = app.acp
+  if (acp) {
+    const models = acp.listModels()
+    if (models.length === 0) {
+      app.notify(`\`${acp.agent.label}\` does not expose selectable models.`, { level: "info" })
+      return undefined
+    }
+    const filter = opts?.filter?.trim().toLowerCase() ?? ""
+    const items = models
+      .filter((m) => !filter || `${m.id} ${m.name}`.toLowerCase().includes(filter))
+      .map((m) => ({
+        desc: m.description ?? (m.name !== m.id ? m.id : undefined),
+        id: m.id,
+        name: m.name,
+        text: `${m.id} ${m.name}`,
+      }))
+    const active = items.findIndex((m) => m.id === acp.currentModelId)
+    const ret = await app.pick({
+      active: active !== -1 ? active : undefined,
+      items,
+      reverse: true,
+      sort: ["score:desc", "idx"],
+      title: `Select a model (${acp.agent.label})`,
+      whichKey: true,
+    })
+    if (!ret) return undefined
+    await acp.setModel(ret.id)
+    return acp.displayModel
+  }
+
   const model = await app.ctx.models()
   if (opts?.refresh) model.refresh()
   const filter = opts?.filter ?? ""
@@ -74,62 +103,5 @@ export async function pickModel(
   })
 
   if (!ret) return
-  model.active = await loadAuthenticatedModel(app, ret.model.id)
-  void app.config.state.update({ lastModel: ret.model.id })
-  return model.active
-}
-
-async function loadAuthenticatedModel(app: App, id: string, apiKey?: string): Promise<Model> {
-  const models = await app.ctx.models()
-  const spec = await models.get(id)
-
-  // An explicit key is applied as a model override by ModelCollection.load,
-  // so it is valid even when the provider has no stored credentials.
-  if (spec && !apiKey) {
-    const auth = await app.ctx.auth()
-    if (auth.needAuth(spec.provider) && !(await auth.getAuth(spec))) {
-      const alternatives = await models.list({
-        auth: true,
-        filter: (candidate) => candidate.model === spec.model,
-      })
-      const alternative = alternatives.find((candidate) => candidate.id !== id)
-      const suggestion = alternative
-        ? ` Authenticated alternative: \`${alternative.id}\`. Select it with \`/model\`.`
-        : ` Use \`/login\` to authenticate with ${spec.provider.name}.`
-      throw new Error(`No authentication available for \`${id}\`.${suggestion}`)
-    }
-  }
-
-  return await models.load({ apiKey, id })
-}
-
-export async function bootstrapModel(
-  agent: Agent,
-  app: App,
-  opts: { notify?: boolean; force?: boolean } = {}
-): Promise<void> {
-  const ctx = app.ctx
-  const settings = ctx.config.$
-
-  // Resolve model ID from flags, session, config, or last used model
-  const modelId =
-    ctx.flags.model ??
-    agent.session.settings.modelId ??
-    settings.model ??
-    app.config.state.$.lastModel
-  if (!modelId) return
-
-  const model = await ctx.models()
-  if (model.active && !opts.force) return
-  try {
-    model.active = await loadAuthenticatedModel(app, modelId, ctx.flags.apiKey)
-    // Only update lastModel from flags if it could actually be loaded
-    if (ctx.flags.model) void app.config.state.update({ lastModel: ctx.flags.model })
-  } catch (error) {
-    if (opts.notify)
-      app.notify(`Failed to load model **${modelId}**:\n${toError(error).message}`, {
-        level: "error",
-        title: "Model Load Error",
-      })
-  }
+  return await app.ctx.loadModel(ret.model.id, { notify: true })
 }

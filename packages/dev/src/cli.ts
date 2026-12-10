@@ -8,7 +8,7 @@ import { defineCommand, runCommand, runMain, showUsage } from "citty"
 import { existsSync } from "node:fs"
 import { join } from "pathe"
 import { isAgent } from "std-env"
-import { findPkg, resolvePkgs, workspace } from "./utils.ts"
+import { allPkgs, findPkg, resolvePkgs, workspace } from "./utils.ts"
 
 const passthrough = new Set(["test", "lint", "fmt"])
 
@@ -50,20 +50,16 @@ const main = defineCommand({
           description: "Also run `build:*` scripts before tsdown",
           default: true,
         },
-        typia: {
+        schemas: {
           type: "boolean",
-          description: "Also build typia validators and JSON schemas (if applicable)",
+          description: "Also generate validators and JSON schemas (if applicable)",
           default: true,
         },
       },
       run: async ({ args }) => {
-        if (args.typia) {
-          const { compile, generateJsonSchemas, hasSchemas } = await import("./typia.ts")
-          for (const pkg of await resolvePkgs()) {
-            if (!hasSchemas(pkg.dir)) continue
-            await compile(pkg.dir)
-            await generateJsonSchemas(pkg.dir)
-          }
+        if (args.schemas) {
+          const { generateSchemas } = await import("./schemas.ts")
+          for (const pkg of await resolvePkgs()) await generateSchemas(pkg.dir)
         }
         const pkg = await findPkg()
         if (args.scripts) await runScripts("build:*", pkg)
@@ -95,7 +91,7 @@ const main = defineCommand({
       run: async ({ args, rawArgs }) => {
         const pkg = await findPkg()
         const extras = rawArgs.filter((a) => a !== "--bun")
-        if (args.bun) await exec(["bun", "test"])
+        if (args.bun) await exec(["bun", "test", ...extras])
         if (pkg) {
           await exec(["vitest", "-r", workspace, "--project", pkg.name, "run", ...extras])
         } else {
@@ -109,10 +105,13 @@ const main = defineCommand({
         description: "Lint with oxlint -f stylish (extra args passthrough)",
       },
       run: async ({ rawArgs }) => {
-        if (isAgent) {
-          await exec(["oxlint", ...rawArgs])
-        } else {
-          await exec(["oxlint", "-f", "stylish", ...rawArgs])
+        const workflows = rawArgs.filter((arg) => arg.startsWith(".github/workflows/"))
+        const sourceArgs = rawArgs.filter((arg) => !workflows.includes(arg))
+        if (process.cwd() === workspace && (rawArgs.length === 0 || workflows.length > 0)) {
+          await exec(["actionlint", ...workflows], workspace)
+        }
+        if (workflows.length === 0 || sourceArgs.length > 0) {
+          await exec(["oxlint", ...(isAgent ? [] : ["-f", "stylish"]), ...sourceArgs])
         }
       },
     }),
@@ -125,12 +124,26 @@ const main = defineCommand({
         await exec(["oxfmt", ...rawArgs])
       },
     }),
+    pack: defineCommand({
+      meta: { name: "pack", description: "Pack public packages and write a release manifest" },
+      args: {
+        out: { type: "string", required: true, description: "Artifact directory" },
+      },
+      run: async ({ args }) => {
+        const { packRelease } = await import("./pack.ts")
+        await packRelease(await allPkgs(), {
+          dir: args.out,
+          root: workspace,
+        })
+      },
+    }),
     publish: defineCommand({
       meta: {
         name: "publish",
         description: "Publish public packages to npm, skipping versions that already exist",
       },
       args: {
+        artifacts: { type: "string", description: "Publish prebuilt artifacts without repacking" },
         "dry-run": {
           type: "boolean",
           description: "Run npm publish --dry-run",
@@ -151,24 +164,41 @@ const main = defineCommand({
         },
       },
       run: async ({ args }) => {
-        const { publish } = await import("./publish.ts")
-        await publish(await resolvePkgs(), {
+        const { publish, publishArtifacts } = await import("./publish.ts")
+        const opts = {
           root: workspace,
           dryRun: args["dry-run"],
           otp: args.otp,
           provenance: args.provenance,
           tag: args.tag,
-        })
+        }
+        if (args.artifacts) {
+          await publishArtifacts(args.artifacts, opts)
+        } else {
+          await publish(await resolvePkgs(), opts)
+        }
       },
     }),
     bench: defineCommand({
       meta: {
         name: "bench",
         description:
-          "Run mitata `*.bench.ts` under bench/; --imports times cold `bun -e 'import X'` via hyperfine",
+          "Run mitata benchmarks; --imports times cold imports; --graph traces a cold Node import graph",
       },
       args: {
-        pattern: { type: "positional", required: false, description: "Substring or glob filter" },
+        pattern: {
+          type: "positional",
+          required: false,
+          description: "Bench filter, or module file/package specifier with --graph",
+        },
+        graph: {
+          type: "boolean",
+          description: "Trace a cold Node import graph (defaults to the current package)",
+        },
+        output: {
+          type: "string",
+          description: "Directory for --graph JSON, text, and Graphviz DOT reports",
+        },
         imports: {
           type: "boolean",
           description: "Bench cold imports (deps + exports) via hyperfine",
@@ -180,8 +210,23 @@ const main = defineCommand({
         },
       },
       run: async ({ args }) => {
-        const { runMitata, runImports } = await import("./bench.ts")
         const pkgs = await resolvePkgs()
+        if (args.graph) {
+          const target = args.pattern ?? (pkgs.length === 1 ? pkgs[0]!.name : undefined)
+          if (!target)
+            throw new Error(
+              "Specify a module, e.g. bun z bench --graph @zaly/plugin/host"
+            )
+          const pkg = pkgs.find(
+            (candidate) => target === candidate.name || target.startsWith(`${candidate.name}/`)
+          )
+          const { defaultImportSpecifier, runImportGraph } = await import("./import-graph.ts")
+          const specifier = pkg?.name === target ? defaultImportSpecifier(pkg) : target
+          if (!specifier) throw new Error(`No importable export found for ${target}`)
+          await runImportGraph(specifier, { cwd: pkg?.dir ?? process.cwd(), output: args.output })
+          return
+        }
+        const { runMitata, runImports } = await import("./bench.ts")
         if (args.imports) {
           await runImports(pkgs, { exec, runtime: args.node ? "node" : "bun" })
           return

@@ -1,47 +1,20 @@
 import type { ConfigScope } from "@zaly/config"
-import type { Plugin } from "@zaly/config/plugin"
-import type { PluginHost } from "@zaly/plugin"
+import type { Plugin, PluginManager } from "@zaly/config/plugin"
 import type { PickerItem } from "@zaly/tui/widgets/picker"
+import type { CliContext } from "../core/ctx.ts"
 import type { App } from "./app.ts"
 
-import { loadPlugin } from "@zaly/plugin"
 import { createProgressive, signal } from "@zaly/tui"
 
-export async function loadPlugins(app: App): Promise<void> {
-  for (const plugin of app.plugins) {
-    try {
-      // oxlint-disable-next-line no-await-in-loop
-      await plugin.dispose()
-    } catch (error) {
-      app.ctx.logger.child("plugins").error(`Failed to dispose plugin \`${plugin.path}\`:`, error)
-    }
-  }
-
-  const host: PluginHost = {
-    ctx: app.agent.ctx,
-    loadTheme: (name: string) => app.ctx.loadTheme(name),
-    log: app.ctx,
-    logger: app.ctx.logger.child("plugin"),
-    model: await app.ctx.models(),
-    notify: app.notify,
-    pick: app.pick,
-    prompt: (msg: string) => app.prompt.open(msg),
-    prompts: await app.ctx.prompts(),
-    renderer: app.renderer,
-    tools: await app.ctx.tools(),
-  }
-
-  app.plugins = []
-  const paths = await app.config.resources.plugins()
-  const results = await Promise.all(paths.map((path) => loadPlugin(path, host)))
-  for (const result of results) {
-    if (result.ok) app.plugins.push(result.plugin)
-    else
-      app.notify(`Failed to load plugin **${result.plugin.name}**:\n${result.error.message}`, {
-        level: "error",
-        title: `Plugin ${result.plugin.name}`,
-      })
-  }
+async function pluginManager(ctx: CliContext): Promise<PluginManager> {
+  const { defaultSettings } = await import("@zaly/config")
+  const { PluginManager } = await import("@zaly/config/plugin")
+  const system = ctx.config.user.$.system
+  const plugins = ctx.config.resources.list({ plugin: true }).map((p) => p.plugin)
+  return new PluginManager(plugins, {
+    git: system?.git ?? defaultSettings.system.git,
+    npm: system?.npm ?? defaultSettings.system.npm,
+  })
 }
 
 function pluginList(packs: Plugin[]): string {
@@ -49,7 +22,7 @@ function pluginList(packs: Plugin[]): string {
 }
 
 export async function updatePlugins(app: App, opts: { plugins?: Plugin[] } = {}): Promise<boolean> {
-  const packs = await app.ctx.packs()
+  const packs = await pluginManager(app.ctx)
   const updates = opts.plugins ?? (await packs.updates())
   if (updates.length === 0) {
     app.notify("All plugins are up to date.", { level: "success" })
@@ -76,7 +49,7 @@ export async function updatePlugins(app: App, opts: { plugins?: Plugin[] } = {})
 }
 
 export async function installMissing(app: App): Promise<boolean> {
-  const packs = await app.ctx.packs()
+  const packs = await pluginManager(app.ctx)
   const missing = await packs.missing()
   if (missing.length === 0) return false
   let installing = true
@@ -87,6 +60,8 @@ export async function installMissing(app: App): Promise<boolean> {
     return true
   }, "packs")
   if (!ok) app.notify("Failed to install plugins.", { level: "error", timeout: 10_000 })
+  app.config.resources.refresh()
+  await app.ctx.plugins.load()
   installing = false
   return true
 }
@@ -97,7 +72,7 @@ export async function installPlugins(
 ): Promise<boolean> {
   const uris = opts.plugins ?? []
   if (uris.length === 0) {
-    const uri = await app.prompt.open("Enter the plugin URI to install:")
+    const uri = await app.ctx.input("Enter the plugin URI to install:")
     if (!uri) return false
     uris.push(uri)
   }
@@ -105,12 +80,11 @@ export async function installPlugins(
   return app.withLoading(async () => {
     const scope = opts.scope ?? "user"
 
-    const ret = await app.ctx.config[scope]?.update((config) => {
+    await app.ctx.config[scope]?.update((config) => {
       const plugins = new Set(config?.plugins)
       for (const uri of uris) plugins.add(uri)
       return { ...config, plugins: [...plugins] }
     })
-    if (!ret) return false
 
     // Reload will install missing plugins and load them
     await app.reload()
@@ -122,19 +96,17 @@ export async function removePlugin(app: App, plugin: Plugin): Promise<boolean> {
   const scope = plugin.source.scope
   const uri = plugin.source.uri
 
-  const ret = await app.ctx.config[scope]?.update((config) => ({
+  await app.ctx.config[scope]?.update((config) => ({
     ...config,
     plugins: (config?.plugins ?? []).filter((p) => p !== uri),
   }))
-
-  if (!ret) return false
 
   await app.reload()
   return true
 }
 
 export async function pluginUpdates(app: App, opts: { notify?: boolean } = {}): Promise<void> {
-  const packs = await app.ctx.packs()
+  const packs = await pluginManager(app.ctx)
   const updates = await packs.updates()
   if (updates.length === 0) {
     if (opts.notify) app.notify("All plugins are up to date.", { level: "success" })
@@ -151,7 +123,7 @@ export async function managePlugins(app: App, opts: { scope?: ConfigScope } = {}
   const items = createProgressive<PluginItem[]>(
     async (ctx) => {
       gen() // track generation
-      const manager = await app.ctx.packs()
+      const manager = await pluginManager(app.ctx)
       const all = await manager.packs()
       const ret: PluginItem[] = all.map((p) => ({
         plugin: p,

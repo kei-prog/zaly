@@ -30,7 +30,7 @@ export async function listProviders(app: App): Promise<void> {
 
   const authStatus = async (p: ModelProvider): Promise<AuthStatus | undefined> => {
     if (!p.oauth && !p.env?.length && !p.apiKey) return { source: "no-auth" }
-    const a = await auth.getAuth(p)
+    const a = await auth.getAuth(p, { verify: false })
     return a ? { details: a.details, source: a.source } : undefined
   }
 
@@ -110,6 +110,7 @@ export async function listProviders(app: App): Promise<void> {
 }
 
 type AuthProps = {
+  cwd?: string
   details: Accessor<string>
   prompt: Accessor<string | undefined>
   onSubmit?: (value?: string) => void
@@ -131,17 +132,20 @@ function authOverlay(props: AuthProps) {
       x: 0.5,
       y: 0.5,
     },
-    box({ padding: [0, 1] }, markdown(props.details)),
-    show({ when: memo(() => props.prompt() !== undefined) }, () => [
-      divider(),
-      box(
-        { flexDirection: "row", gap: 1, style: "ui" },
-        text(({ style }) => style.primary("❯"), { width: 1 }),
-        input({ placeholder: props.prompt })
-          .focus()
-          .on("submit", (ev) => props.onSubmit?.(ev.value))
-      ),
-    ])
+    box({ padding: [0, 1] }, markdown(props.details, { cwd: props.cwd })),
+    show({
+      children: () => [
+        divider(),
+        box(
+          { flexDirection: "row", gap: 1, style: "ui" },
+          text(({ style }) => style.primary("❯"), { width: 1 }),
+          input({ placeholder: props.prompt })
+            .focus()
+            .on("submit", (ev) => props.onSubmit?.(ev.value))
+        ),
+      ],
+      when: memo(() => props.prompt() !== undefined),
+    })
   ).focus()
   return ret
 }

@@ -1,5 +1,6 @@
 import type {
   AssistantMessage,
+  AuthManager,
   CollectOptions,
   FinishReason,
   Message,
@@ -8,16 +9,21 @@ import type {
   TokenCount,
   Tool,
 } from "@zaly/ai"
-import type { MaybeGetter } from "@zaly/shared"
+import type { MaybeGetter, MaybePromise } from "@zaly/shared"
 import type { Logger } from "@zaly/shared/logger"
 import type { Agent } from "./agent.ts"
 import type { CompactionOptions } from "./compaction/compactions.ts"
 import type { AgentStopKind, StepKind } from "./events.ts"
 import type { MaskerOptions } from "./masker.ts"
 import type { NotifyOptions } from "./notify.ts"
-import type { PermissionScope, PermissionScopes } from "./permissions/handlers/registry.ts"
-import type { PermissionManager, PermissionOptions } from "./permissions/manager.ts"
-import type { Suggestion } from "./permissions/types.ts"
+import type { PermissionManager } from "./permissions/manager.ts"
+import type {
+  PermissionOptions,
+  ResourceAccess,
+  Suggestion,
+  ToolPermissions,
+} from "./permissions/types.ts"
+import type { SearchOptions } from "./search/types.ts"
 import type { Session } from "./session/session.ts"
 import type { SessionOptions } from "./session/types.ts"
 import type { Skills } from "./skills.ts"
@@ -41,51 +47,39 @@ declare module "@zaly/ai" {
     agent?: Agent
     /** Override the default `bash` command used by the `bash` tool. */
     bash?: string[]
+    /** Env for bash child processes. */
+    env?: NodeJS.ProcessEnv
     /** Data directory for tools to read/write durable files. */
     sessionDir?: string
-    /** Permissions registry — manager.validate(scope, input) for tools
-     *  that gate themselves. */
-    perms?: PermissionManager
+    /** ID of the task executing this tool call. */
+    taskId?: string
     /** Long-running task registry. Tools that need to introspect (the
      *  task management tools) read it; ordinary tools can stay
-     *  Tasks-unaware and return a `Streamable` instead. */
+     *  Tasks-unaware and publish progress through `update`. */
     tasks?: Tasks
     messages?: readonly Message[]
+    search?: SearchOptions
+    auth?: AuthManager
     /** Swarm registry — populated when the running agent was
      *  constructed with one (or inherited it from its parent). Tools
      *  that spawn or message subagents (`agent_spawn`, `agent_send`)
      *  read this. Absent on standalone agents and on test contexts
      *  that build a `ToolContext` by hand. */
     swarm?: () => Promise<Swarm>
-    /** Async permission check tools call before doing work. Resolves on
-     *  `allow`, throws a `AiError(PERMISSION_DENIED)` on `deny`. For
-     *  `ask` verdicts, the agent invokes `AgentOptions.allow` (when
-     *  configured); if that returns `true` we resolve, otherwise we
-     *  throw. Absent on contexts without an Agent (eval / direct
-     *  `runTool`) — tools should treat a missing `need` as "no
-     *  permission system, allow."
-     *
-     *  Two layers of gating exist:
-     *    - `Tasks` auto-checks `tool` scope with the tool name on every
-     *      dispatch (so `tool(bash)` rules globally gate by name).
-     *    - Tools may opt into richer per-input checks via specialized
-     *      scopes (`bash(args.command)`, `read(path)`, …).
-     *
-     *  Scope names autocomplete from the `PermissionScopes` interface;
-     *  add your own via declaration merging. */
-    need?: <S extends PermissionScope>(scope: S, input: PermissionScopes[S]) => Promise<void>
-    isMasked?: (msgId: string, partIdx?: number) => boolean
+    /** Resource checks for agent-managed tools; absent for standalone tool calls. */
+    permissions?: ToolPermissions
+    isMasked?: (msgId?: string, partIdx?: number) => boolean
   }
 }
 
 /** Information passed to `AgentOptions.allow` when an `ask` verdict
  *  needs interactive resolution. Carry-everything shape so the harness
- *  can render a useful prompt: which scope, which input, why the
+ *  can render a useful prompt: which resource, why the
  *  manager paused, and what rule (if added) would have allowed it. */
 export interface PermissionRequest {
   ask: string
-  scope: string
-  input: string
+  access: ResourceAccess
+  desc?: string
   reason: string
   suggestions?: Suggestion[]
 }
@@ -154,18 +148,22 @@ export interface AgentOptions extends CollectOptions {
    * Defaults to the process's current directory at load time.
    */
   cwd?: string
+  env?: MaybeGetter<MaybePromise<NodeJS.ProcessEnv>>
   /** Tools the model may call. Kernel-owned: the agent both passes
    *  these to the provider on every step and dispatches calls against
-   *  them. Mutable post-construction via `agent.tools = …`. */
-  tools?: Tool[]
+   *  them. A getter is resolved on demand and can return updated tools. */
+  tools?: MaybeGetter<MaybePromise<Tool[]>>
+  /** Backend selection for the built-in search tool. */
+  search?: MaybeGetter<SearchOptions | undefined>
+  auth?: MaybeGetter<MaybePromise<AuthManager>>
   /** Stop-policy knobs — `maxSteps`, `tokenBudget`, `maxToolErrors`,
    *  loop-detection tuning. Grouped under one key to keep the agent's
    *  top-level surface focused. Omit to use defaults (see `StopPolicy`). */
   stop?: StopOptions
   /** Either `PermissionOptions` (construct a fresh manager) or an
    *  existing `PermissionManager` instance to reuse — used by subagents
-   *  to share the parent's workspaces + rules without copying. */
-  permissions?: Omit<PermissionOptions, "cwd"> | PermissionManager
+   *  to share the parent's project root and rules without copying. */
+  permissions?: MaybeGetter<Omit<PermissionOptions, "cwd"> | PermissionManager>
   /** Per-call passthrough knobs (`temperature`, `toolChoice`,
    *  `reasoning`, `responseFormat`, …). The agent owns `model`,
    *  `messages`, `prompt`, and `tools` — those have dedicated
@@ -179,8 +177,8 @@ export interface AgentOptions extends CollectOptions {
    *  routed by adapters to each provider's dedicated system slot. Use
    *  this for "behave like X" instructions that don't change across
    *  the session. For mid-conversation steering, `send()` a
-   *  `role: "system"` message instead. Mutable via `agent.prompt = …`. */
-  prompt?: string[]
+   *  `role: "system"` message instead. A getter is resolved on demand. */
+  prompt?: MaybeGetter<MaybePromise<string[]>>
   /** Model's declared context window — enables silent-overflow detection. */
   contextLimit?: number
   /** Nesting depth of this agent. `0` = top-level (user-facing).

@@ -3,21 +3,13 @@ import type {
   FinishReason,
   Provider,
   ProviderRequest,
-  ReasoningOptions,
+  ReasoningEffort,
   ResponseFormat,
   StreamEvent,
   TokenCount,
   ToolChoice,
 } from "../provider.ts"
-import type {
-  AudioPart,
-  Content,
-  ImagePart,
-  Message,
-  ProviderOptions,
-  Quirks,
-  Tool,
-} from "../types.ts"
+import type { AudioPart, ImagePart, Message, ProviderOptions, Quirks, Tool } from "../types.ts"
 
 import { safeStringify } from "@zaly/shared"
 import { resolveApiKey } from "../auth/manager.ts"
@@ -32,6 +24,8 @@ import {
 } from "../content/compose.ts"
 import { stringifyContent } from "../content/format.ts"
 import { ContentTransform } from "../content/transform.ts"
+import { resolveReasoning } from "../models/reasoning.ts"
+import { requestHeaders } from "../utils/headers.ts"
 
 // ── Content transform ───────────────────────────────────────────────────
 //
@@ -62,13 +56,8 @@ const openaiTransform = ContentTransform.create()
   .pipe(sanitizeText())
   .pipe(truncateText())
 
-async function transformOpenAI(content: Content) {
-  const parts = typeof content === "string" ? [{ text: content, type: "text" as const }] : content
-  return openaiTransform.run(parts)
-}
-
 /** Post-transform content shape OpenAI's wire layer consumes. */
-export type OpenAIContent = Awaited<ReturnType<typeof transformOpenAI>>
+export type OpenAIContent = Awaited<ReturnType<typeof openaiTransform.run>>
 
 /**
  * OpenAI Chat Completions adapter.
@@ -102,12 +91,7 @@ export function createOpenAI(config: ProviderOptions = {}): Provider<"openai"> {
         apiKey?.key ? { Authorization: `Bearer ${apiKey.key}` } : {}
       const response = await doFetch(`${baseUrl}/chat/completions`, {
         body: safeStringify(body),
-        headers: {
-          "Content-Type": "application/json",
-          ...auth(),
-          ...apiKey?.headers,
-          ...config.headers,
-        },
+        headers: requestHeaders(req, auth(), apiKey?.headers, config.headers),
         method: "POST",
         signal: req.opts.signal,
       })
@@ -165,7 +149,7 @@ interface OpenAITool {
   }
 }
 
-type OpenAIMessage =
+export type OpenAIMessage =
   | { role: "system" | "developer"; content: string }
   | { role: "user"; content: string | OpenAIContentPart[] }
   | {
@@ -178,11 +162,12 @@ type OpenAIMessage =
         id: string
         type: "function"
         function: { name: string; arguments: string }
+        extra_content?: Record<string, unknown>
       }[]
     }
   | { role: "tool"; tool_call_id: string; content: string }
 
-type OpenAIContentPart =
+export type OpenAIContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } }
   | { type: "input_audio"; input_audio: { data: string; format: "wav" | "mp3" } }
@@ -197,7 +182,14 @@ async function buildRequest(req: ProviderRequest): Promise<OpenAIChatRequest> {
   const messages: OpenAIMessage[] = []
   for (const msg of ctx.messages) {
     // eslint-disable-next-line no-await-in-loop
-    messages.push(...(await toOpenAIMessages(msg)))
+    const translated = await toOpenAIMessages(msg)
+    for (const message of translated) {
+      if (quirks.onOpenAIMessage) {
+        // eslint-disable-next-line no-await-in-loop
+        const mapped = await quirks.onOpenAIMessage(message, { model, source: msg })
+        messages.push(mapped)
+      } else messages.push(message)
+    }
   }
   // Durable system prompt → first `role: "system"` message. Joined with
   // blank lines so multiple snippets read as separate paragraphs without
@@ -234,7 +226,7 @@ async function buildRequest(req: ProviderRequest): Promise<OpenAIChatRequest> {
     if (opts.toolChoice !== undefined) out.tool_choice = toOpenAIToolChoice(opts.toolChoice)
   }
 
-  writeThinking(out, opts.reasoning?.effort, quirks)
+  writeThinking(out, resolveReasoning(model, opts.reasoning), quirks)
 
   if (opts.responseFormat !== undefined) {
     out.response_format = toOpenAIResponseFormat(opts.responseFormat)
@@ -252,7 +244,7 @@ async function buildRequest(req: ProviderRequest): Promise<OpenAIChatRequest> {
  *  it omits the field (models that always reason ignore this). */
 function writeThinking(
   out: OpenAIChatRequest,
-  effort: ReasoningOptions["effort"],
+  effort: ReasoningEffort | undefined,
   quirks: Quirks
 ): void {
   const format = quirks.thinkingFormat ?? "openai"
@@ -300,9 +292,9 @@ function writeThinking(
  *  raised to the floor. `"off"` passes through when it's in the list,
  *  otherwise falls to the lowest positive level. */
 function clampEffort(
-  effort: ReasoningOptions["effort"],
+  effort: ReasoningEffort | undefined,
   levels: Quirks["reasoningLevels"]
-): ReasoningOptions["effort"] | undefined {
+): ReasoningEffort | undefined {
   if (effort === undefined) return undefined
   if (levels === undefined) return effort
   if (levels.includes(effort)) return effort
@@ -393,7 +385,7 @@ async function toOpenAIMessages(msg: Message): Promise<OpenAIMessage[]> {
     const out: OpenAIMessage[] = []
     for (const part of msg.content) {
       // eslint-disable-next-line no-await-in-loop
-      const transformed = await transformOpenAI(part.content)
+      const transformed = await openaiTransform.run(part.content)
       const textChunks: string[] = []
       const attachments: OpenAIContentPart[] = []
       for (const p of transformed) {
@@ -429,8 +421,11 @@ async function toOpenAIMessage(msg: Message): Promise<OpenAIMessage> {
     case "user": {
       // String shorthand stays a string; arrays stay arrays through
       // the transform — matches the wire-shape callers already use.
-      if (typeof msg.content === "string") return { content: msg.content, role: "user" }
-      const transformed = await transformOpenAI(msg.content)
+      const transformed = await openaiTransform.run(msg.content)
+      if (typeof msg.content === "string") {
+        const part = transformed.at(0)
+        return { content: part?.type === "text" ? part.text : "", role: "user" }
+      }
       const parts: OpenAIContentPart[] = []
       for (const p of transformed) {
         if (p.type === "text") parts.push({ text: p.text, type: "text" })
@@ -458,10 +453,10 @@ async function toOpenAIMessage(msg: Message): Promise<OpenAIMessage> {
           const args = part.params ?? {}
           const argStr = typeof args === "string" ? args : safeStringify(args)
           toolCalls.push({
+            ...part.wire,
             function: { arguments: argStr, name: part.name },
             id: part.id,
             type: "function",
-            ...part.wire,
           })
         }
       }
@@ -508,7 +503,6 @@ async function* parseStream(
   const pendingToolCalls = new Map<number, { id: string; name: string; argsBuffer: string }>()
   let usage: TokenCount = { input: 0, output: 0 }
   let finishReason: FinishReason = "other"
-  let finished = false
 
   const reader = body.getReader()
   try {
@@ -525,17 +519,12 @@ async function* parseStream(
       while (idx !== -1) {
         const raw = buffer.slice(0, idx)
         buffer = buffer.slice(idx + 2)
-        const evt = parseSseEvent(raw)
-        if (evt !== undefined) {
-          for (const streamEvent of handleChunk(evt, pendingToolCalls, quirks)) {
-            if (streamEvent.type === "finish") {
-              finishReason = streamEvent.finishReason
-              usage = streamEvent.usage
-              finished = true
-            } else {
-              yield streamEvent
-            }
-          }
+        const chunk = parseSseEvent(raw) as OpenAIChunk | null | undefined
+        if (chunk) {
+          const reason = chunk.choices?.[0]?.finish_reason
+          if (typeof reason === "string") finishReason = mapFinishReason(reason)
+          if (chunk.usage) usage = usageFromChunk(chunk.usage)
+          yield* handleChunk(chunk, pendingToolCalls, quirks)
         }
         idx = buffer.indexOf("\n\n")
       }
@@ -552,11 +541,6 @@ async function* parseStream(
       params: pending.argsBuffer,
       type: "tool-call",
     }
-  }
-  if (!finished) {
-    // Stream ended without a finish chunk — still emit one so collect()
-    // sees terminal state.
-    finishReason = "other"
   }
   yield { finishReason, type: "finish", usage }
 }
@@ -588,7 +572,7 @@ interface OpenAIChunk {
     prompt_tokens?: number
     completion_tokens?: number
     prompt_tokens_details?: { cached_tokens?: number }
-  }
+  } | null
 }
 
 interface OpenAIDelta {
@@ -607,14 +591,13 @@ interface OpenAIDelta {
 }
 
 function* handleChunk(
-  raw: unknown,
+  chunk: OpenAIChunk,
   pendingToolCalls: Map<
     number,
     { id: string; name: string; argsBuffer: string; extra_content?: Record<string, unknown> }
   >,
   quirks: Quirks | undefined
 ): Iterable<StreamEvent> {
-  const chunk = raw as OpenAIChunk
   const choice = chunk.choices?.[0]
   if (choice !== undefined) {
     const delta = choice.delta
@@ -669,21 +652,6 @@ function* handleChunk(
         }
         pendingToolCalls.delete(index)
       }
-      yield {
-        finishReason: mapFinishReason(choice.finish_reason),
-        type: "finish",
-        usage: usageFromChunk(chunk.usage ?? {}),
-      }
-    }
-  } else if (chunk.usage !== undefined) {
-    // Final usage chunk arrives after the choice block on some
-    // deployments (`stream_options: { include_usage: true }`). Emit a
-    // synthetic finish if we haven't seen one — real finish already
-    // consumed the usage otherwise.
-    yield {
-      finishReason: "stop",
-      type: "finish",
-      usage: usageFromChunk(chunk.usage),
     }
   }
 }

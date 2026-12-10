@@ -10,23 +10,26 @@ import type { Size } from "../layout/size.ts"
 import type { StyleBuilder } from "../style/builder.ts"
 
 import { hash, isPromiseLike } from "@zaly/shared"
-import { sliceAnsi, splitAnsi, stringWidth } from "@zaly/shared/ansi"
+import { sliceAnsi, stringWidth, stripAnsi } from "@zaly/shared/ansi"
 import { fileDetect } from "@zaly/shared/detect"
+import { countNewlines } from "@zaly/shared/text"
 import { basename } from "pathe"
 import { Node } from "../core/node.ts"
 import { untrack, unwrap } from "../core/reactive.ts"
 import { clipboard } from "../input/clipboard.ts"
-import { formatText } from "../layout/text.ts"
+import { expandTabs, formatText } from "../layout/text.ts"
 
 export interface InputState extends StyleState {
   /** Current text content. May include `\n` for multi-line input. */
   value?: string
   /** Shown dim when `value` is empty. */
   placeholder?: Reactive<string | undefined>
-  /** Cursor position as a char index in `value`. Clamped to `[0, value.length]`. */
+  /** UTF-16 offset in `value`. Editing snaps to a grapheme boundary within `[0, value.length]`. */
   cursor?: number
   /** Render width. Defaults to `fill`. */
   width?: Size
+  /** Maximum visible rows, including an overflow indicator. Defaults to unlimited. */
+  maxHeight?: Reactive<number>
   /** Submitted input history, newest last. */
   history?: readonly string[]
   /** Threshold for showing pasted content as an attachment rather than raw text */
@@ -41,6 +44,7 @@ export type InputValue = { value: string; attachments: InputAttachment[] }
 
 const PASTE_MAX_LINES = 5
 const PASTE_MAX_CHARS = 1000
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" })
 
 /** A clipboard or bracketed paste that exceeds the `pasteMax*` thresholds. **/
 type Paste = { type: "paste"; text: string }
@@ -53,15 +57,11 @@ export type InputEvents = BaseEvents & {
   history: { history: string[]; added: string }
   /** Fired when plain Enter is pressed. Payload is the current value. */
   submit: { value: string; attachments: InputAttachment[] }
-  /** Fired when the user pastes a non-text resource via the
-   *  `input.paste` action. Images and file references both land here,
-   *  discriminated by `attachment.kind`. One event fires per image
-   *  paste; one per file in a multi-file paste.
-   *
-   *  Wrapped under `attachment` because `InputAttachment` carries its
-   *  own `type` field (MIME) that would shadow the envelope's `type`
-   *  discriminator if spread directly. */
-  attach: { attachment: InputAttachment }
+  /** Fired when an image, file reference, or long text paste is staged as a marker.
+   * Check `attachment.type === "paste"` for collapsed text; otherwise `attachment.kind`
+   * distinguishes images from files. Expanding a paste marker does not emit this event.
+   * The `attachment` wrapper keeps its `type` separate from the event discriminator. */
+  attach: { attachment: InputAttachment | Paste }
 }
 
 type FormatEntry = { promise?: Promise<void>; result?: string; input: string }
@@ -102,7 +102,11 @@ export class Input extends Node<InputState, InputEvents> {
   #historyDraft = ""
   #historyIndex: number | undefined
   #preferredCol: number | undefined
+  #viewportTop = 0
+  #visual?: { value: string; width: number; rows: VisualRow[] }
   #staged: ((InputAttachment | Paste) & { id: number; marker: string })[] = []
+  #nextStageId = 1
+  #editing = false
   #formatCache: Map<string, FormatEntry> & { version?: number } = new Map<string, FormatEntry>()
   #formatGen = 0
 
@@ -113,20 +117,11 @@ export class Input extends Node<InputState, InputEvents> {
    * default key bindings.
    */
   override actions = {
-    "input.cursorDown": (): void => {
-      const v = this.state.value ?? ""
-      const { col, line } = posToLineCol(v, this.#cursor())
-      if (line >= countLines(v) - 1) {
-        this.#historyNext()
-        return
-      }
-      this.#preferredCol ??= col
-      this.state.cursor = lineColToPos(v, line + 1, this.#preferredCol)
-    },
+    "input.cursorDown": (): void => this.#moveVertical(1),
     "input.cursorLeft": (): void => {
       const c = this.#cursor()
       this.#preferredCol = undefined
-      this.state.cursor = c > 0 ? c - 1 : c
+      this.state.cursor = previousGrapheme(this.state.value ?? "", c)
     },
     "input.cursorLineEnd": (): void => {
       const v = this.state.value ?? ""
@@ -135,26 +130,16 @@ export class Input extends Node<InputState, InputEvents> {
     },
     "input.cursorLineStart": (): void => {
       const v = this.state.value ?? ""
-      const { line } = posToLineCol(v, this.#cursor())
       this.#preferredCol = undefined
-      this.state.cursor = lineColToPos(v, line, 0)
+      this.state.cursor = v.slice(0, this.#cursor()).lastIndexOf("\n") + 1
     },
     "input.cursorRight": (): void => {
       const v = this.state.value ?? ""
       const c = this.#cursor()
       this.#preferredCol = undefined
-      this.state.cursor = c < v.length ? c + 1 : c
+      this.state.cursor = nextGrapheme(v, c)
     },
-    "input.cursorUp": (): void => {
-      const v = this.state.value ?? ""
-      const { col, line } = posToLineCol(v, this.#cursor())
-      if (line === 0) {
-        this.#historyPrev()
-        return
-      }
-      this.#preferredCol ??= col
-      this.state.cursor = lineColToPos(v, line - 1, this.#preferredCol)
-    },
+    "input.cursorUp": (): void => this.#moveVertical(-1),
     "input.deleteCharBack": (): void => {
       const v = this.state.value ?? ""
       const c = this.#cursor()
@@ -163,7 +148,7 @@ export class Input extends Node<InputState, InputEvents> {
       this.#historyEdit()
       const marker = this.#markerRange(c, "back")
       if (marker) return this.#deleteRange(marker.start, marker.end)
-      this.state.set({ cursor: c - 1, value: v.slice(0, c - 1) + v.slice(c) })
+      this.#deleteRange(previousGrapheme(v, c), c)
     },
     "input.deleteCharForward": (): void => {
       const v = this.state.value ?? ""
@@ -173,18 +158,27 @@ export class Input extends Node<InputState, InputEvents> {
       this.#historyEdit()
       const marker = this.#markerRange(c, "forward")
       if (marker) return this.#deleteRange(marker.start, marker.end)
-      this.state.value = v.slice(0, c) + v.slice(c + 1)
+      this.#deleteRange(c, nextGrapheme(v, c))
     },
     "input.deleteWordBack": (): void => {
       const v = this.state.value ?? ""
       const c = this.#cursor()
       this.#preferredCol = undefined
+      const segments = graphemes.segment(v)
       let i = c
-      while (i > 0 && isWhitespace(v[i - 1])) i--
-      while (i > 0 && !isWhitespace(v[i - 1])) i--
+      while (i > 0) {
+        const part = segments.containing(i - 1)!
+        if (!isWhitespace(part.segment)) break
+        i = part.index
+      }
+      while (i > 0) {
+        const part = segments.containing(i - 1)!
+        if (isWhitespace(part.segment)) break
+        i = part.index
+      }
       if (i === c) return
       this.#historyEdit()
-      this.state.set({ cursor: i, value: v.slice(0, i) + v.slice(c) })
+      this.#deleteRange(i, c)
     },
     "input.insertNewline": (): void => {
       // Smart indent: copy the leading whitespace of the current
@@ -308,23 +302,34 @@ export class Input extends Node<InputState, InputEvents> {
       return this.insert(att.path)
     }
 
-    const id = this.#staged.length + 1
+    const id = this.#nextStageId++
     let prefix = att.type[0].toUpperCase() + att.type.slice(1)
     let suffix = ""
     if (att.type === "paste") {
       prefix = "Pasted text"
-      suffix = ` +${countLines(att.text)} lines`
+      suffix = ` +${countNewlines(att.text) + 1} lines`
     } else if (!["image", "pdf"].includes(att.type)) suffix = ` ${basename(att.path)}`
     const marker = `[${prefix} #${id}${suffix}]`
     this.#staged.push({ ...att, id, marker })
     this.insert(marker)
 
-    if (att.type !== "paste") void this.emit("attach", { attachment: att })
+    void this.emit("attach", { attachment: att })
   }
 
   paste(text: string): void {
+    const value = this.state.value ?? ""
+    const cursor = this.#cursor()
+    for (const [index, att] of this.#staged.entries()) {
+      if (att.type !== "paste" || att.text !== text) continue
+      const start = cursor - att.marker.length
+      if (start < 0 || !value.startsWith(att.marker, start)) continue
+      this.#staged.splice(index, 1)
+      this.#replaceRange(start, cursor, text)
+      return
+    }
+
     if (
-      countLines(text) > (this.state.pasteMaxLines ?? PASTE_MAX_LINES) ||
+      countNewlines(text) + 1 > (this.state.pasteMaxLines ?? PASTE_MAX_LINES) ||
       stringWidth(text) > (this.state.pasteMaxChars ?? PASTE_MAX_CHARS)
     )
       return this.attach({ text, type: "paste" })
@@ -332,13 +337,20 @@ export class Input extends Node<InputState, InputEvents> {
   }
 
   insert(text: string): void {
-    const v = this.state.value ?? ""
-    const c = this.#cursor()
+    const cursor = this.#cursor()
+    this.#replaceRange(cursor, cursor, text)
+  }
+
+  #replaceRange(start: number, end: number, text: string): void {
+    const value = this.state.value ?? ""
     this.#historyEdit()
     this.#preferredCol = undefined
+    const next = value.slice(0, start) + text + value.slice(end)
+    const offset = start + text.length
+    const cluster = graphemes.segment(next).containing(offset)
     this.state.set({
-      cursor: c + text.length,
-      value: v.slice(0, c) + text + v.slice(c),
+      cursor: cluster && cluster.index < offset ? cluster.index + cluster.segment.length : offset,
+      value: next,
     })
   }
 
@@ -347,34 +359,78 @@ export class Input extends Node<InputState, InputEvents> {
     this.insert(text)
   }
 
+  /** Edit the draft with expanded pastes and attachment markers, without submitting.
+   * Return undefined to leave it untouched, or an empty string to clear it. */
+  async edit(editor: (draft: string) => MaybePromise<string | undefined>): Promise<void> {
+    if (this.#editing) return
+    this.#editing = true
+    try {
+      const edited = await editor(this.#expandedValue())
+      if (edited === undefined) return
+      this.#staged = this.#staged.filter(
+        (att) => att.type !== "paste" && edited.includes(att.marker)
+      )
+      this.#replaceRange(0, (this.state.value ?? "").length, edited)
+    } finally {
+      this.#editing = false
+    }
+  }
+
+  #expandedValue(): string {
+    let value = this.state.value ?? ""
+    for (const att of this.#staged) {
+      if (att.type === "paste") value = value.replace(att.marker, () => att.text)
+    }
+    return value
+  }
+
   /** Consume the input's current value and attachments.
    * Pastes are replaced inline with their text; file/image
    * attachments are returned in the `attachments` array and removed from the value. */
   consume(): InputValue {
-    let value = this.state.value ?? ""
+    const value = this.#expandedValue()
     const atts: InputAttachment[] = []
     for (const att of this.#staged) {
-      if (!value.includes(att.marker)) continue
-      if (att.type === "paste") {
-        value = value.replace(att.marker, att.text)
-      } else atts.push(att)
+      if (att.type !== "paste" && value.includes(att.marker)) atts.push(att)
     }
     this.#staged = []
+    this.#nextStageId = 1
     this.#preferredCol = undefined
     this.state.set({ cursor: 0, value: "" })
     return { attachments: atts, value }
   }
 
+  #visualRows(value: string, width: number): VisualRow[] {
+    if (this.#visual?.value !== value || this.#visual.width !== width) {
+      this.#visual = { rows: visualRows(value, width), value, width }
+    }
+    return this.#visual.rows
+  }
+
+  #moveVertical(delta: -1 | 1): void {
+    const value = this.state.value ?? ""
+    const rows = this.#visualRows(value, this.#visual?.width ?? Infinity)
+    const { col, index } = visualCursor(rows, this.#cursor())
+    const nextIndex = index + delta
+    if (nextIndex < 0 || nextIndex >= rows.length) {
+      if (delta < 0) this.#historyPrev()
+      else this.#historyNext()
+      return
+    }
+    this.#preferredCol ??= col
+    const target = rows[nextIndex]
+    const offset = rowOffset(target, this.#preferredCol, rows.at(nextIndex + 1))
+    this.state.cursor = target.lineStart + rawOffset(target.line, offset)
+  }
+
   #cursor(): number {
     const v = this.state.value ?? ""
-    return Math.max(0, Math.min(v.length, this.state.cursor ?? 0))
+    const offset = Math.max(0, Math.min(v.length, this.state.cursor ?? 0))
+    return graphemes.segment(v).containing(offset)?.index ?? offset
   }
 
   #deleteRange(start: number, end: number): void {
-    const v = this.state.value ?? ""
-    this.#historyEdit()
-    this.#preferredCol = undefined
-    this.state.set({ cursor: start, value: v.slice(0, start) + v.slice(end) })
+    this.#replaceRange(start, end, "")
   }
 
   historyAdd(value: string): void {
@@ -500,10 +556,7 @@ export class Input extends Node<InputState, InputEvents> {
     const cursor = this.#cursor()
     const focused = this.#focused
 
-    // Build the styled content string. Layout (word-wrap, split into
-    // rows, pad to width) is delegated to `Text` below — wrap-ansi knows
-    // how to close+reopen SGR across line breaks, so the inverse-cursor
-    // span survives wrapping.
+    const width = Math.max(1, ctx.width)
     let content: string
     if (value === "") {
       const ph = unwrap(placeholder)
@@ -517,27 +570,43 @@ export class Input extends Node<InputState, InputEvents> {
       content = this.#format(content, ctx)
     }
 
-    // Fake cursor. `cursor` is an absolute index in the raw value, while
-    // rendering is line-oriented: newlines consume string indices but not
-    // cells in any rendered row. Project the cursor to line/column before
-    // slicing the formatted line.
+    const layout = this.#visualRows(value, width)
+    const { col, index } = visualCursor(layout, cursor)
+    const rows = formatText(content, { width })
+    let cursorRow = index
     if (focused && this.ctx?.input.terminalFocus) {
-      const { col, line } = posToLineCol(value, cursor)
-      const lines = splitAnsi(content)
-      const target = Math.max(0, Math.min(line, lines.length - 1))
-      const row = lines[target] ?? ""
-      const head = sliceAnsi(row, 0, col)
-      const at = sliceAnsi(row, col, col + 1) || " "
-      const tail = sliceAnsi(row, col + 1)
-      lines[target] = head + ctx.style.inverse(at) + tail
-      content = lines.join("\n")
+      const row = rows[index] ?? ""
+      const rest = sliceAnsi(row, col)
+      const char = graphemes.segment(stripAnsi(rest)).containing(0)?.segment
+      const end = col + (char ? Math.max(1, stringWidth(char)) : 1)
+      const at = char ? sliceAnsi(rest, 0, end - col) : ""
+      if (!at && col >= width) {
+        rows.splice(++cursorRow, 0, ctx.style.inverse(" "))
+      } else {
+        rows[index] = sliceAnsi(row, 0, col) + ctx.style.inverse(at || " ") + sliceAnsi(row, end)
+      }
     }
 
-    return formatText(content, {
-      style: ctx.style.add(this.state),
-      width: ctx.width,
-      wrap: "word",
-    })
+    const maxHeight = Math.max(1, Math.floor(unwrap(this.state.maxHeight) ?? Infinity))
+    let visible = rows
+    if (rows.length > maxHeight) {
+      const height = maxHeight > 1 ? maxHeight - 1 : maxHeight
+      const top = Math.max(
+        cursorRow - height + 1,
+        Math.min(this.#viewportTop, cursorRow, rows.length - height)
+      )
+      this.#viewportTop = top
+      visible = rows.slice(top, top + height)
+      if (maxHeight > 1) {
+        const above = top > 0 ? `↑ ${top}` : ""
+        const below = top + height < rows.length ? `↓ ${rows.length - top - height}` : ""
+        visible.push(
+          ctx.style.quiet(sliceAnsi([above, below].filter(Boolean).join("  "), 0, width))
+        )
+      }
+    } else this.#viewportTop = 0
+    const style = ctx.style.add(this.state)
+    return visible.map((row) => style(row))
   }
 }
 
@@ -557,38 +626,74 @@ export function input(state: InputState = {}): Input {
 
 // ---------- helpers ----------
 
+function previousGrapheme(value: string, offset: number): number {
+  return graphemes.segment(value).containing(offset - 1)?.index ?? 0
+}
+
+function nextGrapheme(value: string, offset: number): number {
+  const cluster = graphemes.segment(value).containing(offset)
+  return cluster ? cluster.index + cluster.segment.length : value.length
+}
+
 function isWhitespace(ch: string | undefined): boolean {
-  return ch !== undefined && (ch === " " || ch === "\t" || ch === "\n")
+  return ch !== undefined && /^[ \t\r\n]+$/.test(ch)
 }
 
-function posToLineCol(value: string, cursor: number): { line: number; col: number } {
-  let line = 0
-  let col = 0
-  for (let i = 0; i < cursor; i++) {
-    if (value[i] === "\n") {
-      line++
-      col = 0
-    } else col++
+type VisualRow = { line: string; lineStart: number; start: number; text: string }
+
+function visualRows(value: string, width: number): VisualRow[] {
+  let lineStart = 0
+  return value.split("\n").flatMap((line) => {
+    const expanded = expandTabs(line)
+    let end = 0
+    const rows = formatText(expanded, { width }).map((text) => {
+      // Word wrapping can omit a separator space; match each fragment in order
+      // rather than assuming consecutive rows cover consecutive characters.
+      const start = Math.max(end, expanded.indexOf(text, end))
+      end = start + text.length
+      return { line, lineStart, start, text }
+    })
+    lineStart += line.length + 1
+    return rows
+  })
+}
+
+function visualCursor(rows: VisualRow[], cursor: number): { col: number; index: number } {
+  let index = rows.length - 1
+  while (rows[index].lineStart > cursor) index--
+  const { line, lineStart } = rows[index]
+  const offset = expandTabs(line.slice(0, cursor - lineStart)).length
+  while (index > 0 && rows[index - 1].lineStart === lineStart && rows[index].start > offset) index--
+  const row = rows[index]
+  return { col: stringWidth(row.text.slice(0, offset - row.start)), index }
+}
+
+function rowOffset(row: VisualRow, col: number, next?: VisualRow): number {
+  let cells = 0
+  let offset = row.start
+  for (const { segment } of graphemes.segment(row.text)) {
+    cells += stringWidth(segment)
+    const end = offset + segment.length
+    if (cells > col || (next?.lineStart === row.lineStart && end >= next.start)) break
+    offset = end
   }
-  return { col, line }
+  return offset
 }
 
-function lineColToPos(value: string, line: number, col: number): number {
-  const lines = value.split("\n")
-  const clampLine = Math.max(0, Math.min(line, lines.length - 1))
-  let abs = 0
-  for (let i = 0; i < clampLine; i++) abs += lines[i].length + 1
-  return abs + Math.min(col, lines[clampLine].length)
+function rawOffset(line: string, expandedOffset: number): number {
+  if (!line.includes("\t")) return expandedOffset
+  let lo = 0
+  let hi = Math.min(line.length, expandedOffset)
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    if (expandTabs(line.slice(0, mid)).length <= expandedOffset) lo = mid
+    else hi = mid - 1
+  }
+  return lo
 }
 
 function lineEndPos(value: string, cursor: number): number {
   let i = cursor
   while (i < value.length && value[i] !== "\n") i++
   return i
-}
-
-function countLines(value: string): number {
-  let n = 1
-  for (const ch of value) if (ch === "\n") n++
-  return n
 }

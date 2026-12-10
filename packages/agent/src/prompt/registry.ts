@@ -1,4 +1,5 @@
 import type { Model } from "@zaly/ai"
+import type { Session } from "../session/session.ts"
 
 import { BaseCollection } from "@zaly/shared/collection"
 import { createRegistry } from "@zaly/shared/registry"
@@ -6,12 +7,15 @@ import { createRegistry } from "@zaly/shared/registry"
 export interface PromptCtx {
   model: Model
   cwd: string
+  session: Session
 }
 
 export type PromptLoader = (ctx: PromptCtx) => Promise<string>
 export type Prompt<T extends string | PromptLoader = string | PromptLoader> = {
   name: string
   text: T
+  /** If true, this prompt will be included in the default set of prompts. */
+  default?: boolean
 }
 export type { PromptCollection }
 
@@ -21,6 +25,7 @@ const builtin = {
   agent: () => import("./agent.ts").then((m) => m.agentPrompt),
   env: (ctx) => import("./env.ts").then((m) => m.prompt(ctx)),
   model: (ctx) => import("./model.ts").then((m) => m.prompt(ctx)),
+  session: (ctx) => import("./session.ts").then((m) => m.prompt(ctx)),
 } as const satisfies Record<string, PromptLoader>
 
 export type BuiltinPrompt = keyof typeof builtin
@@ -40,22 +45,32 @@ class PromptCollection extends BaseCollection<AnyPrompt[], Prompt[], Prompt> {
     return [...ret.values()]
   }
 
-  async render(ctx: PromptCtx & { prompts?: string[] }): Promise<Prompt<string>[]> {
+  resolve(prompts?: string[]): Prompt[] {
     const all = new Map(this.list().map((p) => [p.name, p]))
+    const ret: Prompt[] = []
+    for (const p of prompts ?? this.active) {
+      const def = all.get(p)
+      if (def) ret.push(def)
+    }
+    return ret
+  }
+
+  missing(prompts?: string[]): string[] {
+    const all = new Set(this.list().map((p) => p.name))
+    return (prompts ?? this.active).filter((p) => !all.has(p))
+  }
+
+  async render(ctx: PromptCtx & { prompts?: string[] }): Promise<Prompt<string>[]> {
     const ret = await Promise.all(
-      (ctx.prompts ?? this.active).map(async (p) => {
-        const def = all.get(p)
-        if (!def) throw new Error(`Unknown prompt: ${p}`)
-        return {
-          name: def.name,
-          text: typeof def.text === "string" ? def.text : await def.text(ctx),
-        }
-      })
+      this.resolve(ctx.prompts).map(async (def) => ({
+        name: def.name,
+        text: typeof def.text === "string" ? def.text : await def.text(ctx),
+      }))
     )
     return ret.map((p) => ({ name: p.name, text: p.text.trim() })).filter((p) => p.text.length > 0)
   }
 }
 
 export async function promptCollection(): Promise<PromptCollection> {
-  return new PromptCollection(["agent", "env", "model", "AGENTS.md", "MEMORY.md"])
+  return new PromptCollection(["agent", "env", "model", "AGENTS.md", "MEMORY.md", "session"])
 }

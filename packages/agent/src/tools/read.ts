@@ -1,7 +1,7 @@
-import type { Content, ToolContext } from "@zaly/ai"
+import type { Content, Tool, ToolContext } from "@zaly/ai"
 
 import { AiError, defineTool, extractToolResults, toAttachment } from "@zaly/ai"
-import { normPath, safeStat } from "@zaly/shared"
+import { normPath } from "@zaly/shared"
 import { fileDetect } from "@zaly/shared/detect"
 import { normalizeEol } from "@zaly/shared/text"
 import { stat } from "node:fs/promises"
@@ -11,9 +11,8 @@ import { Type } from "typebox"
  * Read a file from disk.
  *
  * Output shape:
- *   - Text files → numbered lines, `cat -n` style (6-char padded number,
- *     tab, content). Line numbers reflect the absolute line in the file
- *     even when reading a slice via `offset`/`limit`.
+ *   - Text files → plain text plus a `<slice>` metadata part describing
+ *     the returned line range, including when reading the whole file.
  *   - Image files (png, jpeg, webp, gif, avif, …) → `ImagePart` attachment.
  *     The model sees the image natively if its modality supports it.
  *   - Other binary files → `BINARY_FILE` error with a hint.
@@ -27,6 +26,7 @@ const DEFAULT_LIMIT = 2000
 const MAX_LINE_LENGTH = 2000
 
 export type ReadTool = typeof readTool
+export type FileTool = Tool<{ path: string }, unknown, FileMeta>
 
 export type FileMeta = {
   path: string
@@ -39,18 +39,6 @@ export type FileMeta = {
    *  because the result is patch-relative. */
   full?: boolean
   unchanged?: boolean
-}
-
-function isFileMeta(meta: unknown): meta is FileMeta {
-  const m = meta as Partial<Record<string, unknown>> | undefined | null
-  return (
-    m !== undefined &&
-    m !== null &&
-    typeof m === "object" &&
-    typeof m.path === "string" &&
-    typeof m.mtime === "number" &&
-    (m.kind === "read" || m.kind === "write" || m.kind === "edit")
-  )
 }
 
 export type ReadToolMeta = FileMeta & {
@@ -66,7 +54,7 @@ export type ReadToolMeta = FileMeta & {
 // oxlint-disable-next-line sort-keys -- semantic field order: name, desc, params, call
 export const readTool = defineTool({
   name: "read",
-  desc: `Read a file. Text files return numbered lines (\`cat -n\` style). Image & PDF files are sent as attachments. Use \`offset\`/\`limit\` to slice large files.`,
+  desc: `Read a file. Text files return plain text with line-range metadata. Image & PDF files are sent as attachments. Use \`offset\`/\`limit\` to slice large files.`,
   parallel: true,
   // oxlint-disable-next-line sort-keys -- semantic param order
   params: Type.Object({
@@ -91,12 +79,12 @@ export const readTool = defineTool({
     ),
   }),
 
-  async preflight(args, ctx: ToolContext<ReadToolMeta>) {
+  async preflight(args, ctx: ToolContext) {
     const path = normPath(ctx.cwd, args.path)
-    await ctx.need?.("read", path)
+    await ctx.permissions?.read(path)
   },
 
-  async call(args, ctx: ToolContext<ReadToolMeta>): Promise<Content> {
+  async call(args, ctx: ToolContext): Promise<{ content: Content; meta?: ReadToolMeta }> {
     const path = normPath(ctx.cwd, args.path)
 
     const fileStat = await stat(path).catch((error: unknown) => {
@@ -110,10 +98,21 @@ export const readTool = defineTool({
       throw new AiError({ code: "NOT_A_FILE", message: `${path} is not a regular file` })
     }
 
-    if (isUnchanged(path, ctx)) {
-      // Fresh! We've seen this file's current bytes, so we can skip
-      // returning the content again.
-      ctx.meta = {
+    // Check whether we've already read this file's current bytes. If so, we can skip
+    // returning the content again. This is a context optimization for large files
+    // that are read multiple times without changes.
+    const existing = extractToolResults<Partial<ReadToolMeta>>(ctx.messages ?? [], ["read"]).find(
+      ({ m, $p, p }) =>
+        m.id &&
+        p.meta?.path === path &&
+        p.meta.full &&
+        p.meta.mtime === fileStat.mtimeMs &&
+        !ctx.isMasked?.(m.id, $p)
+    )
+
+    if (existing) {
+      // The exact file is still fully read in context, so we can skip returning it again.
+      const meta: ReadToolMeta = {
         full: false,
         kind: "read",
         limit: 0,
@@ -122,9 +121,12 @@ export const readTool = defineTool({
         path,
         unchanged: true,
       }
-      return [
-        { content: `file unchanged since last read: ${path}`, tag: "unchanged", type: "meta" },
-      ]
+      return {
+        content: [
+          { content: `file unchanged since last read: ${path}`, tag: "unchanged", type: "meta" },
+        ],
+        meta,
+      }
     }
 
     const file = await fileDetect(path)
@@ -147,7 +149,7 @@ export const readTool = defineTool({
     }
 
     const att = await toAttachment(file)
-    if (att) return [att]
+    if (att) return { content: [att] }
 
     if (file.type !== "text") {
       throw new AiError({
@@ -163,11 +165,9 @@ export const readTool = defineTool({
       offset: args.offset ?? 1,
     })
 
-    // Record the read so the freshness tracker knows we've seen this
-    // file's current bytes. write/edit consult this before mutating;
-    // the masker uses `full` to know whether this read subsumes
-    // earlier reads of the same path.
-    ctx.meta = {
+    // Record the observed mtime for unchanged-read detection. The masker
+    // uses `full` to know whether this read subsumes earlier reads.
+    const meta: ReadToolMeta = {
       full: slice.full,
       kind: "read",
       limit: slice.limit,
@@ -176,61 +176,11 @@ export const readTool = defineTool({
       path,
     }
 
-    return slice.content
+    return { content: slice.content, meta }
   },
 })
 
-export function assertFresh(path: string, ctx: ToolContext) {
-  const err = checkFresh(path, ctx)
-  if (err !== true) throw err
-}
-
-export function isUnchanged(path: string, ctx: ToolContext) {
-  return checkFresh(path, ctx, { full: true }) === true
-}
-
-export function checkFresh(
-  path: string,
-  ctx: ToolContext,
-  opts: { full?: boolean } = {}
-): AiError | true {
-  path = normPath(ctx.cwd, path)
-  const mtime = safeStat(path)?.mtimeMs
-  if (mtime === undefined)
-    return new AiError({ code: "NOT_FOUND", message: `${path}: file not found` })
-  const messages = ctx.messages ?? []
-  let ret: AiError = freshnessError(path, "NOT_READ")
-
-  for (const { m, $p, p } of extractToolResults<FileMeta>(messages)) {
-    const id = m.id
-    if (!id || !isFileMeta(p.meta) || ctx.isMasked?.(id, $p)) continue
-    if (opts.full && !p.meta.full) continue
-    if (p.meta.mtime === mtime) return true // Fresh! The file's mtime matches what we saw at read time.
-    ret = freshnessError(path, "STALE")
-  }
-  return ret
-}
-
-/** Build the canonical "you need to read this first" error. Used by
- *  `write` (existing files only) and `edit` (always). The `code` is
- *  stable so the model can branch on it; the message tells the model
- *  what to do next; `data.reason` distinguishes never-read vs
- *  changed-since-read for downstream renderers. */
-export function freshnessError(path: string, reason: "NOT_READ" | "STALE"): AiError {
-  return new AiError({
-    code: "FILE_NOT_FRESH",
-    data: { path, reason },
-    message:
-      reason === "NOT_READ"
-        ? `${path}: read this file before mutating it.`
-        : `${path}: file changed since last read. Re-read before mutating.`,
-  })
-}
-
-/** Format a slice of file content as numbered lines plus, when the
- *  slice doesn't cover the whole file, a `<slice>` MetaPart with
- *  "showing X-Y of Z" info is included, Full reads return a plain
- *  string for the cleanest model surface. */
+/** Return plain text and line-range metadata for both full and sliced reads. */
 function formatTextSlice(
   content: string,
   { offset, limit }: { offset: number; limit: number }
@@ -254,24 +204,23 @@ function formatTextSlice(
   const end = Math.min(lines.length, start + limit)
 
   const out: string[] = []
+  let full = start === 0 && end === lines.length
   for (let i = start; i < end; i++) {
-    const lineNo = (i + 1).toString().padStart(6, " ")
     let line = lines[i]
     if (line.length > MAX_LINE_LENGTH) {
+      full = false
       line = `${line.slice(0, MAX_LINE_LENGTH)}… [line truncated, ${line.length} chars]`
     }
-    out.push(`${lineNo}\t${line}`)
+    out.push(line)
   }
 
   const text = out.join("\n")
-  const full = start === 0 && end === lines.length
-  if (full) return { content: text, full, limit: lines.length, offset: 1 }
 
   // Empty slice (overshot offset): tell the agent the offset they asked
   // for and the real file size, rather than emitting a nonsensical
   // "showing 6-5 of 5"-style range.
   const sliceMsg =
-    start === end
+    start === end && lines.length > 1
       ? `offset ${offset} past end of file (${lines.length} lines)`
       : `showing ${start + 1}-${end} of ${lines.length}`
 

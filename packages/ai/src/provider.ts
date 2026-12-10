@@ -12,6 +12,11 @@ export interface Context {
   messages: Message[]
   /** Tools available for the model to call this turn. */
   tools?: Tool[]
+  /** Stable conversation identifier, including across turns and resumes.
+   *  Sent only when the provider declares a session-header quirk. */
+  sessionId?: string
+  /** Stable identity used by providers to keep prompt-cache routing consistent. */
+  cacheKey?: string
 }
 
 /** Per-call stream knobs. Distinct from `Context` because these typically
@@ -23,7 +28,7 @@ export interface StreamOptions {
   maxTokens?: number
   stopSequences?: string[]
   toolChoice?: ToolChoice
-  reasoning?: ReasoningOptions
+  reasoning?: ReasoningEffort
   responseFormat?: ResponseFormat
   /** Grammar-enforce tool argument schemas where the provider supports
    *  it (OpenAI `strict: true`). Default off: MCP-supplied schemas
@@ -39,10 +44,11 @@ export interface StreamOptions {
    *      the trailing tool definition and on the last content block of
    *      the last message — caching `system + tools` across the session
    *      and the rolling prefix up to the previous turn.
-   *    - OpenAI: prefix caching is automatic; this flag is a no-op.
+   *    - OpenAI: prefix caching is automatic; when enabled, Responses
+   *      requests include the context cache key for stable cache affinity.
    *
-   *  Useful as a debugging kill-switch or when a caller wants strict
-   *  per-token billing. */
+   *  Useful as a debugging kill-switch for provider cache hints. Providers
+   *  with automatic caching may still cache requests when this is false. */
   caching?: boolean
 }
 
@@ -84,31 +90,6 @@ export type ToolChoice = "auto" | "required" | "none" | { name: string }
 
 export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 
-/** Reasoning / thinking configuration.
- *
- *  `effort` is the user-facing knob. Adapters translate to each
- *  provider's native shape (`reasoning_effort` on OpenAI,
- *  `thinking.budget_tokens` on Anthropic, `thinkingConfig` on Google).
- *
- *  Levels, loosely ordered by cost:
- *    - `"off"`      — explicitly disable (no-op on models that always reason).
- *    - `"minimal"`  — lightest setting the provider offers.
- *    - `"low"` / `"medium"` / `"high"` — standard spread.
- *    - `"xhigh"`    — beyond OpenAI's `"high"` ceiling where the provider
- *                     allows it (Anthropic, Google); falls back to `"high"`
- *                     on providers capped there.
- *    - `"max"`      — provider maximum where available (currently Anthropic
- *                     adaptive thinking); falls back to the highest supported
- *                     budget/effort elsewhere.
- *
- *  `budget` overrides the effort-derived budget with an explicit token
- *  count — power-user path for providers that accept a number
- *  (Anthropic `thinking.budget_tokens`, Google `thinkingBudget`). */
-export interface ReasoningOptions {
-  effort?: ReasoningEffort
-  budget?: number
-}
-
 /** Structured-output format.
  *
  *  - `"json"` — any valid JSON.
@@ -133,7 +114,13 @@ export type ResponseFormat =
  */
 export type StreamEvent =
   | { type: "text-delta"; delta: string }
-  | { type: "reasoning-delta"; delta: string; signature?: string }
+  | {
+      type: "reasoning-delta"
+      delta: string
+      signature?: string
+      redacted?: string
+      newPart?: boolean
+    }
   | {
       type: "tool-call-delta"
       /** Stable within one assistant stream; use this to merge partials. */
@@ -276,11 +263,16 @@ export async function collect(
           break
         }
         case "reasoning-delta": {
-          if (openText?.type === "reasoning") {
+          if (openText?.type === "reasoning" && !ev.newPart) {
             openText.text += ev.delta
             if (ev.signature !== undefined) openText.signature = ev.signature
           } else {
-            openText = { signature: ev.signature, text: ev.delta, type: "reasoning" }
+            openText = {
+              signature: ev.signature,
+              text: ev.delta,
+              type: "reasoning",
+              ...(ev.redacted !== undefined ? { redacted: ev.redacted } : {}),
+            }
             parts.push(openText)
           }
           break

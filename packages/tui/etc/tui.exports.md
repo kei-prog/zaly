@@ -1,18 +1,21 @@
-# @zaly/tui (108)
+# @zaly/tui (127)
 
-## Classes (2)
+## Classes (3)
 
 - KeyPatternError
 - Owner
+- TerminalQueries
 
-## Functions (32)
+## Functions (40)
 
 - canonical
 - codeToAnsi
 - createAsync
 - createContext
 - createCtx
+- createIterable
 - createNode
+- createProgressive
 - createRef
 - createRender
 - createRenderer
@@ -30,7 +33,13 @@
 - keyMatches
 - memo
 - onCleanup
+- parseAttrs
+- parseTerminalColor
+- peek
 - provideContext
+- shikiLangs
+- shikiTheme
+- shikiThemes
 - signal
 - toAccessor
 - untrack
@@ -61,7 +70,7 @@
 
 - isNode
 
-## Types (62)
+## Types (72)
 
 - Accessor
 - Action
@@ -76,11 +85,11 @@
 - AnyStyle
 - BaseEvents
 - BrightAnsiColorName
-- BuiltinAction
 - Color
 - ColorLightness
 - Context
 - FlexState
+- GeneratedShikiTheme
 - HexColor
 - InputRouterEvents
 - InspectOpts
@@ -97,6 +106,7 @@
 - NodeAction
 - NodeActionMap
 - NodeVisitor
+- Progressive
 - RGB
 - Reactive
 - Ref
@@ -109,19 +119,28 @@
 - Setter
 - ShikiJob
 - ShikiLanguage
+- ShikiOpts
 - ShikiRequest
 - ShikiResult
+- ShikiSelection
 - ShikiTheme
+- ShikiThemeInput
+- ShikiWorkerMessage
 - ShikiWorkerRequest
-- ShikiWorkerResponse
 - Signal
+- SignalEquals
 - SignalStore
+- SignalStoreOpts
 - SpecialKeyName
 - State
 - Style
 - StyleState
 - SurfaceType
 - SuspenseBoundary
+- TerminalPaletteSnapshot
+- TerminalQuery
+- TerminalQueryOpts
 - Theme
 - ThemeKey
+- ThemeStyle
 - ThemeValue

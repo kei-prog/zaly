@@ -116,6 +116,7 @@ export const defaultSettings: {
     };
     reasoning: "medium";
     ui: {
+        autoCollapseTools: false;
         collapsedTools: string[];
         copyOnSelect: true;
         footer: {
@@ -223,6 +224,7 @@ export type ResolvedConfig = {
     ui: {
         mode: "scrollback" | "fullscreen";
         copyOnSelect: boolean;
+        autoCollapseTools: boolean;
         collapsedTools: string[];
         images: boolean;
         listHeight: number;

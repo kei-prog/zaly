@@ -84,6 +84,8 @@ export type ResolvedConfig = {
     /** Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer. */
     mode: "scrollback" | "fullscreen"
     copyOnSelect: boolean
+    /** Collapse each turn's tool calls into a single summary line once the reply arrives. */
+    autoCollapseTools: boolean
     /** Tools whose result body should be hidden in the UI. */
     collapsedTools: string[]
     /** Render images, if supported by the terminal */

@@ -1,5 +1,5 @@
 import type { SessionNode } from "@zaly/agent/session"
-import type { Message, ToolResultPart } from "@zaly/ai"
+import type { Message, ToolCallPart, ToolResultPart } from "@zaly/ai"
 import type { BubbleProp, BubbleStyle } from "@zaly/plugin"
 import type { Accessor, Node, Setter } from "@zaly/tui"
 import type { Props, WidgetFactory } from "@zaly/tui/widgets/widget"
@@ -14,6 +14,7 @@ import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { bubble } from "./widgets/bubble.ts"
 import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
+import { collapsedToolGroup, shouldAutoCollapseTools } from "./widgets/tool-group.ts"
 import { toolCall, ToolView } from "./widgets/tool.ts"
 import { userMessage } from "./widgets/user.ts"
 
@@ -35,9 +36,55 @@ export function messageWidgets(
   opts: MessageWidgetsOpts = {}
 ): MessageWidgets[] {
   const reasoning = shouldShowReasoning(app)
+  const autoCollapseTools = shouldAutoCollapseTools(app)
   const collapsed = new Set(app.$.ui.collapsedTools)
   const copyHistory = getCopyHistory(app)
   const ret: MessageWidgets[] = []
+  let pendingToolRun:
+    | {
+        id: string
+        items: { cwd?: string; part: ToolCallPart }[]
+        pending?: Accessor<boolean>
+        setPending?: Setter<boolean>
+      }
+    | undefined
+
+  const buildCollapsedGroup = (
+    items: readonly { cwd?: string; part: ToolCallPart }[],
+    pending?: Accessor<boolean>
+  ): (() => Node) => {
+    const history = getToolHistory(app)
+    const reserved = items.map((item) => ({
+      ...item,
+      hint: history?.reserve(),
+    }))
+    return () => {
+      const views = reserved.map(({ cwd, hint, part }) => {
+        const view = new ToolView({
+          call: part,
+          collapsed: collapsed.has(part.name),
+          cwd: cwd ?? process.cwd(),
+          hint,
+          pending,
+          result: results.get(part.id),
+        })
+        if (hint !== undefined) history?.attach(hint, view)
+        return view
+      })
+      return collapsedToolGroup({ pending, views, widgets: app.ctx.widgets })
+    }
+  }
+
+  const flushToolRun = () => {
+    if (!pendingToolRun) return
+    const run = pendingToolRun
+    pendingToolRun = undefined
+    ret.push({
+      id: run.id,
+      setPending: run.setPending,
+      widgets: [buildCollapsedGroup(run.items, run.pending)],
+    })
+  }
   // Pre-index tool results by call id. Single pass — tool messages
   // always follow their assistant in the conversation, but the index
   // decouples us from that ordering assumption.
@@ -55,6 +102,7 @@ export function messageWidgets(
     const kind = m.kind ?? (m.role === "system" ? "system" : undefined)
     const custom = kind ? app.ctx.widgets.get("message", { kind, role: m.role }) : undefined
     if (custom) {
+      flushToolRun()
       const [message, setMessage] = signal(m)
       const props = {
         get message() {
@@ -84,6 +132,7 @@ export function messageWidgets(
         ],
       })
     } else if (m.role === "user") {
+      flushToolRun()
       const [message, setMessage] = signal<Message<"user">>(m)
       const copy = copyHistory?.reserve("user")
       ret.push({
@@ -109,6 +158,59 @@ export function messageWidgets(
         ],
       })
     } else if (m.role === "assistant") {
+      if (autoCollapseTools) {
+        const widgets: (() => Node)[] = []
+        let localTools: { cwd?: string; part: ToolCallPart }[] = []
+        const flushLocalTools = () => {
+          if (localTools.length === 0) return
+          const batch = localTools
+          localTools = []
+          widgets.push(buildCollapsedGroup(batch, pending))
+        }
+        const flushBeforeInlinePart = () => {
+          if (pendingToolRun && pendingToolRun.id === m.id) {
+            const run = pendingToolRun
+            pendingToolRun = undefined
+            widgets.push(buildCollapsedGroup(run.items, pending))
+          } else {
+            flushToolRun()
+          }
+          flushLocalTools()
+        }
+        for (const part of toParts(m.content)) {
+          if (part.type === "text" && part.text !== "") {
+            flushBeforeInlinePart()
+            const copy = copyHistory?.reserve("assistant")
+            widgets.push(() => {
+              const node = assistantMessage({ content: part.text, cwd, pending })
+              if (copy) {
+                copyHistory?.attach(copy, () => part.text)
+                node.id(copy.id)
+              }
+              return node
+            })
+          } else if (part.type === "reasoning" && part.text !== "" && reasoning) {
+            flushBeforeInlinePart()
+            widgets.push(() => reasoningMessage({ content: part.text, cwd, pending }))
+          } else if (part.type === "tool-call") {
+            if (widgets.length === 0) {
+              pendingToolRun ??= { id: m.id, items: [], pending, setPending }
+              pendingToolRun.items.push({ cwd, part })
+            } else {
+              localTools.push({ cwd, part })
+            }
+          }
+        }
+        if (widgets.length > 0) {
+          flushLocalTools()
+          ret.push({
+            id: m.id,
+            setPending,
+            widgets,
+          })
+        }
+        continue
+      }
       const widgets = toParts(m.content)
         .map((part) => {
           if (part.type === "text" && part.text !== "") {
@@ -149,6 +251,7 @@ export function messageWidgets(
         })
     }
   }
+  flushToolRun()
   return ret
 }
 

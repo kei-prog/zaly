@@ -433,6 +433,11 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
       name: "Show Reasoning",
       prop: ["ui", "reasoning"],
     }),
+    toggle({
+      desc: "Collapse each turn's tool calls into a single summary line once the reply arrives",
+      name: "Auto-Collapse Tools",
+      prop: ["ui", "autoCollapseTools"],
+    }),
     option({
       desc: "Visible sections in the session tree",
       name: "Session Tree",

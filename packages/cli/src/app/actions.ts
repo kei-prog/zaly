@@ -8,6 +8,7 @@ import { prettyPath } from "@zaly/shared"
 import { defineAction } from "@zaly/tui"
 import { getCopyHistory } from "./copy-history.ts"
 import { shouldShowReasoning } from "./widgets/reasoning.ts"
+import { shouldAutoCollapseTools } from "./widgets/tool-group.ts"
 
 export type AppAction = keyof ReturnType<typeof appActions>
 
@@ -763,6 +764,50 @@ export function appActions({ app }: { app: App }) {
           enable
             ? `Thinking messages **shown**${suffix}.`
             : `Thinking messages **hidden**${suffix}.`,
+          { level: "info" }
+        )
+      },
+    }),
+    "app.tool-collapse": defineAction({
+      args: {
+        mode: {
+          desc: "toggle, on, or off",
+          positional: true,
+          type: "string",
+        },
+        save: {
+          desc: "Also save as default in user config.json",
+          short: "s",
+          type: "boolean",
+        },
+      },
+      cmd: "tool-collapse",
+      desc: "Auto-collapse each turn's tool calls into one summary line once the reply arrives.",
+      fn: async ({ args }) => {
+        const currentlyOn = shouldAutoCollapseTools(app)
+        const rawMode = args?.mode?.trim().toLowerCase()
+        let enable: boolean
+        if (!rawMode || rawMode === "toggle") {
+          enable = !currentlyOn
+        } else if (rawMode === "on" || rawMode === "enable") {
+          enable = true
+        } else if (rawMode === "off" || rawMode === "disable") {
+          enable = false
+        } else {
+          app.notify(
+            `Unknown tool-collapse option \`${rawMode}\`. Use \`toggle\`, \`on\`, or \`off\`.`,
+            { level: "warn" }
+          )
+          return
+        }
+        app.setAutoCollapseTools(enable)
+        const saveDefault = args?.save === true
+        if (saveDefault) {
+          await app.ctx.config.update({ ui: { autoCollapseTools: enable } }, "user")
+        }
+        const suffix = saveDefault ? " (saved as default)" : " (this session)"
+        app.notify(
+          enable ? `Auto-collapse tools **ON**${suffix}.` : `Auto-collapse tools **OFF**${suffix}.`,
           { level: "info" }
         )
       },

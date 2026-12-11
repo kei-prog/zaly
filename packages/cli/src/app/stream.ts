@@ -2,6 +2,7 @@ import type { SessionNode } from "@zaly/agent/session"
 import type { Message, StreamEvent, ToolCallPart, ToolResult } from "@zaly/ai"
 import type { Setter } from "@zaly/tui"
 import type { App } from "./app.ts"
+import type { ToolGroupController } from "./widgets/tool-group.ts"
 
 import { signal, toAccessor } from "@zaly/tui"
 import { getCopyHistory } from "./copy-history.ts"
@@ -10,6 +11,7 @@ import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { compactionMarker } from "./widgets/compaction.ts"
 import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
+import { createToolGroup, shouldAutoCollapseTools } from "./widgets/tool-group.ts"
 import { toolCall, ToolView } from "./widgets/tool.ts"
 
 type StreamingWidget =
@@ -40,6 +42,7 @@ class AgentStream {
   #pending = new Map<string, ForType<"message">>()
   #tools = new Map<string, StreamingTool>()
   #toolsPending = signal(false)
+  #toolGroup?: ToolGroupController
 
   constructor(public app: App) {
     this.attach()
@@ -50,18 +53,34 @@ class AgentStream {
     this.#active = undefined
   }
 
-  flush(): void {
+  #finishToolGroup(): void {
+    const group = this.#toolGroup
+    if (!group) return
+    if (shouldAutoCollapseTools(this.app)) group.collapse()
+    else group.release()
+    this.#toolGroup = undefined
+  }
+
+  #hasRunningTool(): boolean {
+    for (const entry of this.#tools.values()) {
+      if (entry.view && entry.view.toolResult === undefined) return true
+    }
+    return false
+  }
+
+  flush(opts: { collapseTools?: boolean } = {}): void {
     const hadActive = this.#active !== undefined
     this.#flushActive()
     this.#toolsPending.set(false)
     for (const entry of this.#tools.values()) entry.view?.close()
     this.#tools.clear()
+    if (opts.collapseTools) this.#finishToolGroup()
     if (hadActive) getCopyHistory(this.app)?.touch()
   }
 
   reset(): void {
     this.#ac?.abort()
-    this.flush()
+    this.flush({ collapseTools: true })
     for (const pending of this.#pending.values()) pending.setPending(false)
     this.#pending.clear()
   }
@@ -101,7 +120,7 @@ class AgentStream {
     const cwd = this.#cwd()
     const history = getToolHistory(this.app)
     const hint = history?.reserve()
-    this.app.renderer.stream.append(() => {
+    const makeView = (): ToolView => {
       const view: ToolView = new ToolView({
         call: initial,
         collapsed: toAccessor(
@@ -116,8 +135,22 @@ class AgentStream {
       })
       entry.view = view
       if (hint !== undefined) history?.attach(hint, view)
-      return toolCall(view, this.app.ctx.widgets)
-    })
+      return view
+    }
+    if (shouldAutoCollapseTools(this.app)) {
+      if (this.#toolGroup) {
+        this.#toolGroup.add(makeView())
+        return
+      }
+      this.app.renderer.stream.append(() => {
+        const { controller, node } = createToolGroup(makeView(), this.app.ctx.widgets)
+        this.#toolGroup = controller
+        return node
+      })
+      return
+    }
+    this.#finishToolGroup()
+    this.app.renderer.stream.append(() => toolCall(makeView(), this.app.ctx.widgets))
   }
 
   #findTool(call: ToolCallPart): StreamingTool | undefined {
@@ -173,6 +206,7 @@ class AgentStream {
     }
     let active = this.get(type)
     if (!active) {
+      this.#finishToolGroup()
       const [content, setContent] = signal("")
       const [pending, setPending] = signal(true)
       const copyHistory = type === "text" ? getCopyHistory(this.app) : undefined
@@ -195,10 +229,12 @@ class AgentStream {
   }
 
   onPending(messages: readonly Message[]): void {
-    for (const mf of messageWidgets(messages, this.app, {
+    const entries = messageWidgets(messages, this.app, {
       cwd: this.#cwd(),
       pending: true,
-    })) {
+    })
+    if (entries.length > 0 && !this.#hasRunningTool()) this.#finishToolGroup()
+    for (const mf of entries) {
       if (mf.setPending)
         this.#pending.set(mf.id, {
           setMessage: mf.setMessage,
@@ -224,6 +260,7 @@ class AgentStream {
     const entries = messageWidgets([message], this.app, { cwd: this.#cwd() })
     if (!entries.length) return
     this.#flushActive()
+    this.#finishToolGroup()
     for (const { widgets } of entries)
       for (const create of widgets) this.app.renderer.stream.append(create)
   }
@@ -254,6 +291,7 @@ class AgentStream {
     const entries = sessionNodeWidgets(node, this.app)
     if (!entries.length) return
     this.#flushActive()
+    this.#finishToolGroup()
     const todo = entries.flatMap(({ widgets }) => widgets)
     for (const create of todo) this.app.renderer.stream.append(create)
   }
@@ -267,7 +305,7 @@ class AgentStream {
       acp.on(
         "session-reset",
         () => {
-          this.flush()
+          this.flush({ collapseTools: true })
           for (const pending of this.#pending.values()) pending.setPending(false)
           this.#pending.clear()
           getCopyHistory(this.app)?.clear()
@@ -293,11 +331,11 @@ class AgentStream {
       )
       acp.on("tool-calls", ({ calls }) => this.onToolCalls(calls), opts)
       acp.on("tool-result", ({ call, result }) => this.onToolResult(call, result), opts)
-      acp.on("step-end", () => this.flush(), opts)
+      acp.on("step-end", () => this.flush({ collapseTools: true }), opts)
       acp.on(
         "stop",
         () => {
-          this.flush()
+          this.flush({ collapseTools: true })
           this.onPendingDiscard()
         },
         opts
@@ -325,7 +363,10 @@ class AgentStream {
     )
     agent.session.on(
       "compact",
-      () => this.app.renderer.stream.append(() => compactionMarker()),
+      () => {
+        this.#finishToolGroup()
+        this.app.renderer.stream.append(() => compactionMarker())
+      },
       opts
     )
     agent.on("pending", ({ messages }) => this.onPending(messages), opts)
@@ -344,7 +385,7 @@ class AgentStream {
     agent.on("tool-calls", ({ calls }) => this.onToolCalls(calls), opts)
     agent.on("tool-result", ({ call, result }) => this.onToolResult(call, result), opts)
     agent.on("step-end", () => this.flush(), opts)
-    agent.on("stop", () => this.flush(), opts)
+    agent.on("stop", () => this.flush({ collapseTools: true }), opts)
     return this
   }
 }

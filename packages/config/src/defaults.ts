@@ -12,6 +12,7 @@ export const defaultSettings = {
   },
   reasoning: "medium",
   ui: {
+    autoCollapseTools: false,
     collapsedTools: ["bash", "read", "grep", "find"],
     copyOnSelect: true,
     footer: {

@@ -35,6 +35,7 @@ export class CliContext extends BaseLogger {
   #dispose: (() => Promise<void> | void)[] = []
   #afterCleanup: (() => void)[] = []
   #config?: ConfigManager
+  #startedWithAcp = false
   #startupLogs: LogEntry[] = []
   #agent?: Agent
   #acp?: AcpBackend
@@ -303,15 +304,20 @@ export class CliContext extends BaseLogger {
       ),
       logger: this.logger.child("config"),
       settings: {
-        model: this.flags.model,
-        reasoning: this.flags.reasoning,
         tools: this.flags.tools,
         ui: {
           theme: this.flags.theme,
         },
       },
     })
+    // CLI model flags belong to the backend selected at launch. Keep the
+    // file settings intact for a later /agent local, even after config updates.
+    this.#startedWithAcp = this.isAcp
     return this.#config
+  }
+
+  get localModelFlags(): Pick<Flags, "model" | "reasoning"> {
+    return this.#startedWithAcp ? {} : this.flags
   }
 
   async theme() {
@@ -380,7 +386,7 @@ export class CliContext extends BaseLogger {
 
     m ??=
       this.agent.model?.id ??
-      this.flags.model ??
+      this.localModelFlags.model ??
       this.agent.session.settings.modelId ??
       this.$.model ??
       this.config.state.$.lastModel

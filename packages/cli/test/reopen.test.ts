@@ -8,9 +8,11 @@ import {
   buildReopenFlags,
   consumeClosedSession,
   formatClosedSessionLine,
+  listDetachedRexPids,
   listReopenableSessions,
   recordClosedSession,
   resolveReopenCwd,
+  terminateDetachedRexPids,
 } from "../src/core/closed-sessions.ts"
 
 const cleanups: (() => void)[] = []
@@ -234,5 +236,222 @@ describe("closed-sessions & zaly reopen", () => {
     expect(buildReopenArgs(localEntry)).toEqual(["--local", "--session", "local-123"])
     expect(buildReopenFlags(localEntry)).toEqual({ local: true, session: "local-123" })
     expect(formatClosedSessionLine(acpEntry, 1)).toContain("1. [claude] Fix Auth")
+  })
+
+  test("treats live Zaly processes in Rex's undo-close grace window as reopenable ahead of older exits", () => {
+    const { acpDir, closedPath, restoreDir } = makeTempDirs()
+    const now = 1_900_000_000_000
+
+    // 1. Idle tab closed in Rex seconds ago: PID 5001 is still alive during Rex's ~60s undo grace,
+    //    but its rexBlock is no longer placed in any visible window. Even though updatedAt is 30m old,
+    //    it was closed right now and must outrank older exits.
+    writeFileSync(
+      join(acpDir, "5001.json"),
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/just-closed",
+        model: "gemini-4-neon",
+        pid: 5001,
+        reasoning: "high",
+        rexBlock: "block:closed-undo",
+        sessionId: "sess-rex-undo-grace",
+        title: "Just Closed Tab",
+        updatedAt: Math.floor((now - 30 * 60_000) / 1000),
+      })
+    )
+
+    // 2. Truly visible tab in Rex: PID 5002 is alive AND its rexBlock is placed -> must be excluded.
+    writeFileSync(
+      join(acpDir, "5002.json"),
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/visible",
+        pid: 5002,
+        rexBlock: "block:still-visible",
+        sessionId: "sess-still-visible",
+        title: "Still Open",
+        updatedAt: Math.floor((now - 10_000) / 1000),
+      })
+    )
+
+    // 3. Previous clean exit from 5 minutes ago.
+    recordClosedSession(
+      {
+        agent: "agy",
+        closedAt: now - 5 * 60_000,
+        cwd: "/repo/older",
+        reason: "exit",
+        sessionId: "sess-older-exit",
+        title: "Older Closed Tab",
+      },
+      closedPath
+    )
+
+    const placedRexBlocks = new Set(["block:still-visible"])
+    const opts = {
+      acpDir,
+      closedPath,
+      isPidAlive: (pid: number) => pid === 5001 || pid === 5002,
+      now: () => now,
+      placedRexBlocks,
+      restoreDir,
+    }
+
+    const list = listReopenableSessions(opts)
+    expect(list.map((e) => e.sessionId)).toEqual(["sess-rex-undo-grace", "sess-older-exit"])
+    expect(list[0]).toMatchObject({
+      closedAt: now,
+      reason: "signal",
+      rexBlock: "block:closed-undo",
+      sessionId: "sess-rex-undo-grace",
+    })
+
+    // Fail-closed: if Rex lookup fails (undefined), live PIDs stay treated as active.
+    const fallbackList = listReopenableSessions({
+      acpDir,
+      closedPath,
+      getPlacedRexBlocks: () => undefined,
+      isPidAlive: (pid: number) => pid === 5001 || pid === 5002,
+      now: () => now,
+      restoreDir,
+    })
+    expect(fallbackList.map((e) => e.sessionId)).toEqual(["sess-older-exit"])
+  })
+
+  test("excludes session if another placed Rex pane is actively showing it and breaks ties by recent activity", () => {
+    const { acpDir, closedPath, restoreDir } = makeTempDirs()
+    const now = 1_900_000_000_000
+
+    // Same session has both an old unplaced block and a currently placed block -> active (excluded).
+    writeFileSync(
+      join(acpDir, "6001.json"),
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/dup",
+        pid: 6001,
+        rexBlock: "block:old-unplaced",
+        sessionId: "sess-reopened-elsewhere",
+        updatedAt: Math.floor((now - 120_000) / 1000),
+      })
+    )
+    writeFileSync(
+      join(acpDir, "6002.json"),
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/dup",
+        pid: 6002,
+        rexBlock: "block:new-placed",
+        sessionId: "sess-reopened-elsewhere",
+        updatedAt: Math.floor((now - 5000) / 1000),
+      })
+    )
+
+    // Two unplaced undo-grace blocks -> tie-break prefers the one with newer activity.
+    writeFileSync(
+      join(acpDir, "6003.json"),
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/a",
+        pid: 6003,
+        rexBlock: "block:unplaced-older-activity",
+        sessionId: "sess-a",
+        updatedAt: Math.floor((now - 600_000) / 1000),
+      })
+    )
+    writeFileSync(
+      join(acpDir, "6004.json"),
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/b",
+        pid: 6004,
+        rexBlock: "block:unplaced-newer-activity",
+        sessionId: "sess-b",
+        updatedAt: Math.floor((now - 10_000) / 1000),
+      })
+    )
+
+    const list = listReopenableSessions({
+      acpDir,
+      closedPath,
+      isPidAlive: (pid) => pid >= 6001 && pid <= 6004,
+      now: () => now,
+      placedRexBlocks: new Set(["block:new-placed"]),
+      restoreDir,
+    })
+    expect(list.map((e) => e.sessionId)).toEqual(["sess-b", "sess-a"])
+  })
+
+  test("finds, terminates, and consumes lingering Rex undo-grace processes without touching visible panes", async () => {
+    const { acpDir, closedPath, restoreDir } = makeTempDirs()
+    const detachedAcpFile = join(acpDir, "7001.json")
+    const detachedRestoreFile = join(restoreDir, "block_unplaced.json")
+    const visibleAcpFile = join(acpDir, "7002.json")
+
+    writeFileSync(
+      detachedAcpFile,
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/a",
+        pid: 7001,
+        rexBlock: "block:unplaced",
+        sessionId: "sess-target",
+        updatedAt: 1_800_000_000,
+      })
+    )
+    writeFileSync(
+      detachedRestoreFile,
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/a",
+        pid: 7001,
+        rexBlock: "block:unplaced",
+        sessionId: "sess-target",
+        updatedAt: 1_800_000_000,
+      })
+    )
+    writeFileSync(
+      visibleAcpFile,
+      JSON.stringify({
+        agent: "agy",
+        cwd: "/repo/b",
+        pid: 7002,
+        rexBlock: "block:visible",
+        sessionId: "sess-other",
+        updatedAt: 1_800_000_000,
+      })
+    )
+
+    const alive = new Set([7001, 7002])
+    const opts = {
+      acpDir,
+      closedPath,
+      isPidAlive: (pid: number) => alive.has(pid),
+      placedRexBlocks: new Set(["block:visible"]),
+      restoreDir,
+    }
+
+    expect(listDetachedRexPids("sess-target", opts)).toEqual([7001])
+    expect(listDetachedRexPids("sess-other", opts)).toEqual([])
+
+    const signaled: { pid: number; signal: NodeJS.Signals }[] = []
+    await terminateDetachedRexPids([7001, 7001, 1, process.pid], {
+      isPidAlive: (pid) => alive.has(pid),
+      pollMs: 1,
+      sendSignal: (pid, signal) => {
+        signaled.push({ pid, signal })
+        alive.delete(pid)
+      },
+      sleep: async () => {},
+      timeoutMs: 100,
+    })
+    expect(signaled).toEqual([{ pid: 7001, signal: "SIGTERM" }])
+
+    // Even if a lingering snapshot file remains, consumeClosedSession prunes unplaced snapshots
+    // while preserving visible panes.
+    alive.add(7001)
+    consumeClosedSession("sess-target", opts)
+    expect(existsSync(detachedAcpFile)).toBe(false)
+    expect(existsSync(detachedRestoreFile)).toBe(false)
+    expect(existsSync(visibleAcpFile)).toBe(true)
   })
 })

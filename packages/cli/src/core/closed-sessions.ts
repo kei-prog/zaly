@@ -5,6 +5,7 @@ import type { CliContext } from "./ctx.ts"
 
 import { prettyPath } from "@zaly/shared"
 import { zalyPaths } from "@zaly/shared/paths"
+import { execFileSync } from "node:child_process"
 import {
   existsSync,
   mkdirSync,
@@ -43,8 +44,28 @@ export type ClosedSessionEntry = {
 export type ClosedSessionStoreOptions = {
   acpDir?: string
   closedPath?: string
+  /**
+   * Custom resolver for the set of Rex block IDs currently placed in a visible
+   * window across all sessions. Called lazily only when at least one live state
+   * file carries a `rexBlock`.
+   */
+  getPlacedRexBlocks?: () => ReadonlySet<string> | undefined
   isPidAlive?: (pid: number) => boolean
+  now?: () => number
+  /**
+   * Pre-resolved set of placed Rex block IDs (or `null` to skip Rex lookup).
+   */
+  placedRexBlocks?: ReadonlySet<string> | null
   restoreDir?: string
+}
+
+export type TerminateDetachedOptions = {
+  isPidAlive?: (pid: number) => boolean
+  pollMs?: number
+  selfPid?: number
+  sendSignal?: (pid: number, signal: NodeJS.Signals) => void
+  sleep?: (ms: number) => Promise<void>
+  timeoutMs?: number
 }
 
 const MAX_CLOSED_ENTRIES = 50
@@ -67,6 +88,102 @@ export function isPidAliveDefault(pid: number): boolean {
     // EPERM means the process exists under another user.
     return (error as NodeJS.ErrnoException).code === "EPERM"
   }
+}
+
+/**
+ * Query the local Rex server for all block IDs currently placed in a visible
+ * window across every session.
+ *
+ * When a user closes a Rex pane or window, Rex holds the underlying block and
+ * its Zaly process alive out of every window for ~60s so `client.undo_close`
+ * can bring it back. Any live Zaly process whose `rexBlock` is NOT in this set
+ * has already been closed by the user and should be reopenable immediately.
+ *
+ * Returns `undefined` when Rex is unavailable or any query fails so callers
+ * fail closed to pure PID liveness without misclassifying active panes.
+ */
+export function queryPlacedRexBlocks(): Set<string> | undefined {
+  try {
+    const sessionsRaw = execFileSync(
+      "rex",
+      ["api", "call", "session.list", "--autostart=false", "--timeout", "1s"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1500 }
+    )
+    const sessionsParsed: unknown = JSON.parse(sessionsRaw)
+    if (!sessionsParsed || typeof sessionsParsed !== "object") return undefined
+    const sessions = (sessionsParsed as { sessions?: unknown }).sessions
+    if (!Array.isArray(sessions)) return undefined
+
+    const placed = new Set<string>()
+    for (const item of sessions) {
+      const sid =
+        item && typeof item === "object"
+          ? normalizeOptionalString((item as { session_id?: unknown }).session_id)
+          : undefined
+      if (!sid) continue
+      const blocksRaw = execFileSync(
+        "rex",
+        [
+          "api",
+          "call",
+          "session.list_blocks",
+          "--autostart=false",
+          "--timeout",
+          "1s",
+          JSON.stringify({ session_id: sid }),
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1500 }
+      )
+      const blocksParsed: unknown = JSON.parse(blocksRaw)
+      if (!blocksParsed || typeof blocksParsed !== "object") return undefined
+      const blocks = (blocksParsed as { blocks?: unknown }).blocks
+      if (blocks === null) continue
+      if (!Array.isArray(blocks)) return undefined
+      for (const block of blocks) {
+        if (!block || typeof block !== "object") continue
+        const rec = block as { block_id?: unknown; placement?: unknown }
+        if (rec.placement !== "placed") continue
+        const bid = normalizeOptionalString(rec.block_id)
+        if (bid) placed.add(bid)
+      }
+    }
+    return placed
+  } catch {
+    return undefined
+  }
+}
+
+function createPlacedRexBlocksResolver(
+  opts: ClosedSessionStoreOptions
+): () => ReadonlySet<string> | undefined {
+  let resolved = false
+  let cached: ReadonlySet<string> | undefined
+  return () => {
+    if (resolved) return cached
+    resolved = true
+    if (opts.placedRexBlocks === null) {
+      cached = undefined
+    } else if (opts.placedRexBlocks !== undefined) {
+      cached = opts.placedRexBlocks
+    } else {
+      cached = (opts.getPlacedRexBlocks ?? queryPlacedRexBlocks)()
+    }
+    return cached
+  }
+}
+
+function classifyLiveBlock(
+  pid: number,
+  rexBlock: string | undefined,
+  isAlive: (pid: number) => boolean,
+  getPlaced: () => ReadonlySet<string> | undefined
+): { alive: boolean; unplacedRex: boolean } {
+  if (!isAlive(pid)) return { alive: false, unplacedRex: false }
+  if (!rexBlock) return { alive: true, unplacedRex: false }
+  const placed = getPlaced()
+  if (!placed) return { alive: true, unplacedRex: false }
+  if (placed.has(rexBlock)) return { alive: true, unplacedRex: false }
+  return { alive: true, unplacedRex: true }
 }
 
 function normalizeEpochMs(value: unknown, fallback = 0): number {
@@ -281,7 +398,7 @@ function scanStateDirectory(
 /**
  * List recently closed or orphaned (killed/crashed/Rex-tab-deleted) Zaly
  * sessions newest-first, automatically excluding any session that is currently
- * open in another live Zaly process.
+ * open and visible in another live Zaly process.
  */
 export function listReopenableSessions(
   opts: ClosedSessionStoreOptions = {}
@@ -290,20 +407,40 @@ export function listReopenableSessions(
   const acpDir = opts.acpDir ?? defaultAcpStateDir()
   const restoreDir = opts.restoreDir ?? defaultRexRestoreDir()
   const isAlive = opts.isPidAlive ?? isPidAliveDefault
+  const now = opts.now?.() ?? Date.now()
+  const getPlaced = createPlacedRexBlocksResolver(opts)
 
   const activeSessionIds = new Set<string>()
-  const bySession = new Map<string, ClosedSessionEntry>()
+  const bySession = new Map<string, { activityAt: number; entry: ClosedSessionEntry }>()
 
-  const upsert = (candidate: ClosedSessionEntry) => {
+  const upsert = (candidate: ClosedSessionEntry, activityAt = candidate.closedAt) => {
     const prev = bySession.get(candidate.sessionId)
-    bySession.set(candidate.sessionId, prev ? mergeSessionEntry(prev, candidate) : candidate)
+    if (!prev) {
+      bySession.set(candidate.sessionId, { activityAt, entry: candidate })
+      return
+    }
+    bySession.set(candidate.sessionId, {
+      activityAt: Math.max(prev.activityAt, activityAt),
+      entry: mergeSessionEntry(prev.entry, candidate),
+    })
   }
 
   for (const { filePath, parsed } of scanStateDirectory(acpDir)) {
     const item = stateFileToEntry(filePath, parsed, "orphaned")
     if (!item) continue
-    if (isAlive(item.pid)) {
+    const state = classifyLiveBlock(item.pid, item.entry.rexBlock, isAlive, getPlaced)
+    if (state.alive && !state.unplacedRex) {
       activeSessionIds.add(item.entry.sessionId)
+    } else if (state.unplacedRex) {
+      const activityAt = item.entry.closedAt
+      upsert(
+        {
+          ...item.entry,
+          closedAt: Math.max(item.entry.closedAt, now),
+          reason: "signal",
+        },
+        activityAt
+      )
     } else {
       upsert(item.entry)
     }
@@ -312,8 +449,19 @@ export function listReopenableSessions(
   for (const { filePath, parsed } of scanStateDirectory(restoreDir)) {
     const item = stateFileToEntry(filePath, parsed, "signal")
     if (!item) continue
-    if (isAlive(item.pid)) {
+    const state = classifyLiveBlock(item.pid, item.entry.rexBlock, isAlive, getPlaced)
+    if (state.alive && !state.unplacedRex) {
       activeSessionIds.add(item.entry.sessionId)
+    } else if (state.unplacedRex) {
+      const activityAt = item.entry.closedAt
+      upsert(
+        {
+          ...item.entry,
+          closedAt: Math.max(item.entry.closedAt, now),
+          reason: "signal",
+        },
+        activityAt
+      )
     } else {
       upsert(item.entry)
     }
@@ -323,19 +471,89 @@ export function listReopenableSessions(
     upsert(entry)
   }
 
-  const list: ClosedSessionEntry[] = []
-  for (const [sessionId, entry] of bySession) {
+  const list: { activityAt: number; entry: ClosedSessionEntry }[] = []
+  for (const [sessionId, item] of bySession) {
     if (activeSessionIds.has(sessionId)) continue
-    list.push(entry)
+    list.push(item)
   }
 
-  return list.toSorted((a, b) => b.closedAt - a.closedAt)
+  return list
+    .toSorted((a, b) => b.entry.closedAt - a.entry.closedAt || b.activityAt - a.activityAt)
+    .map((item) => item.entry)
 }
 
 /**
- * Remove a session from the closed journal and prune any dead state/restore
- * snapshots referencing it so repeated reopen triggers pop the next closed
- * tab in stack order without duplicates.
+ * Find live Zaly PIDs for `sessionId` whose Rex block is no longer placed in
+ * any window (i.e. held in Rex's ~60s undo-close grace window).
+ */
+export function listDetachedRexPids(
+  sessionId: string,
+  opts: ClosedSessionStoreOptions = {}
+): number[] {
+  const target = sessionId.trim()
+  if (!target) return []
+  const acpDir = opts.acpDir ?? defaultAcpStateDir()
+  const restoreDir = opts.restoreDir ?? defaultRexRestoreDir()
+  const isAlive = opts.isPidAlive ?? isPidAliveDefault
+  const getPlaced = createPlacedRexBlocksResolver(opts)
+
+  const pids = new Set<number>()
+  for (const dir of [acpDir, restoreDir]) {
+    for (const { parsed } of scanStateDirectory(dir)) {
+      const sid = normalizeOptionalString(parsed.sessionId)
+      const pid = typeof parsed.pid === "number" ? parsed.pid : 0
+      const rexBlock = normalizeOptionalString(parsed.rexBlock)
+      if (sid !== target || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue
+      const state = classifyLiveBlock(pid, rexBlock, isAlive, getPlaced)
+      if (state.alive && state.unplacedRex) {
+        pids.add(pid)
+      }
+    }
+  }
+  return [...pids]
+}
+
+/**
+ * Gracefully terminate live Zaly processes still lingering in Rex's undo-close
+ * grace window before reopening the same session in a new pane, avoiding
+ * duplicate ACP backends and letting them flush exit cleanup first.
+ */
+export async function terminateDetachedRexPids(
+  pids: readonly number[],
+  opts: TerminateDetachedOptions = {}
+): Promise<void> {
+  const selfPid = opts.selfPid ?? process.pid
+  const isAlive = opts.isPidAlive ?? isPidAliveDefault
+  const sendSignal =
+    opts.sendSignal ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal))
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  const pollMs = opts.pollMs ?? 25
+  const timeoutMs = opts.timeoutMs ?? 800
+
+  const targets = [...new Set(pids)].filter(
+    (pid) => Number.isInteger(pid) && pid > 1 && pid !== selfPid && isAlive(pid)
+  )
+  if (targets.length === 0) return
+
+  for (const pid of targets) {
+    try {
+      sendSignal(pid, "SIGTERM")
+    } catch {}
+  }
+
+  const deadline = Date.now() + timeoutMs
+  const waitUntilDead = async (): Promise<void> => {
+    if (Date.now() >= deadline || targets.every((pid) => !isAlive(pid))) return
+    await sleep(pollMs)
+    await waitUntilDead()
+  }
+  await waitUntilDead()
+}
+
+/**
+ * Remove a session from the closed journal and prune any dead or closed-Rex
+ * state/restore snapshots referencing it so repeated reopen triggers pop the
+ * next closed tab in stack order without duplicates.
  */
 export function consumeClosedSession(
   sessionId: string,
@@ -347,6 +565,7 @@ export function consumeClosedSession(
   const acpDir = opts.acpDir ?? defaultAcpStateDir()
   const restoreDir = opts.restoreDir ?? defaultRexRestoreDir()
   const isAlive = opts.isPidAlive ?? isPidAliveDefault
+  const getPlaced = createPlacedRexBlocksResolver(opts)
 
   try {
     if (existsSync(closedPath)) {
@@ -359,7 +578,10 @@ export function consumeClosedSession(
     for (const { filePath, parsed } of scanStateDirectory(dir)) {
       const sid = normalizeOptionalString(parsed.sessionId)
       const pid = typeof parsed.pid === "number" ? parsed.pid : 0
-      if (sid === target && !isAlive(pid)) {
+      const rexBlock = normalizeOptionalString(parsed.rexBlock)
+      if (sid !== target) continue
+      const state = classifyLiveBlock(pid, rexBlock, isAlive, getPlaced)
+      if (!state.alive || state.unplacedRex) {
         try {
           rmSync(filePath, { force: true })
         } catch {}

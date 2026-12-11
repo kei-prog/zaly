@@ -11,8 +11,11 @@ import {
   buildReopenFlags,
   consumeClosedSession,
   formatClosedSessionLine,
+  listDetachedRexPids,
   listReopenableSessions,
+  queryPlacedRexBlocks,
   resolveReopenCwd,
+  terminateDetachedRexPids,
 } from "../core/closed-sessions.ts"
 import { CliContext } from "../core/ctx.ts"
 import { createTimings } from "../core/timings.ts"
@@ -109,7 +112,19 @@ function serializePayload(entry: ClosedSessionEntry) {
 }
 
 async function runReopen(args: ReopenArgs): Promise<void> {
-  const entries = listReopenableSessions()
+  let rexQueried = false
+  let placedRexBlocks: ReadonlySet<string> | undefined
+  const storeOpts = {
+    getPlacedRexBlocks: () => {
+      if (!rexQueried) {
+        rexQueried = true
+        placedRexBlocks = queryPlacedRexBlocks()
+      }
+      return placedRexBlocks
+    },
+  }
+
+  const entries = listReopenableSessions(storeOpts)
   if (entries.length === 0) {
     if (args.json) {
       process.stdout.write(args.list ? "[]\n" : "null\n")
@@ -144,18 +159,22 @@ async function runReopen(args: ReopenArgs): Promise<void> {
   }
 
   if (args.json) {
-    if (args.consume) consumeClosedSession(selected.sessionId)
+    if (args.consume) consumeClosedSession(selected.sessionId, storeOpts)
     process.stdout.write(`${JSON.stringify(serializePayload(selected), undefined, 2)}\n`)
     return
   }
 
   if (args.dryRun) {
-    if (args.consume) consumeClosedSession(selected.sessionId)
+    if (args.consume) consumeClosedSession(selected.sessionId, storeOpts)
     process.stdout.write(`${buildReopenCommand(selected, process.cwd())}\n`)
     return
   }
 
-  consumeClosedSession(selected.sessionId)
+  const detachedPids = listDetachedRexPids(selected.sessionId, storeOpts)
+  if (detachedPids.length > 0) {
+    await terminateDetachedRexPids(detachedPids)
+  }
+  consumeClosedSession(selected.sessionId, storeOpts)
   const targetCwd = resolveReopenCwd(selected.cwd)
   process.chdir(targetCwd)
 

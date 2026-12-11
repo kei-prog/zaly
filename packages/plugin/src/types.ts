@@ -1,18 +1,20 @@
 import type { AgentStatus, TaskInfo, TokenUsage } from "@zaly/agent"
 import type { SessionNode } from "@zaly/agent/session"
-import type { Message, Model, ReasoningEffort, ToolCallPart, ToolResult } from "@zaly/ai"
+import type {
+  Message,
+  MetaOf,
+  Model,
+  ParamsOf,
+  ReasoningEffort,
+  ResultOf,
+  Role,
+  Tool,
+  ToolResult,
+} from "@zaly/ai"
 import type { AnyStyle } from "@zaly/tui"
 import type { Props, WidgetFactory } from "@zaly/tui/widgets/widget"
 
-type BaseWidget<T extends string, P extends Props> = {
-  kind: string
-  type: T
-  desc?: string
-} & WidgetFactory<P>
-
-export type StreamWidget<T extends string = string, P extends Props = any> = BaseWidget<T, P> & {
-  bubble?: BubbleStyle | ((props: P) => BubbleStyle | undefined)
-}
+export type BubbleProp<P extends Props> = BubbleStyle | ((props: P) => BubbleStyle | undefined)
 
 export type BubbleStyle =
   | "assistant"
@@ -28,19 +30,59 @@ export type BubbleStyle =
       highlight?: boolean
     }
 
-export type CustomWidgets =
-  | StreamWidget<"message", { readonly message: Message }>
-  | StreamWidget<"session:custom", { readonly node: SessionNode<"custom"> }>
-  | StreamWidget<"session:state", { readonly node: SessionNode<"state"> }>
-  | BaseWidget<"tool", { toolCallPart: ToolCallPart; toolResult: ToolResult }>
-  | BaseWidget<"footer", FooterProps>
+export type StreamWidget<P extends Props = {}> = WidgetFactory<P> & {
+  bubble?: BubbleStyle | false
+}
 
-export type CustomWidgetType = CustomWidgets["type"]
-
-export type CustomWidget<T extends CustomWidgetType = CustomWidgetType> = Extract<
-  CustomWidgets,
-  { type: T }
+export type ToolResultSnapshot<T extends Tool = Tool> = Readonly<
+  Omit<ToolResult, "meta" | "result"> & {
+    meta?: MetaOf<T>
+    result?: ResultOf<T>["result"]
+  }
 >
+
+export type ToolProps<T extends Tool = Tool> = {
+  readonly name: T["name"]
+  readonly cwd: string
+  readonly desc: string
+  readonly pending: boolean
+  readonly result?: ToolResultSnapshot<T>
+  readonly params: Readonly<Partial<ParamsOf<T>>>
+}
+export type ToolWidget<T extends Tool = Tool> = {
+  type: "tool"
+  kind: T["name"] | RegExp | ((props: { kind: T["name"] }) => boolean)
+  priority?: number
+  desc?: string
+  call?: WidgetFactory<ToolProps<T>>
+  result?: WidgetFactory<ToolProps<T>>
+}
+
+export type SessionNodeProps<
+  T extends "state" | "custom",
+  Data extends object = Record<string, unknown>,
+> = {
+  readonly node: Omit<SessionNode<T>, "data"> & { readonly data: Readonly<Partial<Data>> }
+}
+export type SessionNodeWidget<
+  T extends "state" | "custom",
+  Data extends object = Record<string, unknown>,
+> = {
+  type: `session:${T}`
+  kind: string | RegExp | ((props: SessionNodeProps<T>) => boolean)
+  priority?: number
+  desc?: string
+  bubble?: BubbleProp<SessionNodeProps<T, Data>>
+} & WidgetFactory<SessionNodeProps<T, Data>>
+
+export type MessageProps<T extends Role = Role> = { readonly message: Message<T> }
+export type MessageWidget<T extends Role = Role> = {
+  type: "message"
+  kind: string | RegExp | ((props: { role: T; kind: string }) => boolean)
+  priority?: number
+  desc?: string
+  bubble?: BubbleProp<MessageProps<T>>
+} & WidgetFactory<MessageProps<T>>
 
 export type FooterProps = {
   /** Active external ACP mode (e.g. default, accept-edits, auto, plan). */
@@ -68,3 +110,42 @@ export type FooterProps = {
   /** The current scroll position of the render stream */
   scroll: { offset: number; total: number; below: number }
 }
+export type FooterWidget = {
+  type: "footer"
+  kind: string
+  priority?: number
+  desc?: string
+} & WidgetFactory<FooterProps>
+
+export type UiSlot = "ui:above" | "ui:below" | "footer:above" | "footer:below"
+export type UiWidget = {
+  type: "ui"
+  kind: UiSlot
+  priority?: number
+  desc?: string
+} & WidgetFactory
+
+export type CustomWidgets =
+  | MessageWidget
+  | SessionNodeWidget<"custom">
+  | SessionNodeWidget<"state">
+  | ToolWidget
+  | FooterWidget
+  | UiWidget
+
+export type CustomWidgetType = CustomWidgets["type"]
+
+export type CustomWidget<T extends CustomWidgetType = CustomWidgetType> = Extract<
+  CustomWidgets,
+  { type: T }
+>
+
+type KindFilterProps<K> = K extends (props: infer P) => boolean ? P : never
+
+export type WidgetKindProps<T extends CustomWidgetType> = T extends CustomWidgetType
+  ? KindFilterProps<CustomWidget<T>["kind"]> extends infer P
+    ? [P] extends [never]
+      ? { kind: string }
+      : { kind: string } & P
+    : never
+  : never

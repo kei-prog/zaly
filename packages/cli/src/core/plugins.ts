@@ -64,10 +64,17 @@ export class PluginManager {
       get agent() {
         return ctx.$agent
       },
+      append: async (w) => {
+        const { widget } = await import("@zaly/tui/widgets/widget")
+        const { bubble } = await import("../app/widgets/bubble.ts")
+        ctx.renderer?.stream.append(() => {
+          const node = widget(w)({})
+          return w.bubble === false ? node : bubble({ style: w.bubble }, node)
+        })
+      },
       config: ctx.config,
-      confirm: ctx.confirm,
+      dialog: ctx.$dialog,
       events: this.#events,
-      input: ctx.input,
       log: ctx,
       logger: ctx.logger.child("plugin"),
       model: await ctx.models(),

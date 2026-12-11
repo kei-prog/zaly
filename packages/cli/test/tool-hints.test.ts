@@ -2,6 +2,7 @@ import type { ToolCallPart } from "@zaly/ai"
 import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { App } from "../src/app/app.ts"
 
+import { WidgetCollection } from "@zaly/plugin/widgets"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx, createRenderer } from "@zaly/tui"
 import { EventEmitter } from "node:events"
@@ -284,8 +285,9 @@ describe("real Renderer E2E for tool hints", () => {
       const e1 = addTool(history, 1, "echo alpha", "ALPHA_FULL_OUTPUT")
       const e2 = addTool(history, 2, "echo beta", "BETA_FULL_OUTPUT")
 
-      renderer.stream.append(() => toolCall(e1.view))
-      renderer.stream.append(() => toolCall(e2.view))
+      const widgets = new WidgetCollection()
+      renderer.stream.append(() => toolCall(e1.view, widgets))
+      renderer.stream.append(() => toolCall(e2.view, widgets))
       await renderer.render()
 
       const app = {
@@ -352,8 +354,9 @@ describe("real Renderer E2E for tool hints", () => {
       const history = new ToolHistory()
       const e1 = addTool(history, 1, "echo alpha", "ALPHA")
       const e2 = addTool(history, 2, "echo beta", "BETA")
-      renderer.stream.append(() => toolCall(e1.view))
-      renderer.stream.append(() => toolCall(e2.view))
+      const widgets = new WidgetCollection()
+      renderer.stream.append(() => toolCall(e1.view, widgets))
+      renderer.stream.append(() => toolCall(e2.view, widgets))
       await renderer.render()
 
       const focusComposer = vi.fn()

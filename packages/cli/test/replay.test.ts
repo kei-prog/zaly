@@ -157,6 +157,7 @@ test.each([18, 19, 20])("replay preserves edit results with %i later messages", 
     ctx: { widgets: new WidgetCollection() },
     config: { paths: { cwd: process.cwd() } },
     renderer: {
+      running: true,
       render: async () => {},
       stream: {
         append: (create: () => Node) => {
@@ -183,6 +184,58 @@ test.each([18, 19, 20])("replay preserves edit results with %i later messages", 
   expect(output).toContain("before edit")
   expect(output).toContain("after edit")
   expect(nodes.every((node) => !node.state.sticky)).toBe(true)
+})
+
+test("replay renders user-only Bash commands and output outside model context", async () => {
+  const session = await Session.load()
+  const nodes: Node[] = []
+  const app = {
+    $: { ui: { reasoning: false, collapsedTools: [] } },
+    ctx: { widgets: new WidgetCollection() },
+    config: { paths: { cwd: process.cwd() } },
+    renderer: {
+      running: true,
+      render: async () => {},
+      stream: {
+        append: (create: () => Node) => nodes.push(create()),
+        waitIdle: async () => {},
+      },
+    },
+  } as unknown as App
+
+  try {
+    const messages: Message[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: "local-bash",
+            name: "bash",
+            params: { command: "printf local" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", id: "local-bash", name: "bash", content: "local output" }],
+      },
+    ]
+    await session.addCustom({ kind: "composer:messages", data: { cwd: process.cwd(), messages } })
+    expect(session.messages).toEqual([])
+
+    await replay(session, app)
+
+    const ctx = await createCtx({ width: 100 })
+    const rows = await Promise.all(nodes.map((node) => node.render(ctx)))
+    const output = stripAnsi(rows.flat().join("\n"))
+    expect(output).toContain("printf local")
+    expect(output).toContain("local output")
+    expect(session.messages).toEqual([])
+  } finally {
+    for (const node of nodes) node.unmount()
+    await session.close()
+  }
 })
 
 test("completed tail tools stay sticky and expanded until replay releases them", async () => {
@@ -219,6 +272,7 @@ test("completed tail tools stay sticky and expanded until replay releases them",
     ctx: { widgets: new WidgetCollection() },
     config: { paths: { cwd: process.cwd() } },
     renderer: {
+      running: true,
       render: async () => {
         for (const node of nodes) {
           const rows = await node.render(ctx)
@@ -270,6 +324,7 @@ test("replay renders retained state records, not state carried by a compaction c
       ctx: { widgets },
       config: { paths: { cwd: process.cwd() } },
       renderer: {
+        running: true,
         render: async () => {
           await Promise.all(nodes.map((node) => node.render(ctx)))
         },
@@ -311,6 +366,7 @@ test.each([false, true])(
       ctx: { widgets: new WidgetCollection() },
       config: { paths: { cwd: resolve("unrelated-project") } },
       renderer: {
+        running: true,
         render: async () => {},
         stream: {
           append: (create: () => Node) => {

@@ -111,12 +111,12 @@ class AgentStream {
         ),
         cwd,
         hint,
-        pending: toAccessor(() => this.#toolsPending.get() && view.response === undefined),
+        pending: toAccessor(() => this.#toolsPending.get() && view.toolResult === undefined),
         tasks: this.app.acp ? undefined : this.app.agent.tasks,
       })
       entry.view = view
       if (hint !== undefined) history?.attach(hint, view)
-      return toolCall(view)
+      return toolCall(view, this.app.ctx.widgets)
     })
   }
 
@@ -214,8 +214,9 @@ class AgentStream {
       this.#pending.delete(message.id)
       return
     }
+    const kind = message.kind ?? (message.role === "system" ? "system" : undefined)
     // Ordinary assistant/tool messages already have live previews.
-    if (!message.kind || !this.app.ctx.widgets.get("message", message.kind)) return
+    if (!kind || !this.app.ctx.widgets.get("message", { kind, role: message.role })) return
     const entries = messageWidgets([message], this.app, { cwd: this.#cwd() })
     if (!entries.length) return
     this.#flushActive()
@@ -246,10 +247,11 @@ class AgentStream {
   }
 
   onSessionNode(node: SessionNode<"custom" | "state">): void {
-    const entry = sessionNodeWidgets(node, this.app)
-    if (!entry) return
+    const entries = sessionNodeWidgets(node, this.app)
+    if (!entries.length) return
     this.#flushActive()
-    for (const create of entry.widgets) this.app.renderer.stream.append(create)
+    const todo = entries.flatMap(({ widgets }) => widgets)
+    for (const create of todo) this.app.renderer.stream.append(create)
   }
 
   attach(): this {

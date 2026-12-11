@@ -8,8 +8,10 @@ import { Session } from "@zaly/agent/session"
 import { defineTool, justText, runTool } from "@zaly/ai"
 import { Emitter } from "@zaly/shared"
 import { effect, signal } from "@zaly/tui"
+import { Dialog } from "@zaly/tui/services/dialog"
 import { defaultTheme, themeRegistry } from "@zaly/tui/themes"
 import { input } from "@zaly/tui/widgets/input"
+import { text } from "@zaly/tui/widgets/text"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -19,6 +21,7 @@ import { afterEach, describe, expect, test, vi } from "vitest"
 import { Tasks } from "../../agent/src/tasks.ts"
 import { taskPollTool } from "../../agent/src/tools/tasks.ts"
 import { mockModel } from "../../agent/test/helpers.ts"
+import { makeHarness } from "../../tui/test/terminal/harness.ts"
 import { getPluginLoader } from "../src/host/loader.ts"
 import { loadPlugin } from "../src/host/plugin.ts"
 import { WidgetCollection } from "../src/widgets.ts"
@@ -127,6 +130,7 @@ function host(): FakeHost {
         cleanup.push(off)
         return off
       }),
+      input: new Emitter(),
       theme: { name: "default" },
     } as never,
     themes: {
@@ -326,7 +330,7 @@ describe("loadPlugin", () => {
       export default function plugin(api) {
         api.agent.notify('loaded', { ok: true })
         api.ui.bind({ key: 'x', action: 'test' })
-        api.ui.registerActions({ name: 'act', perform() {} })
+        api.ui.registerAction({ id: 'act', fn() {} })
         api.ui.notify('hello')
       }
     `)
@@ -358,12 +362,32 @@ describe("loadPlugin", () => {
     expect(() => result.plugin.api).toThrow("is not loaded")
   })
 
+  test("registerAction infers handler arguments and unregisters on unload", async () => {
+    const h = host()
+    const result = await loadPlugin(moduleFile("export default function plugin() {}"), h)
+    if (!result.ok) throw result.error
+    try {
+      result.plugin.api.ui.registerAction({
+        id: "spy",
+        args: { off: { type: "boolean" } },
+        fn: ({ args }) => {
+          const off: boolean | undefined = args?.off
+          return off
+        },
+      })
+      expect(h.$cleanup).toHaveLength(1)
+    } finally {
+      await result.plugin.dispose()
+    }
+    expect(h.$cleanup[0]).toHaveBeenCalledOnce()
+  })
+
   test("action registration and key bindings return no-op disposers without a renderer", async () => {
     const result = await loadPlugin(
       moduleFile(`
         export default function plugin(api) {
           api.onDispose(api.ui.bind({ key: 'x', action: 'test' }))
-          api.onDispose(api.ui.registerActions({ name: 'test', perform() {} }))
+          api.onDispose(api.ui.registerAction({ id: 'test', fn() {} }))
         }
       `),
       { ...host(), renderer: undefined }
@@ -471,22 +495,24 @@ describe("PluginApi", () => {
         export default async function (api) {
           api.events.on("session:ready", (event) => api.ui.notify(event.trigger + ':' + String(event.action)))
           await api.ui.confirm("continue activation?")
-          api.events.on("session:ready", () => api.ui.notify(String(api.agent.loaded)))
+          api.events.on("session:ready", () => api.ui.notify(String(api.session.ready)))
           if (${mode === "failed"}) throw new Error("activation failed")
         }
       `)
+      const dialog = new Dialog(h.renderer.overlay)
       const pluginHost: PluginHost = {
         ...h,
         agent: mode === "existing" ? agent : undefined,
-        confirm: async () => {
-          if (!pluginHost.agent) {
-            pluginHost.agent = agent
-            await pluginHost.events.emit("agent", { agent })
-          }
-          expect(h.$notify).not.toHaveBeenCalled()
-          return true
-        },
+        dialog,
       }
+      vi.spyOn(dialog, "confirm").mockImplementation(async () => {
+        if (!pluginHost.agent) {
+          pluginHost.agent = agent
+          await pluginHost.events.emit("agent", { agent })
+        }
+        expect(h.$notify).not.toHaveBeenCalled()
+        return true
+      })
       const result = await loadPlugin(path, pluginHost)
       try {
         expect(result.ok).toBe(mode !== "failed")
@@ -517,7 +543,7 @@ describe("PluginApi", () => {
       const started = vi.fn()
       const node = vi.fn()
       try {
-        expect(api.agent.loaded).toBe(false)
+        expect(api.session.ready).toBe(false)
         expect(api.agent.cwd).toBe("/configured")
         expect(api.agent.messages).toEqual([])
         expect(api.tasks.list()).toEqual([])
@@ -534,6 +560,7 @@ describe("PluginApi", () => {
         h.agent = agent
         await h.events.emit("agent", { agent })
         await h.events.emit("agent", { agent })
+        if (disposeAt === "after") expect(api.session.ready).toBe(true)
         await h.events.emit("session:ready", {
           action: "new",
           signal: new AbortController().signal,
@@ -542,7 +569,6 @@ describe("PluginApi", () => {
         await agent.emit("start")
         await agent.session.addCustom({ kind: "attached", data: {} })
         const count = disposeAt === "after" ? 1 : 0
-        if (disposeAt === "after") expect(api.agent.loaded).toBe(true)
         expect(attached).toHaveBeenCalledTimes(count)
         if (count)
           expect(attached).toHaveBeenCalledWith(
@@ -879,7 +905,7 @@ describe("PluginApi", () => {
     expect(api.signal.aborted).toBe(false)
     expect(() => api.onDispose(() => {})).toThrow(/exiting/)
     expect(() =>
-      tools.register({ name: "late", params: Type.Object({}), call: () => "late" })
+      tools.register({ name: "late", params: () => Type.Object({}), call: () => "late" })
     ).toThrow(/exiting/)
     expect(() => events.on("agent:start", () => {})).toThrow(/exiting/)
     release.resolve()
@@ -1009,7 +1035,7 @@ describe("PluginApi", () => {
 
   test("run start repeats and awaited end hooks can enqueue work", async () => {
     const finish = { finishReason: "stop", type: "finish", usage: { input: 1, output: 1 } } as const
-    const work = defineTool({ name: "work", params: Type.Object({}), call: () => "done" })
+    const work = defineTool({ name: "work", params: () => Type.Object({}), call: () => "done" })
     const agent = await createAgent({
       model: mockModel([
         [
@@ -1150,11 +1176,15 @@ describe("PluginApi", () => {
       const def = {
         call: ({ query }: { query: string }) => ({ result: { query }, meta: { count: 1 } }),
         name: "structured",
-        params: Type.Object({ query: Type.String() }),
+        params: () => Type.Object({ query: Type.String() }),
       }
       const tool = defineTool(def)
       const unregister = api.tools.register(def)
-      expect(unregister).toBe(pluginHost.$cleanup.at(-1))
+      const off = pluginHost.$cleanup.at(-1)!
+      unregister()
+      unregister()
+      await plugin.dispose()
+      expect(off).toHaveBeenCalledOnce()
       const result = await runTool(tool, { query: "needle" }, {})
       if (result.error) throw new Error("Unexpected tool error")
       const query: string = result.result.query
@@ -1285,10 +1315,11 @@ describe("PluginApi", () => {
       call: () => "ok",
       desc: "test tool",
       name: "test",
-      params: Type.Object({}),
+      params: () => Type.Object({}),
     })
     expect(registerTool).toHaveBeenCalledWith(expect.objectContaining({ name: "test" }))
-    expect(unregisterTool).toBe(pluginHost.$cleanup.at(-1))
+    unregisterTool()
+    expect(pluginHost.$cleanup.at(-1)).toHaveBeenCalledOnce()
 
     await expect(api.ui.pick({ items: [{ text: "one" }] })).resolves.toEqual({ text: "one" })
     const loadTheme = vi.spyOn(pluginHost.themes, "load")
@@ -1305,17 +1336,110 @@ describe("PluginApi", () => {
     expect(pluginHost.$cleanup.every((fn) => fn.mock.calls.length === 1)).toBe(true)
   })
 
+  test("plugin unload closes only overlays that are still open", async () => {
+    const { api, plugin, pluginHost } = await loadApi()
+    const h = await makeHarness()
+    pluginHost.dialog = new Dialog(h.renderer.overlay)
+    try {
+      const first = api.ui.overlay(() => text("first"), { removeOnClose: false })!
+      const second = api.ui.overlay({ render: () => "second" })!
+      await h.flush()
+      expect(h.renderer.overlay.nodes).toEqual([first, second])
+
+      const closeFirst = vi.spyOn(first, "close")
+      first.close()
+      expect(first.mounted).toBe(false)
+      expect(h.renderer.overlay.nodes).toEqual([second])
+
+      await plugin.dispose()
+      expect(closeFirst).toHaveBeenCalledOnce()
+      expect(second.mounted).toBe(false)
+      expect(h.renderer.overlay.nodes).toHaveLength(0)
+    } finally {
+      await plugin.dispose()
+      h.dispose()
+    }
+  })
+
+  test("routes terminal focus reports to plugin events until unload", async () => {
+    const { api, plugin, pluginHost } = await loadApi()
+    const h = await makeHarness()
+    try {
+      pluginHost.renderer = h.renderer
+      const seen: string[] = []
+      api.events
+        .on("terminal:blur", (event) => {
+          seen.push(event.type)
+        })
+        .on("terminal:focus", (event) => {
+          seen.push(event.type)
+        })
+      expect(seen).toEqual([])
+
+      await h.renderer.input.emit("terminal-focus", { gained: false })
+      await h.renderer.input.emit("terminal-focus", { gained: true })
+      expect(seen).toEqual(["terminal:blur", "terminal:focus"])
+
+      await plugin.dispose()
+      await h.renderer.input.emit("terminal-focus", { gained: false })
+      expect(seen).toEqual(["terminal:blur", "terminal:focus"])
+    } finally {
+      await plugin.dispose()
+      h.dispose()
+    }
+  })
+
+  test("terminal methods delegate to the renderer and do nothing without one", async () => {
+    const { api, plugin, pluginHost } = await loadApi()
+    const h = await makeHarness()
+    try {
+      const terminal = api.ui.terminal
+      expect(api.ui.terminal).toBe(terminal)
+      pluginHost.renderer = h.renderer
+      const setTitle = vi.spyOn(h.renderer.terminal, "setTitle")
+      const notify = vi.spyOn(h.renderer.terminal, "notify")
+      terminal.setTitle("Zaly · review")
+      terminal.notify("Review complete")
+      expect(setTitle).toHaveBeenCalledWith("Zaly · review")
+      expect(notify).toHaveBeenCalledWith("Review complete")
+      expect(pluginHost.$notify).not.toHaveBeenCalled()
+
+      const headlessHost: PluginHost = pluginHost
+      headlessHost.renderer = undefined
+      terminal.setTitle("Headless")
+      terminal.notify("Ignored")
+      expect(setTitle).toHaveBeenCalledTimes(1)
+      expect(notify).toHaveBeenCalledTimes(1)
+    } finally {
+      await plugin.dispose()
+      h.dispose()
+    }
+  })
+
+  test("dialog methods return undefined without a dialog service", async () => {
+    const { api, plugin } = await loadApi()
+    try {
+      const factory = vi.fn(() => text("not mounted"))
+      expect(api.ui.overlay(factory)).toBeUndefined()
+      expect(factory).not.toHaveBeenCalled()
+      await expect(api.ui.input("Name?")).resolves.toBeUndefined()
+      await expect(api.ui.confirm("Continue?")).resolves.toBeUndefined()
+    } finally {
+      await plugin.dispose()
+    }
+  })
+
   test("widget registration delegates to the host and is cleaned up on unload", async () => {
     const { api, plugin, pluginHost } = await loadApi()
     const value = { type: "footer", kind: "probe", render: () => "probe" } satisfies CustomWidget
     const remove = api.ui.registerWidget(value)
-    expect(pluginHost.widgets.get("footer", "probe")).toBe(value)
+    expect(pluginHost.widgets.get("footer", { kind: "probe" })).toBe(value)
     remove()
     remove()
-    expect(pluginHost.widgets.list()).toEqual([])
+    expect(pluginHost.widgets.list("footer")).toEqual([])
     api.ui.registerWidget(value)
     await plugin.dispose()
-    expect(pluginHost.widgets.list()).toEqual([])
+    expect(pluginHost.widgets.list("footer")).toEqual([])
     expect(() => api.ui.registerWidget(value)).toThrow("not loaded")
   })
 
@@ -1448,10 +1572,11 @@ describe("PluginApi", () => {
       const preflight = vi.fn()
       const tool = defineTool({
         name: "search",
-        params: Type.Object({
-          query: Type.String(),
-          limit: Type.Optional(Type.Integer({ default: 10 })),
-        }),
+        params: () =>
+          Type.Object({
+            query: Type.String(),
+            limit: Type.Optional(Type.Integer({ default: 10 })),
+          }),
         preflight,
         call: execute,
       })
@@ -1554,7 +1679,7 @@ describe("PluginApi", () => {
     const order: string[] = []
     const tool = defineTool({
       name: "lifecycle",
-      params: Type.Object({ value: Type.String() }),
+      params: () => Type.Object({ value: Type.String() }),
       preflight: () => {
         if (mode === "preflight") throw new Error("denied")
       },
@@ -1634,7 +1759,7 @@ describe("PluginApi", () => {
 
   test("cancellation from agent:task-start preserves its reason and does not execute the tool", async () => {
     const execute = vi.fn(() => "must not run")
-    const tool = defineTool({ name: "cancelled", params: Type.Object({}), call: execute })
+    const tool = defineTool({ name: "cancelled", params: () => Type.Object({}), call: execute })
     const agent = await createAgent({
       model: mockModel([
         [
@@ -1672,13 +1797,17 @@ describe("PluginApi", () => {
     const executeQueued = vi.fn(() => "must not run")
     const first = defineTool({
       name: "first",
-      params: Type.Object({}),
+      params: () => Type.Object({}),
       call: async () => {
         await finish.promise
         return "done"
       },
     })
-    const queued = defineTool({ name: "queued", params: Type.Object({}), call: executeQueued })
+    const queued = defineTool({
+      name: "queued",
+      params: () => Type.Object({}),
+      call: executeQueued,
+    })
     const agent = await createAgent({
       model: mockModel([
         [
@@ -1729,7 +1858,7 @@ describe("PluginApi", () => {
     let polls = 0
     const tool = defineTool({
       name: "managed",
-      params: Type.Object({}),
+      params: () => Type.Object({}),
       call: async (_args, ctx) => {
         update = ctx.update
         executionSignal = ctx.signal
@@ -1796,7 +1925,7 @@ describe("PluginApi", () => {
     let update: ToolContext["update"]
     const tool = defineTool({
       name: "origin",
-      params: Type.Object({}),
+      params: () => Type.Object({}),
       call: async (_args, ctx) => {
         update = ctx.update
         ctx.update?.("first")
@@ -1881,7 +2010,7 @@ describe("PluginApi", () => {
   })
 
   test("synthetic calls skip tool-call interception but their packaged results are transformable", async () => {
-    const tool = defineTool({ name: "synthetic", params: Type.Object({}), call: () => "raw" })
+    const tool = defineTool({ name: "synthetic", params: () => Type.Object({}), call: () => "raw" })
     const agent = await createAgent({ model: mockModel([]), notify: false, tools: [tool] })
     const h = host()
     h.agent = agent
@@ -1920,7 +2049,7 @@ describe("PluginApi", () => {
       })
       const tool = defineTool({
         name: "output",
-        params: Type.Object({}),
+        params: () => Type.Object({}),
         call: async (_args, ctx) => {
           if (mode === "error") throw new Error("failed")
           if (mode === "background") {

@@ -1,10 +1,15 @@
 import type { App } from "../src/app/app.ts"
 
 import { WidgetCollection } from "@zaly/plugin/widgets"
+import { Emitter } from "@zaly/shared"
 import { expect, test, vi } from "vitest"
 import { appActions } from "../src/app/actions.ts"
 import { messageWidgets } from "../src/app/message.ts"
-import { shouldShowReasoning, stripReasoningMarkers } from "../src/app/widgets/reasoning.ts"
+import {
+  createReasoningVisibility,
+  shouldShowReasoning,
+  stripReasoningMarkers,
+} from "../src/app/widgets/reasoning.ts"
 
 test("strips inline and standalone reasoning summary markers", () => {
   expect(
@@ -100,4 +105,40 @@ test("/thinking toggles session visibility and persists to user config only with
     "Unknown thinking option `bogus`. Use `toggle`, `on`, `off`, `show`, or `hide`.",
     { level: "warn" }
   )
+})
+
+test("createReasoningVisibility keeps baseline synced across update and refresh events", async () => {
+  const emitter = new Emitter<{ refresh: Record<string, never>; update: Record<string, never> }>()
+  const state = { ui: { reasoning: true } }
+  const config = {
+    get $() {
+      return state
+    },
+    on: emitter.on.bind(emitter),
+  }
+  const vis = createReasoningVisibility(config)
+  expect(vis.get()).toBe(true)
+
+  // Save `/thinking off -s`: updates config and emits `update` (not `refresh`).
+  vis.set(false)
+  state.ui.reasoning = false
+  await emitter.emit("update", {})
+  expect(vis.get()).toBe(false)
+
+  // Session override `/thinking on`, then an unrelated `/config` refresh must keep it shown.
+  vis.set(true)
+  await emitter.emit("refresh", {})
+  expect(vis.get()).toBe(true)
+
+  // Unrelated config `update` also preserves the session override.
+  await emitter.emit("update", {})
+  expect(vis.get()).toBe(true)
+
+  // Explicit change to ui.reasoning on refresh syncs visibility again.
+  state.ui.reasoning = true
+  await emitter.emit("refresh", {})
+  expect(vis.get()).toBe(true)
+  state.ui.reasoning = false
+  await emitter.emit("refresh", {})
+  expect(vis.get()).toBe(false)
 })

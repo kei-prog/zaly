@@ -1,6 +1,6 @@
 import type { Agent } from "@zaly/agent"
 import type { ConfigManager } from "@zaly/config"
-import type { ActionDef, Actions, Node, Renderer, Signal, SignalStore } from "@zaly/tui"
+import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
 import type { AcpBackend } from "../acp/backend.ts"
 import type { CliContext } from "../core/ctx.ts"
 import type { AppState } from "../types.ts"
@@ -17,6 +17,7 @@ import { CopyHistory } from "./copy-history.ts"
 import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
 import { BtwController } from "./widgets/btw.ts"
+import { createReasoningVisibility } from "./widgets/reasoning.ts"
 import { ThreadSummaryController } from "./widgets/thread-summary.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
@@ -46,8 +47,7 @@ export class App {
   #toolHistory = new ToolHistory()
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
-  #configReasoning: boolean
-  #showReasoning: Signal<boolean>
+  #reasoningVisibility: ReturnType<typeof createReasoningVisibility>
   #programStatus?: { dispose: () => void }
   #btw?: BtwController
   #threadSummary?: ThreadSummaryController
@@ -68,16 +68,8 @@ export class App {
       },
       { equals: { usage: false } }
     )
-    this.#configReasoning = ctx.config.$.ui.reasoning
-    this.#showReasoning = signal(this.#configReasoning)
-    this.ctx.config.on("refresh", () => {
-      this.#state.footer = structuredClone(ctx.$.ui.footer)
-      const nextReasoning = ctx.$.ui.reasoning
-      if (nextReasoning !== this.#configReasoning) {
-        this.#configReasoning = nextReasoning
-        this.#showReasoning.set(nextReasoning)
-      }
-    })
+    this.#reasoningVisibility = createReasoningVisibility(this.ctx.config)
+    this.ctx.config.on("refresh", () => (this.#state.footer = structuredClone(ctx.$.ui.footer)))
   }
 
   notify: Notifier["notify"] = (msg, opts) => this.#notifier.notify(msg, opts)
@@ -148,11 +140,11 @@ export class App {
   }
 
   get showReasoning(): boolean {
-    return this.#showReasoning.get()
+    return this.#reasoningVisibility.get()
   }
 
   setShowReasoning(visible: boolean): void {
-    this.#showReasoning.set(visible)
+    this.#reasoningVisibility.set(visible)
   }
 
   /** True if bootstrapping is complete and the app is interactive. */

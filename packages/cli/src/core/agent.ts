@@ -53,7 +53,7 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
       return rendered.map((p) => p.text)
     },
     request: {
-      reasoning: ctx.flags.reasoning ?? ss.reasoning ?? settings.reasoning,
+      reasoning: ctx.localModelFlags.reasoning ?? ss.reasoning ?? settings.reasoning,
     },
     search: () => ctx.$.search,
     tools: async () => {

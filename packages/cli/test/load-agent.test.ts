@@ -161,3 +161,30 @@ test("switching from an external session saves a new local conversation that can
     rmSync(dir, { force: true, recursive: true })
   }
 })
+
+test.each([
+  { agent: "agy", expectedModel: "mock/local", expectedReasoning: "medium" },
+  { agent: "local", expectedModel: "mock/explicit", expectedReasoning: "xhigh" },
+])(
+  "only apply model and reasoning flags to the launch backend ($agent)",
+  async ({ agent, expectedModel, expectedReasoning }) => {
+    const model = agent === "agy" ? "gemini-4-neon" : "mock/explicit"
+    const ctx = new CliContext({ agent, model, reasoning: "xhigh" })
+    try {
+      const config = await ctx.loadConfig()
+      Object.defineProperty(ctx, "headless", { value: true })
+      Object.defineProperty(config.project, "$", {
+        value: { ...config.project.$, model: "mock/local", reasoning: "medium" },
+      })
+      const models = await ctx.models()
+      const load = vi.spyOn(models, "load").mockRejectedValue(new Error("offline"))
+      const result = await loadAgent(ctx, { session: {} })
+      expect(load).toHaveBeenCalledWith(expectedModel)
+      expect(result.agent.ctx.reasoning).toBe(expectedReasoning)
+      expect(ctx.flags.model).toBe(model)
+      expect(ctx.flags.reasoning).toBe("xhigh")
+    } finally {
+      await ctx.cleanup()
+    }
+  }
+)

@@ -39,6 +39,7 @@ export class App {
   #notifier!: Notifier
   #picker!: Picker
   #composer!: Composer
+  switching = false
   #loading = true
   // Logs added during the loading phase are sticky until the agent is ready,
   // so that the user can see them (will be at the bottom of the stream)
@@ -54,11 +55,15 @@ export class App {
   #btw?: BtwController
   #threadSummary?: ThreadSummaryController
   #acpCleanup?: () => void
-  #acpStream?: { attach: () => unknown; reset: () => void }
+  #agentStream?: { attach: () => unknown; reset: () => void }
   #initActionsPromise?: Promise<void>
 
   private constructor(ctx: CliContext) {
     this.#ctx = ctx
+    ctx.events.on("exit", () => {
+      this.#acpCleanup?.()
+      this.#acpCleanup = undefined
+    })
     this.#state = createStore<AppState>(
       {
         busy: true,
@@ -160,7 +165,11 @@ export class App {
 
   /** True if bootstrapping is complete and the app is interactive. */
   get ready(): boolean {
-    return !this.#loading && (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
+    return (
+      !this.switching &&
+      !this.#loading &&
+      (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
+    )
   }
 
   static async run(ctx: CliContext): Promise<void> {
@@ -471,26 +480,18 @@ export class App {
   }
 
   async initAgent(): Promise<void> {
-    const { agent } = await loadAgent(this.ctx, {
+    await this.#prepareLocal()
+    if (!this.isExiting()) await this.#attachLocal()
+  }
+
+  async #prepareLocal(): Promise<void> {
+    await loadAgent(this.ctx, {
       allow: async (req) => {
         const { allow } = await import("./permissions.ts")
         return await allow(req, this)
       },
     })
     if (this.isExiting()) return
-    agentState(agent, this.#state)
-
-    agent.ctx.on("session", async ({ session }) => {
-      const { replay } = await import("./replay.ts")
-      if (this.isExiting()) return
-      void this.#btw?.resetAll()
-      this.#copyHistory.clear()
-      this.#toolHistory.clear()
-      this.#state.plan = undefined
-      this.renderer.stream.reset()
-      await replay(session, this)
-    })
-
     await this.loadResources()
     if (this.isExiting()) return
     if (this.ctx.flags.mcp !== false && this.ctx.mcp.configuredNames().length > 0) {
@@ -507,10 +508,71 @@ export class App {
     }
     if (this.isExiting()) return
     await this.#ctx.loadModel(undefined, { notify: true })
+  }
 
+  async #attachLocal(): Promise<void> {
     const { attachStream } = await import("./stream.ts")
     if (this.isExiting()) return
-    attachStream(this)
+    const agent = this.agent
+    agentState(agent, this.#state)
+
+    agent.ctx.on("session", async ({ session }) => {
+      const { replay } = await import("./replay.ts")
+      if (this.isExiting()) return
+      void this.#btw?.resetAll()
+      this.#copyHistory.clear()
+      this.#toolHistory.clear()
+      this.#state.plan = undefined
+      this.renderer.stream.reset()
+      await replay(session, this)
+    })
+
+    if (this.#agentStream) this.#agentStream.attach()
+    else this.#agentStream = attachStream(this)
+  }
+
+  #resetAgentView(): void {
+    this.#acpCleanup?.()
+    this.#acpCleanup = undefined
+    this.#agentStream?.reset()
+    void this.#btw?.resetAll()
+    this.#copyHistory.clear()
+    this.#toolHistory.clear()
+    this.#state.plan = undefined
+    this.#state.tasks = undefined
+    this.#state.agentMode = undefined
+    this.#state.agentName = undefined
+    this.#state.agentTools = undefined
+    this.#state.sessionTitle = undefined
+    this.#state.lastReplyText = undefined
+    this.#state.lastError = undefined
+    this.#state.busy = false
+    this.#state.status = "ready"
+    this.#renderer.stream.reset()
+  }
+
+  async #releaseLocal(): Promise<void> {
+    this.actions.delete({ source: "skills" })
+    this.actions.delete({ source: "commands" })
+    await this.ctx.releaseLocalAgent().catch((error) => this.ctx.logger.error(error))
+  }
+
+  async switchToLocal(): Promise<void> {
+    const prev = this.acp
+    if (!prev) return
+    try {
+      await this.ctx.startLocalSession()
+      await this.ctx.plugins.load()
+      await this.#prepareLocal()
+    } catch (error) {
+      await this.#releaseLocal()
+      throw error
+    }
+    if (this.isExiting()) return
+    this.#resetAgentView()
+    this.#ctx.acp = undefined
+    await this.#attachLocal()
+    await prev.dispose().catch((error) => this.ctx.logger.error(error))
   }
 
   async initAcp(): Promise<void> {
@@ -566,11 +628,6 @@ export class App {
       version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
     })
 
-    this.ctx.events.on("exit", () => {
-      this.#acpCleanup?.()
-      this.#acpCleanup = undefined
-    })
-
     this.#ctx.acp = backend
     const detachState = acpAgentState(backend, this.#state)
     const detachCommands = attachAcpCommands(this, backend)
@@ -588,7 +645,7 @@ export class App {
       detachCommands()
       detachState()
     }
-    this.#acpStream = attachStream(this)
+    this.#agentStream = attachStream(this)
 
     try {
       await backend.start()
@@ -684,15 +741,20 @@ export class App {
       return next
     }
 
-    this.#acpCleanup?.()
-    this.#acpCleanup = undefined
-    void this.#btw?.resetAll()
-    this.#acpStream?.reset()
-    this.#copyHistory.clear()
-    this.#toolHistory.clear()
-    this.#state.plan = undefined
-    this.#renderer.stream.reset()
-
+    if (!prev) {
+      // A scheduled task could have started while the ACP process was launching.
+      if (this.state.busy || this.agent.tasks.running().length) {
+        await next.dispose()
+        throw new Error("Local work started while connecting. Try again when idle.")
+      }
+      this.#agentStream?.reset()
+      await this.#releaseLocal()
+      if (this.isExiting()) {
+        await next.dispose()
+        return next
+      }
+    }
+    this.#resetAgentView()
     this.#ctx.acp = next
     const detachState = acpAgentState(next, this.#state)
     const detachCommands = attachAcpCommands(this, next)
@@ -710,11 +772,11 @@ export class App {
       detachCommands()
       detachState()
     }
-    if (this.#acpStream) this.#acpStream.attach()
-    else this.#acpStream = attachStream(this)
+    if (this.#agentStream) this.#agentStream.attach()
+    else this.#agentStream = attachStream(this)
 
     if (prev && prev !== next) {
-      await prev.dispose()
+      await prev.dispose().catch((error) => this.ctx.logger.error(error))
     }
 
     return next

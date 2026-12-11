@@ -71,14 +71,21 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
   tools.active = ctx.config.$.tools
 
   const models = await ctx.models()
-  models.on("active", ({ active }) => (agent.ctx.model = active))
-  models.on("register", async ({ value: spec }) => {
-    // Try to load the model if it wasn't already loaded, or
-    // reload the model if its provider specs were updated (plugins)
-    const active = agent.model
-    if (!active) await ctx.loadModel()
-    else if (active.spec.provider.id === spec.id) await ctx.loadModel(undefined, { reload: true })
-  })
+  const bindings = new AbortController()
+  agent.once("dispose", () => bindings.abort())
+  const optsForAgent = { signal: bindings.signal }
+  models.on("active", ({ active }) => (agent.ctx.model = active), optsForAgent)
+  models.on(
+    "register",
+    async ({ value: spec }) => {
+      // Try to load the model if it wasn't already loaded, or
+      // reload the model if its provider specs were updated (plugins)
+      const active = agent.model
+      if (!active) await ctx.loadModel()
+      else if (active.spec.provider.id === spec.id) await ctx.loadModel(undefined, { reload: true })
+    },
+    optsForAgent
+  )
 
   agent.ctx.on("model", async () => {
     // no-op if set through model.active, but needed when switching
@@ -87,7 +94,7 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
     if (models.active !== agent.ctx.model) models.active = agent.ctx.model
   })
 
-  ctx.config.on("refresh", () => agent.ctx.invalidate("permissions"))
+  ctx.config.on("refresh", () => agent.ctx.invalidate("permissions"), optsForAgent)
 
   await ctx.loadModel()
 

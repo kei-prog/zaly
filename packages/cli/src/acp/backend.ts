@@ -60,6 +60,53 @@ export const SIDE_BRANCH_SYSTEM_HINT = [
 
 export type AcpBranchStatus = "idle" | "running-tools" | "streaming"
 
+/**
+ * How long work the agent runs on its own may stay quiet before the status
+ * settles back to idle.
+ */
+export const OUT_OF_TURN_SETTLE_MS = 1500
+
+/**
+ * How long a tool call the agent started on its own may stay silent before it
+ * stops holding the status busy. Longer than any foreground tool timeout, so a
+ * real run is not cut short, yet a call that never reports its end (an
+ * interrupted compaction keeps its `in_progress` tool call) cannot pin the
+ * status forever.
+ */
+export const OUT_OF_TURN_TOOL_CAP_MS = 15 * 60_000
+
+/**
+ * Timer for work the agent starts outside any prompt we sent: the adapter's
+ * idle `/compact`, or the follow-up after a background task ends. A prompt
+ * response is what normally returns the status to idle, and ACP v1 sends none
+ * for such work, so its status is settled once the updates stop instead.
+ */
+class OutOfTurnSettle {
+  #timer?: ReturnType<typeof setTimeout>
+
+  arm(onSettle: () => void, delayMs: number): void {
+    this.cancel()
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined
+      onSettle()
+    }, delayMs)
+    this.#timer.unref()
+  }
+
+  cancel(): void {
+    if (this.#timer === undefined) return
+    clearTimeout(this.#timer)
+    this.#timer = undefined
+  }
+}
+
+function hasPendingTool(tools: ReadonlyMap<string, TrackedToolCall>): boolean {
+  for (const tracked of tools.values()) {
+    if (!tracked.completed) return true
+  }
+  return false
+}
+
 export type AcpBranchToolEvent = {
   call: ToolCallPart
   result?: ToolResult
@@ -128,6 +175,8 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
   #lastReplyText = ""
   #closed = false
   #inFlight?: Promise<string>
+  #outOfTurn = new OutOfTurnSettle()
+  readonly #settleMs: number
 
   constructor(opts: {
     client: AcpClient
@@ -135,6 +184,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
     forked: boolean
     onClose: () => void
     sessionId: string
+    settleMs?: number
     systemHint?: string
   }) {
     super()
@@ -143,6 +193,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
     this.#client = opts.client
     this.#onClose = opts.onClose
     this.#systemHint = opts.systemHint ?? SIDE_BRANCH_SYSTEM_HINT
+    this.#settleMs = opts.settleMs ?? OUT_OF_TURN_SETTLE_MS
     const trimmedFallback = opts.fallbackContext?.trim()
     this.#fallbackContext =
       trimmedFallback && trimmedFallback.length > 0 ? trimmedFallback : undefined
@@ -188,6 +239,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
     this.#sentTurns += 1
     this.#lastReplyText = ""
     this.#tools.clear()
+    this.#outOfTurn.cancel()
     this.#setStatus("streaming")
 
     const run = (async () => {
@@ -225,6 +277,26 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
     this.#client.cancel(this.sessionId)
   }
 
+  /**
+   * Status change driven by a `session/update`. Outside a prompt of ours no
+   * response will end the work, so it is settled once the updates stop.
+   */
+  #noteActivity(status?: AcpBranchStatus): void {
+    if (status) this.#setStatus(status)
+    if (!this.#inFlight) this.#outOfTurn.arm(() => this.#settleOutOfTurn(), this.#settleMs)
+  }
+
+  #settleOutOfTurn(force = false): void {
+    if (this.#closed || this.#inFlight) return
+    if (!force && hasPendingTool(this.#tools)) {
+      this.#outOfTurn.arm(() => this.#settleOutOfTurn(true), OUT_OF_TURN_TOOL_CAP_MS)
+      return
+    }
+    this.#tools.clear()
+    void this.emit("step-end", {})
+    this.#setStatus("idle")
+  }
+
   /** @internal Route a `session/update` notification scoped to this branch session. */
   handleUpdate(update: AcpSessionUpdate): void {
     if (this.#closed) return
@@ -232,7 +304,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
       case "agent_thought_chunk": {
         const block = update.content
         if (block.type === "text" && block.text) {
-          this.#setStatus("streaming")
+          this.#noteActivity("streaming")
           void this.emit("reasoning-delta", { delta: block.text })
         }
         return
@@ -240,7 +312,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
       case "agent_message_chunk": {
         const block = update.content
         if (block.type === "text" && block.text) {
-          this.#setStatus("streaming")
+          this.#noteActivity("streaming")
           this.#lastReplyText += block.text
           void this.emit("text-delta", { delta: block.text })
         }
@@ -251,7 +323,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
         const existing = this.#tools.get(update.toolCallId)
         const { result, tracked } = mapToolCallUpdate(update, existing)
         this.#tools.set(tracked.id, tracked)
-        if (!tracked.completed) this.#setStatus("running-tools")
+        this.#noteActivity(tracked.completed ? undefined : "running-tools")
         const rawTitle = update.title?.trim()
         const title = rawTitle && rawTitle.length > 0 ? rawTitle : tracked.call.name
         let status: AcpBranchToolEvent["status"] = "running"
@@ -273,6 +345,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
   /** @internal Notify this branch when the underlying ACP process exits unexpectedly. */
   handleProcessExit(error: Error): void {
     if (this.#closed) return
+    this.#outOfTurn.cancel()
     this.#tools.clear()
     this.#setStatus("idle")
     void this.emit("stop", { error, kind: "error", reason: error.message, status: this.#status })
@@ -281,6 +354,7 @@ export class AcpBranchSession extends Emitter<AcpBranchEvents> {
   async close(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+    this.#outOfTurn.cancel()
     this.#onClose()
     if (!this.#client.closed) {
       await Promise.race([
@@ -317,6 +391,11 @@ export type AcpBackendOptions = {
   model?: string
   onElicitation?: AcpElicitationHandler
   onPermission?: AcpPermissionHandler
+  /**
+   * How long work the agent runs outside our prompts may stay quiet before the
+   * status settles back to idle (defaults to `OUT_OF_TURN_SETTLE_MS`).
+   */
+  outOfTurnSettleMs?: number
   reasoning?: string
   /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
   resumeLatest?: boolean
@@ -439,6 +518,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #quotaError?: string
   #stateFile?: AcpStateFile
   #branchSessions = new Map<string, AcpBranchSession>()
+  #outOfTurn = new OutOfTurnSettle()
   #disposed = false
 
   constructor(opts: AcpBackendOptions) {
@@ -490,6 +570,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       }
       this.#branchSessions.clear()
       this.#lastStop = { error: err, kind: "error", reason: err.message }
+      this.#outOfTurn.cancel()
       this.#setStatus("idle")
       void this.emit("stop", { ...this.#lastStop, status: this.#status })
     })
@@ -809,6 +890,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         this.#branchSessions.delete(sessionId)
       },
       sessionId,
+      settleMs: this.#opts.outOfTurnSettleMs,
       systemHint: opts?.systemHint,
     })
     this.#branchSessions.set(sessionId, branch)
@@ -1009,6 +1091,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   async dispose(opts?: { preserveRestore?: boolean }): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
+    this.#outOfTurn.cancel()
     this.#discardQueue()
     await this.#closeAllBranches()
     this.#stateFile?.remove({ preserveRestore: opts?.preserveRestore })
@@ -1228,6 +1311,37 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     void this.emit("status", { status })
   }
 
+  /** Whether a prompt we sent is still waiting for its response. */
+  #turnOpen(): boolean {
+    return this.#running !== undefined || this.#inFlight.size > 0
+  }
+
+  /**
+   * Status change driven by a `session/update`. Outside a prompt of ours no
+   * response will end the work, so it is settled once the updates stop.
+   */
+  #noteActivity(status?: AgentStatus): void {
+    if (status) this.#setStatus(status)
+    if (!this.#turnOpen()) {
+      this.#outOfTurn.arm(
+        () => this.#settleOutOfTurn(),
+        this.#opts.outOfTurnSettleMs ?? OUT_OF_TURN_SETTLE_MS
+      )
+    }
+  }
+
+  #settleOutOfTurn(force = false): void {
+    if (this.#disposed || this.#turnOpen()) return
+    if (!force && hasPendingTool(this.#tools)) {
+      this.#outOfTurn.arm(() => this.#settleOutOfTurn(true), OUT_OF_TURN_TOOL_CAP_MS)
+      return
+    }
+    this.#tools.clear()
+    this.#elicitationSummaries.clear()
+    void this.emit("step-end", {})
+    this.#setStatus("idle")
+  }
+
   #discardQueue(): void {
     if (this.#queue.length === 0) return
     const dropped = this.#queue.splice(0).flat()
@@ -1249,6 +1363,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#quotaError = undefined
     }
     this.#lastReplyText = ""
+    this.#outOfTurn.cancel()
     this.#setStatus("streaming")
 
     const id = this.#nextInFlightId++
@@ -1318,6 +1433,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#elicitationSummaries.clear()
       this.#quotaStuck = false
       this.#quotaError = undefined
+      this.#outOfTurn.cancel()
       this.#setStatus("streaming")
       try {
         // oxlint-disable-next-line no-await-in-loop
@@ -1377,7 +1493,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         this.#flushReplayUser()
         const block = update.content
         if (block.type === "text" && block.text) {
-          if (!this.#replaying) this.#setStatus("streaming")
+          if (!this.#replaying) this.#noteActivity("streaming")
           void this.emit("stream-event", {
             event: { delta: block.text, type: "reasoning-delta" },
           })
@@ -1390,7 +1506,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         const block = update.content
         if (block.type === "text" && block.text) {
           if (!this.#replaying) {
-            this.#setStatus("streaming")
+            this.#noteActivity("streaming")
             this.#lastReplyText += block.text
           }
           void this.emit("stream-event", {
@@ -1407,7 +1523,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         const existing = this.#tools.get(toolUpdate.toolCallId)
         const { result, tracked } = mapToolCallUpdate(toolUpdate, existing)
         this.#tools.set(tracked.id, tracked)
-        if (!this.#replaying && !tracked.completed) this.#setStatus("running-tools")
+        if (!this.#replaying) this.#noteActivity(tracked.completed ? undefined : "running-tools")
         void this.emit("tool-calls", { calls: [tracked.call] })
         if (result) {
           const summary = this.#elicitationSummaries.get(toolUpdate.toolCallId)

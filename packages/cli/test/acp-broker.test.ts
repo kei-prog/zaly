@@ -61,7 +61,16 @@ const spawnId = prev + 1;
 writeFileSync(counterPath, String(spawnId), "utf8");
 
 function record(event) {
-  appendFileSync(logPath, JSON.stringify({ spawnId, ...event }) + "\\n", "utf8");
+  appendFileSync(
+    logPath,
+    JSON.stringify({
+      home: process.env.HOME ?? null,
+      spawnId,
+      xdgDataHome: process.env.XDG_DATA_HOME ?? null,
+      ...event,
+    }) + "\\n",
+    "utf8"
+  );
 }
 
 function send(msg) {
@@ -261,9 +270,14 @@ rl.on("line", (line) => {
   return { counterPath, logPath, scriptPath }
 }
 
-function readEvents(
-  logPath: string
-): { method?: string; outcome?: string; params?: any; spawnId: number }[] {
+function readEvents(logPath: string): {
+  home?: string | null
+  method?: string
+  outcome?: string
+  params?: any
+  spawnId: number
+  xdgDataHome?: string | null
+}[] {
   if (!existsSync(logPath)) return []
   return readFileSync(logPath, "utf8")
     .trim()
@@ -374,6 +388,10 @@ test("computeAgyBrokerFingerprint detects auth and settings changes via stat met
 
   const socketPath = resolveBrokerSocketPath({ env })
   expect(socketPath.length).toBeLessThan(100)
+  const otherSocketPath = resolveBrokerSocketPath({
+    env: { ...env, HOME: join(home, "other-profile") },
+  })
+  expect(otherSocketPath).not.toBe(socketPath)
 })
 
 test("AcpBrokerServer shares one upstream across concurrent clients, isolates sessions, and skips redundant config RPCs", async () => {
@@ -383,7 +401,12 @@ test("AcpBrokerServer shares one upstream across concurrent clients, isolates se
   const { counterPath, logPath, scriptPath } = writeFakeAcpAgent(dir)
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, XDG_DATA_HOME: join(home, "data") }
 
-  const server = new AcpBrokerServer({ env, idleTimeoutMs: 60_000, socketPath })
+  const server = new AcpBrokerServer({
+    allowCustomCommands: true,
+    env,
+    idleTimeoutMs: 60_000,
+    socketPath,
+  })
   await server.start()
   cleanups.push(() => server.close())
 
@@ -479,7 +502,12 @@ test("AcpBrokerServer cancels pending permission requests if a client disconnect
   const { logPath, scriptPath } = writeFakeAcpAgent(dir)
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, XDG_DATA_HOME: join(home, "data") }
 
-  const server = new AcpBrokerServer({ env, idleTimeoutMs: 60_000, socketPath })
+  const server = new AcpBrokerServer({
+    allowCustomCommands: true,
+    env,
+    idleTimeoutMs: 60_000,
+    socketPath,
+  })
   await server.start()
   cleanups.push(() => server.close())
 
@@ -519,7 +547,12 @@ test("AcpBrokerServer rotates to a fresh upstream when auth fingerprint changes 
   mkdirSync(join(home, ".gemini/antigravity-cli"), { recursive: true })
   writeFileSync(authPath, "token-account-1", "utf8")
 
-  const server = new AcpBrokerServer({ env, idleTimeoutMs: 60_000, socketPath })
+  const server = new AcpBrokerServer({
+    allowCustomCommands: true,
+    env,
+    idleTimeoutMs: 60_000,
+    socketPath,
+  })
   await server.start()
   cleanups.push(() => server.close())
 
@@ -581,17 +614,125 @@ test("AcpBackend falls back transparently to direct subprocess when broker is un
   expect(await backend.runSingle("fallback-ok")).toBe(`echo:${backend.sessionId}:fallback-ok`)
 })
 
+test("AcpBrokerServer preserves attaching client HOME/XDG env and rejects conflicting live session/load", async () => {
+  const dir = makeTempDir()
+  const homeA = join(dir, "home-a")
+  const homeB = join(dir, "home-b")
+  const xdgA = join(homeA, "data")
+  const xdgB = join(homeB, "data")
+  mkdirSync(xdgA, { recursive: true })
+  mkdirSync(xdgB, { recursive: true })
+  const socketPath = join(dir, "ctx.sock")
+  const { counterPath, logPath, scriptPath } = writeFakeAcpAgent(dir)
+
+  const envA: NodeJS.ProcessEnv = { ...process.env, HOME: homeA, XDG_DATA_HOME: xdgA }
+  const envB: NodeJS.ProcessEnv = { ...process.env, HOME: homeB, XDG_DATA_HOME: xdgB }
+
+  const server = new AcpBrokerServer({
+    allowCustomCommands: true,
+    env: envA,
+    idleTimeoutMs: 60_000,
+    socketPath,
+  })
+  await server.start()
+  cleanups.push(() => server.close())
+
+  const a = new AcpBackend({
+    agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
+    broker: { agentId: "agy", command: [process.execPath, scriptPath], env: envA, socketPath },
+    cwd: dir,
+    env: envA,
+    stateFile: false,
+  })
+  cleanups.push(() => a.dispose())
+  await a.start()
+
+  // Another client attempting to load A's live session must be rejected without stealing A's ownership.
+  const thief = new AcpBackend({
+    agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
+    broker: { agentId: "agy", command: [process.execPath, scriptPath], env: envA, socketPath },
+    cwd: dir,
+    env: envA,
+    sessionId: a.sessionId,
+    stateFile: false,
+  })
+  cleanups.push(() => thief.dispose())
+  await expect(thief.start()).rejects.toThrow(/already active in another Zaly client/)
+
+  // A keeps working uninterrupted and can reload its own session in place.
+  expect(await a.runSingle("after-conflict")).toBe(`echo:${a.sessionId}:after-conflict`)
+  await a.loadSession(a.sessionId)
+  expect(await a.runSingle("after-self-reload")).toBe(`echo:${a.sessionId}:after-self-reload`)
+
+  // Client B attaches on the same socket with a distinct HOME/XDG_DATA_HOME; broker spawns an isolated upstream with B's env.
+  const b = new AcpBackend({
+    agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
+    broker: { agentId: "agy", command: [process.execPath, scriptPath], env: envB, socketPath },
+    cwd: dir,
+    env: envB,
+    stateFile: false,
+  })
+  cleanups.push(() => b.dispose())
+  await b.start()
+
+  expect(readFileSync(counterPath, "utf8").trim()).toBe("2")
+  const events = readEvents(logPath)
+  const spawn1Init = events.find((e) => e.spawnId === 1 && e.method === "initialize")
+  const spawn2Init = events.find((e) => e.spawnId === 2 && e.method === "initialize")
+  expect(spawn1Init?.home).toBe(homeA)
+  expect(spawn1Init?.xdgDataHome).toBe(xdgA)
+  expect(spawn2Init?.home).toBe(homeB)
+  expect(spawn2Init?.xdgDataHome).toBe(xdgB)
+})
+
+test("AcpBrokerServer rejects non-agy commands by default so clients fall back safely", async () => {
+  const dir = makeTempDir()
+  const socketPath = join(dir, "strict.sock")
+  const { scriptPath } = writeFakeAcpAgent(dir)
+  const server = new AcpBrokerServer({ idleTimeoutMs: 60_000, socketPath })
+  await server.start()
+  cleanups.push(() => server.close())
+
+  const backend = new AcpBackend({
+    agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
+    broker: {
+      agentId: "agy",
+      brokerCommand: [],
+      command: [process.execPath, scriptPath],
+      socketPath,
+    },
+    cwd: dir,
+    stateFile: false,
+  })
+  cleanups.push(() => backend.dispose())
+  await backend.start()
+
+  expect(backend.usingBroker).toBe(false)
+  expect(await backend.runSingle("strict-fallback")).toBe(
+    `echo:${backend.sessionId}:strict-fallback`
+  )
+})
+
 test("AcpBackend auto-spawns detached --acp-broker-serve, shares it across clients, and exits after idle timeout", async () => {
   const dir = makeTempDir()
   const home = join(dir, "home")
+  mkdirSync(home, { recursive: true })
   const socketPath = join(dir, "auto.sock")
   const { counterPath, scriptPath } = writeFakeAcpAgent(dir)
+  // Wrap the fake ACP agent in an executable named `agy` so production command validation applies.
+  const fakeAgyBin = join(dir, "agy")
+  writeFileSync(
+    fakeAgyBin,
+    `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(scriptPath)}\n`,
+    "utf8"
+  )
+  chmodSync(fakeAgyBin, 0o755)
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, XDG_DATA_HOME: join(home, "data") }
   const zalyEntry = join(dirname(fileURLToPath(import.meta.url)), "../bin/zaly.ts")
 
   const makeBackend = () =>
     new AcpBackend({
-      agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
+      agent: { command: [fakeAgyBin, "acp", "--stdio"], id: "agy", label: "agy" },
       broker: {
         agentId: "agy",
         brokerCommand: [
@@ -603,7 +744,7 @@ test("AcpBackend auto-spawns detached --acp-broker-serve, shares it across clien
           "--idle-ms",
           "250",
         ],
-        command: [process.execPath, scriptPath],
+        command: [fakeAgyBin, "acp", "--stdio"],
         env,
         socketPath,
       },

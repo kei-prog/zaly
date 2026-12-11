@@ -28,7 +28,7 @@ import {
 } from "node:fs"
 import { createConnection, createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
-import { basename, delimiter, dirname, join } from "pathe"
+import { basename, delimiter, dirname, isAbsolute, join } from "pathe"
 
 export const ACP_BROKER_PROTOCOL_VERSION = 1
 export const DEFAULT_ACP_BROKER_IDLE_MS = 30 * 60_000
@@ -37,6 +37,25 @@ const PING_METHOD = "zaly/broker_ping"
 const CONNECT_TIMEOUT_MS = 300
 const SPAWN_WAIT_TIMEOUT_MS = 1800
 const EARLY_UPDATE_TTL_MS = 3000
+
+const POOL_ENV_CONTEXT_KEYS = [
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+] as const
+
+type PoolEnvContextKey = (typeof POOL_ENV_CONTEXT_KEYS)[number]
+type PoolEnvContext = Partial<Record<PoolEnvContextKey, string>>
+
+const SESSION_SCOPED_METHODS = new Set([
+  "session/close",
+  "session/fork",
+  "session/prompt",
+  "session/set_config_option",
+  "session/set_mode",
+  "session/set_model",
+])
 
 /**
  * Pane- or invocation-local environment variables stripped from the shared
@@ -104,6 +123,8 @@ export type AcpBrokerConnectOptions = {
 }
 
 export type AcpBrokerServerOptions = {
+  /** Allow non-`agy` test commands over this broker instance (always `false` in CLI daemon mode). */
+  allowCustomCommands?: boolean
   env?: NodeJS.ProcessEnv
   idleTimeoutMs?: number
   logger?: Logger
@@ -269,11 +290,51 @@ export function computeAgyBrokerFingerprint(opts: {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16)
 }
 
-function codeVersionHash(): string {
+function extractPoolEnvContext(env: NodeJS.ProcessEnv = process.env): PoolEnvContext {
+  const ctx: PoolEnvContext = {}
+  for (const key of POOL_ENV_CONTEXT_KEYS) {
+    const val = env[key]
+    if (typeof val === "string" && val.length > 0) {
+      ctx[key] = val
+    }
+  }
+  return ctx
+}
+
+function parsePoolEnvContext(raw: unknown): PoolEnvContext | undefined {
+  if (!isObject(raw)) return undefined
+  const allowed = new Set<string>(POOL_ENV_CONTEXT_KEYS)
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) return undefined
+  }
+  const ctx: PoolEnvContext = {}
+  for (const key of POOL_ENV_CONTEXT_KEYS) {
+    const val = raw[key]
+    if (val === undefined) continue
+    if (typeof val !== "string" || val.length === 0 || /[\0\r\n]/.test(val) || !isAbsolute(val)) {
+      return undefined
+    }
+    ctx[key] = val
+  }
+  return ctx
+}
+
+function applyPoolEnvContext(baseEnv: NodeJS.ProcessEnv, ctx: PoolEnvContext): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...baseEnv }
+  for (const key of POOL_ENV_CONTEXT_KEYS) {
+    const val = ctx[key]
+    if (val === undefined) delete next[key]
+    else next[key] = val
+  }
+  return next
+}
+
+function brokerSocketHash(env: NodeJS.ProcessEnv): string {
   const entry = process.argv[1] ?? ""
   const stamp = entry ? statToken(entry) : "unknown"
+  const envContext = extractPoolEnvContext(env)
   return createHash("sha256")
-    .update(`v${ACP_BROKER_PROTOCOL_VERSION}:${stamp}`)
+    .update(JSON.stringify({ envContext, protocol: ACP_BROKER_PROTOCOL_VERSION, stamp }))
     .digest("hex")
     .slice(0, 8)
 }
@@ -293,8 +354,8 @@ function ensurePrivateDir(dir: string): void {
 
 /**
  * Resolve a short, private Unix domain socket path (<100 bytes on both Linux
- * and macOS) versioned by the current Zaly code stamp so upgrades seamlessly
- * start a fresh broker without disrupting live sessions on the old one.
+ * and macOS) versioned by the current Zaly code stamp and HOME/XDG context so
+ * upgrades and isolated profiles each get their own broker seamlessly.
  */
 export function resolveBrokerSocketPath(
   opts: { env?: NodeJS.ProcessEnv; socketPath?: string } = {}
@@ -308,7 +369,7 @@ export function resolveBrokerSocketPath(
     process.platform === "linux" && env.XDG_RUNTIME_DIR
       ? join(env.XDG_RUNTIME_DIR, "zaly")
       : join(tmpdir(), `zaly-${uid}`)
-  return join(baseDir, `b-${codeVersionHash()}.sock`)
+  return join(baseDir, `b-${brokerSocketHash(env)}.sock`)
 }
 
 function safeBrokerCwd(env: NodeJS.ProcessEnv = process.env): string {
@@ -355,6 +416,7 @@ function formatBrokerError(id: JsonRpcId, code: number, message: string): JsonRp
 }
 
 type PendingUpstreamReq = {
+  alreadyOwned?: boolean
   client: BrokerClientConn
   method: string
   originalId: JsonRpcId
@@ -381,6 +443,7 @@ type BrokerClientConn = {
 class UpstreamPool {
   readonly agentId: string
   readonly command: string[]
+  readonly contextKey: string
   readonly key: string
   readonly clients = new Set<BrokerClientConn>()
   draining = false
@@ -409,6 +472,7 @@ class UpstreamPool {
   constructor(opts: {
     agentId: string
     command: string[]
+    contextKey: string
     env: NodeJS.ProcessEnv
     idleTimeoutMs: number
     key: string
@@ -417,6 +481,7 @@ class UpstreamPool {
   }) {
     this.agentId = opts.agentId
     this.command = opts.command
+    this.contextKey = opts.contextKey
     this.key = opts.key
     this.#env = opts.env
     this.#idleTimeoutMs = opts.idleTimeoutMs
@@ -508,6 +573,8 @@ class UpstreamPool {
 
     // Client notification (e.g. session/cancel)
     if (!("id" in msg)) {
+      const sid = this.#extractSessionId(msg.params)
+      if (sid && this.#isOwnedByAnotherLiveClient(sid, client)) return
       this.#ensureStarted()
       this.#writeUpstream({ jsonrpc: "2.0", method, params: msg.params })
       return
@@ -524,9 +591,20 @@ class UpstreamPool {
       return
     }
 
-    if (method === "session/close") {
+    if (SESSION_SCOPED_METHODS.has(method)) {
       const sid = this.#extractSessionId(msg.params)
-      if (sid) {
+      if (sid && this.#isOwnedByAnotherLiveClient(sid, client)) {
+        writeLine(
+          client.socket,
+          formatBrokerError(
+            originalId,
+            -32_002,
+            `ACP session \`${sid}\` is owned by another live Zaly client`
+          )
+        )
+        return
+      }
+      if (method === "session/close" && sid) {
         client.ownedSessions.delete(sid)
         if (this.#sessionOwners.get(sid) === client) {
           this.#sessionOwners.delete(sid)
@@ -630,15 +708,34 @@ class UpstreamPool {
     }
 
     let requestedSessionId: string | undefined
+    let alreadyOwned = false
     if (method === "session/load") {
       requestedSessionId = this.#extractSessionId(params)
       if (requestedSessionId) {
-        this.#claimSession(requestedSessionId, client)
+        if (this.#isOwnedByAnotherLiveClient(requestedSessionId, client)) {
+          onSettled?.()
+          if (!client.closed) {
+            writeLine(
+              client.socket,
+              formatBrokerError(
+                originalId,
+                -32_002,
+                `ACP session \`${requestedSessionId}\` is already active in another Zaly client`
+              )
+            )
+          }
+          return
+        }
+        alreadyOwned = this.#sessionOwners.get(requestedSessionId) === client
+        if (!alreadyOwned) {
+          this.#claimSession(requestedSessionId, client)
+        }
       }
     }
 
     const upstreamId = this.#nextUpstreamId++
     this.#pending.set(upstreamId, {
+      ...(alreadyOwned ? { alreadyOwned: true } : {}),
       client,
       method,
       originalId,
@@ -655,7 +752,11 @@ class UpstreamPool {
       const cb = this.#settledCallbacks.get(upstreamId)
       this.#settledCallbacks.delete(upstreamId)
       cb?.()
-      if (requestedSessionId && this.#sessionOwners.get(requestedSessionId) === client) {
+      if (
+        requestedSessionId &&
+        !alreadyOwned &&
+        this.#sessionOwners.get(requestedSessionId) === client
+      ) {
         this.#sessionOwners.delete(requestedSessionId)
         client.ownedSessions.delete(requestedSessionId)
       }
@@ -827,6 +928,7 @@ class UpstreamPool {
         if (
           pending.method === "session/load" &&
           pending.requestedSessionId &&
+          !pending.alreadyOwned &&
           this.#sessionOwners.get(pending.requestedSessionId) === pending.client
         ) {
           this.#sessionOwners.delete(pending.requestedSessionId)
@@ -904,6 +1006,11 @@ class UpstreamPool {
       }
       this.#bufferEarlyUpdate(sid, notif)
     }
+  }
+
+  #isOwnedByAnotherLiveClient(sessionId: string, client: BrokerClientConn): boolean {
+    const owner = this.#sessionOwners.get(sessionId)
+    return owner !== undefined && owner !== client && !owner.closed
   }
 
   #claimSession(sessionId: string, client: BrokerClientConn): void {
@@ -1046,6 +1153,7 @@ class UpstreamPool {
  */
 export class AcpBrokerServer {
   readonly socketPath: string
+  readonly #allowCustomCommands: boolean
   readonly #env: NodeJS.ProcessEnv
   readonly #idleTimeoutMs: number
   readonly #logger?: Logger
@@ -1059,6 +1167,7 @@ export class AcpBrokerServer {
 
   constructor(opts: AcpBrokerServerOptions) {
     this.socketPath = opts.socketPath
+    this.#allowCustomCommands = opts.allowCustomCommands === true
     this.#env = buildBrokerEnv(opts.env)
     this.#idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_ACP_BROKER_IDLE_MS
     this.#logger = opts.logger
@@ -1209,29 +1318,50 @@ export class AcpBrokerServer {
     const fingerprint = typeof params.fingerprint === "string" ? params.fingerprint : ""
     const rawCommand = Array.isArray(params.command) ? params.command : []
     const command = rawCommand.filter((v): v is string => typeof v === "string" && v.length > 0)
-    if (!agentId || !fingerprint || command.length === 0) {
+    const envContext =
+      params.envContext !== undefined
+        ? parsePoolEnvContext(params.envContext)
+        : extractPoolEnvContext(this.#env)
+    if (!agentId || !fingerprint || command.length === 0 || !envContext) {
       writeLine(client.socket, formatBrokerError(id, -32_602, "Invalid broker_attach parameters"))
       client.socket.end()
       return
     }
+    if (!this.#allowCustomCommands && (agentId !== "agy" || !isStandardAgyCommand(command))) {
+      writeLine(
+        client.socket,
+        formatBrokerError(id, -32_602, "Unsupported command for shared ACP broker")
+      )
+      client.socket.end()
+      return
+    }
 
+    const contextKey = createHash("sha256")
+      .update(JSON.stringify(envContext))
+      .digest("hex")
+      .slice(0, 16)
     const poolKey = createHash("sha256")
-      .update(JSON.stringify({ agentId, command, fingerprint }))
+      .update(JSON.stringify({ agentId, command, contextKey, fingerprint }))
       .digest("hex")
       .slice(0, 24)
 
     let pool = this.#pools.get(poolKey)
     if (!pool || pool.disposed) {
-      // Rotate out older pools for the same agent once their live clients disconnect.
+      // Rotate out older pools for the same agent + HOME/XDG context once their live clients disconnect.
       for (const existing of this.#pools.values()) {
-        if (existing.agentId === agentId && existing.key !== poolKey) {
+        if (
+          existing.agentId === agentId &&
+          existing.contextKey === contextKey &&
+          existing.key !== poolKey
+        ) {
           existing.markDraining()
         }
       }
       pool = new UpstreamPool({
         agentId,
         command,
-        env: this.#env,
+        contextKey,
+        env: applyPoolEnvContext(this.#env, envContext),
         idleTimeoutMs: this.#idleTimeoutMs,
         key: poolKey,
         logger: this.#logger,
@@ -1425,6 +1555,8 @@ export async function connectAcpBroker(
     hasElicitation: opts.hasElicitation,
   })
 
+  const envContext = extractPoolEnvContext(env)
+
   const tryAttach = async (): Promise<{ buffered: string; socket: Socket } | undefined> => {
     let socket: Socket
     try {
@@ -1435,6 +1567,7 @@ export async function connectAcpBroker(
     const res = await sendHandshake(socket, ATTACH_METHOD, {
       agentId: opts.agentId,
       command: resolvedCommand,
+      envContext,
       fingerprint,
       protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
     })

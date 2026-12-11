@@ -68,6 +68,16 @@ export class SessionApi {
   }
 
   /**
+   * Whether an active session is available to read or update. This can already
+   * be true during plugin activation on reload. It does not imply the model is
+   * ready or transcript replay is complete. Listen for `session:ready` to
+   * refresh session- or branch-specific state even when this flag stays true.
+   */
+  get ready(): boolean {
+    return !!this.#plugin.ctx
+  }
+
+  /**
    * Directory associated with the session for listing and discovery. This does
    * not load its configuration or resources, or change the current cwd.
    */
@@ -89,9 +99,13 @@ export class SessionApi {
     return this.#session.nodes(opts)
   }
 
-  /** Read a detached snapshot of branch-relative state, including built-in kinds. */
-  getState(kind: string): Record<string, unknown> | undefined {
-    return this.#session.getState(kind)
+  /**
+   * Read a detached snapshot of branch-relative state, including built-in kinds.
+   * The optional type argument describes the expected shape; it does not validate stored data.
+   */
+  // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- caller supplies the expected state shape
+  getState<T extends object = Record<string, unknown>>(kind: string): T | undefined {
+    return this.#session.getState(kind) as T | undefined
   }
 
   /**

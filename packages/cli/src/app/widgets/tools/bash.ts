@@ -1,7 +1,7 @@
 import type { BashTool, FindTool, GrepTool } from "@zaly/agent"
 import type { ParamsOf } from "@zaly/ai"
+import type { ToolProps } from "@zaly/plugin"
 import type { Node } from "@zaly/tui"
-import type { ToolView } from "../tool.ts"
 import type { ToolRenderer } from "./registry.ts"
 
 import { justText } from "@zaly/ai"
@@ -10,13 +10,13 @@ import { formatLines } from "@zaly/tui/text"
 import { box } from "@zaly/tui/widgets/box"
 import { code } from "@zaly/tui/widgets/code"
 import { log } from "@zaly/tui/widgets/log"
-import { show } from "@zaly/tui/widgets/show"
+import { fragment, show } from "@zaly/tui/widgets/show"
 import { text } from "@zaly/tui/widgets/text"
 
 const PREVIEW_LINE_LIMIT = 10
 const ignore = new Set(["limit", "max_columns", "pattern", "paths", "glob"])
 
-export function formatBashCommand(props: Readonly<ToolView<BashTool>>): string {
+export function formatBashCommand(props: Readonly<ToolProps<BashTool>>): string {
   if (props.name === "bash") {
     const p = props.params as Partial<ParamsOf<BashTool>>
     return p.command ?? ""
@@ -52,7 +52,7 @@ export function formatBashCommand(props: Readonly<ToolView<BashTool>>): string {
 }
 
 /** Render just the `❯ <command>` syntax-highlighted block (used by viewer error/running states). */
-export function bashCommandBox(props: Readonly<ToolView<BashTool>>): Node {
+export function bashCommandBox(props: Readonly<ToolProps<BashTool>>): Node {
   const command = memo(() => formatBashCommand(props))
   return show({
     children: () =>
@@ -98,7 +98,7 @@ export const bashRenderer: ToolRenderer<BashTool> = {
       code({ code: command, lang: "bash", style: false, wrap: full ? "word" : "none" })
     )
 
-    return [
+    return fragment(
       box(
         { flexDirection: "column", padding: [0, 1], style: "code", width: full ? "fill" : "fit" },
         full ? show({ children: () => commandRow, when: command }) : commandRow,
@@ -128,7 +128,7 @@ export const bashRenderer: ToolRenderer<BashTool> = {
       show({
         children: () => log({ content: violations, level: "error" }),
         when: violations,
-      }),
-    ]
+      })
+    )
   },
 }

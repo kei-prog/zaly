@@ -1,4 +1,6 @@
 import type { BashTool } from "@zaly/agent"
+import type { ToolProps } from "@zaly/plugin"
+import type { WidgetCollection } from "@zaly/plugin/widgets"
 import type { Node, RenderCtx, State } from "@zaly/tui"
 import type { BoxStyle } from "@zaly/tui/widgets/box"
 import type { Overlay } from "@zaly/tui/widgets/overlay"
@@ -16,6 +18,7 @@ import { overlay } from "@zaly/tui/widgets/overlay"
 import { show } from "@zaly/tui/widgets/show"
 import { spinner } from "@zaly/tui/widgets/spinner"
 import { text } from "@zaly/tui/widgets/text"
+import { widget } from "@zaly/tui/widgets/widget"
 import { formatToolEntryText } from "../tool-history.ts"
 import { bashCommandBox } from "./tools/bash.ts"
 import { toolRenderer } from "./tools/registry.ts"
@@ -24,6 +27,7 @@ export type ToolViewerOpts = {
   history?: ToolHistory
   maxBodyRows?: number | (() => number)
   onCopy?: (content: string) => void | Promise<void>
+  widgets?: WidgetCollection
 }
 
 const TOOL_VIEWER_CHROME_ROWS = 6
@@ -44,7 +48,7 @@ function isShellTool(name: string): boolean {
 }
 
 function toolStatusColor(view: Readonly<ToolView>): "error" | "info" | "success" | "warn" {
-  const backgrounded = view.response?.partial === true && view.task?.status !== "done"
+  const backgrounded = view.toolResult?.partial === true && view.task?.status !== "done"
   if (view.result?.isError) return "error"
   if (backgrounded) return "warn"
   if (view.result === undefined) return "info"
@@ -54,12 +58,15 @@ function toolStatusColor(view: Readonly<ToolView>): "error" | "info" | "success"
 
 /**
  * Render the header of a tool call identically to Zaly's stream `toolCall`
- * widget: status bullet/spinner + native `renderer.call(view)` + `#N` hint +
+ * widget: status bullet/spinner + native `renderer.call(props)` + `#N` hint +
  * optional dimmed description directly beneath.
  */
-function buildToolHeader(entry: ToolHistoryEntry): Node {
+const buildToolHeader = widget((entry: ToolHistoryEntry, widgets?: WidgetCollection) => {
   const { view } = entry
-  const renderer = toolRenderer(view.name)
+  const props = view.attach()
+  const base = toolRenderer(view.name)
+  const custom = widgets?.get("tool", { kind: view.name })
+  const call = custom?.call ?? base.call
   const color = memo(() => toolStatusColor(view))
   const pending = memo(() => view.pending)
 
@@ -84,7 +91,7 @@ function buildToolHeader(entry: ToolHistoryEntry): Node {
       { flexDirection: "column", flexGrow: 1, padding: [0, 0, 0, 1], width: "fill" },
       box(
         { flexDirection: "row", gap: 1, width: "fill" },
-        renderer.call(view),
+        widget(call)(props),
         text(({ style }) => style.muted(`#${entry.hint}`), {
           flexShrink: 0,
           wrap: "none",
@@ -96,7 +103,7 @@ function buildToolHeader(entry: ToolHistoryEntry): Node {
       })
     )
   )
-}
+})
 
 /**
  * Render the untruncated tool body using Zaly's native per-tool renderer
@@ -104,10 +111,12 @@ function buildToolHeader(entry: ToolHistoryEntry): Node {
  * `session_search`, `skill`, `task_list`, and custom/default renderers),
  * indented to align with the `bubble` header column above it.
  */
-function buildToolBody(entry: ToolHistoryEntry): Node {
+const buildToolBody = widget((entry: ToolHistoryEntry, widgets?: WidgetCollection) => {
   const { view } = entry
-  const renderer = toolRenderer(view.name)
-  const backgrounded = memo(() => view.response?.partial === true && view.task?.status !== "done")
+  const props = view.attach()
+  const base = toolRenderer(view.name)
+  const custom = widgets?.get("tool", { kind: view.name })
+  const backgrounded = memo(() => view.toolResult?.partial === true && view.task?.status !== "done")
   const isError = memo(() => view.result?.isError ?? false)
   const showResult = memo(() => view.result !== undefined && !isError())
   const isRunning = memo(() => view.result === undefined)
@@ -126,14 +135,17 @@ function buildToolBody(entry: ToolHistoryEntry): Node {
           if (!shell) return errLog
           return box(
             { flexDirection: "column", gap: 1, width: "fill" },
-            bashCommandBox(view as Readonly<ToolView<BashTool>>),
+            bashCommandBox(props as Readonly<ToolProps<BashTool>>),
             errLog
           )
         },
         when: isError,
       },
       {
-        children: () => renderer.result(view, { full: true }),
+        children: () =>
+          custom?.result
+            ? widget(custom.result)(props)
+            : widget((p: Readonly<ToolProps>) => base.result(p, { full: true }))(props),
         when: showResult,
       },
       {
@@ -148,7 +160,7 @@ function buildToolBody(entry: ToolHistoryEntry): Node {
           if (!shell) return runningLog
           return box(
             { flexDirection: "column", gap: 1, width: "fill" },
-            bashCommandBox(view as Readonly<ToolView<BashTool>>),
+            bashCommandBox(props as Readonly<ToolProps<BashTool>>),
             runningLog
           )
         },
@@ -167,7 +179,7 @@ function buildToolBody(entry: ToolHistoryEntry): Node {
       }
     )
   )
-}
+})
 
 function renderViewerFooter(
   ctx: RenderCtx,
@@ -290,12 +302,12 @@ export function toolViewerOverlay(
 
   const activeItems = memo(() => [current.get()])
   const headerNode = each({
-    children: (entry) => buildToolHeader(entry),
+    children: (entry) => buildToolHeader(entry, opts.widgets),
     items: activeItems,
     key: (entry) => entry.hint,
   })
   const bodyNode = each({
-    children: (entry) => buildToolBody(entry),
+    children: (entry) => buildToolBody(entry, opts.widgets),
     items: activeItems,
     key: (entry) => entry.hint,
   })
@@ -427,6 +439,7 @@ export function openToolViewer(app: App, entry: ToolHistoryEntry): Overlay {
       history: app.toolHistory,
       maxBodyRows: () => computeToolViewerBodyRows(app.renderer.terminal.rows || 30),
       onCopy: (content) => app.yank(content),
+      widgets: (app.ctx as App["ctx"] | undefined)?.widgets,
     })
   )
   node.once("close", () => {

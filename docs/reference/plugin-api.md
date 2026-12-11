@@ -338,7 +338,8 @@ compaction. `session:compact` observes the committed node.
 ## Transcript widgets
 
 Register a renderer with `api.ui.registerWidget()`. Message renderers match
-`message.kind`, independently of the message's role:
+`message.kind`. Untagged system messages use `system` as their lookup key;
+untagged messages of other roles are not eligible for an override:
 
 ```ts
 api.ui.registerWidget({
@@ -360,9 +361,97 @@ match the record's `kind` and receive `{ node }`. State records render as
 individual timeline entries, not one continually replaced widget per kind.
 Unregistered record kinds stay hidden.
 
+Message and session record renderers can match an exact kind, a regular
+expression, or a predicate receiving `{ message }` or `{ node }`. Tool
+renderers match tool names by exact string or regular expression. Higher
+`priority` wins (default `10`); the newest matching registration wins ties.
+
+A tool renderer can override the call preview, the result body, or both. For
+example, use a reactive JSON result renderer to inspect tool output:
+
+```ts
+import { memo } from "@zaly/tui"
+import { code } from "@zaly/tui/widgets/code"
+
+api.ui.registerWidget({
+  type: "tool",
+  kind: /.*/,
+  result: (props) =>
+    code({ code: memo(() => JSON.stringify(props.result, null, 2) ?? ""), lang: "json" }),
+})
+```
+
+When registering your own tool, you can pass `{ call, result }` as the second
+argument to `api.tools.register()` to infer renderer props from the tool definition.
+
 Live records and session replay use the same renderers. Replay currently uses
 renderers already registered when it starts; late plugin registration does not
 retroactively replace history.
+
+## UI slots
+
+Register a widget with `type: "ui"` and choose where it belongs using `kind`:
+
+| Kind | Placement |
+| --- | --- |
+| `ui:above` | Above the composer panel |
+| `footer:above` | Between the composer and status line, inside the panel |
+| `footer:below` | Below the status line, inside the panel |
+| `ui:below` | Below the panel, outside its background and padding |
+
+Multiple widgets can share a slot. Higher priority renders first, with newer
+registrations breaking ties. For example:
+
+```ts
+api.ui.registerWidget({
+  type: "ui",
+  kind: "footer:above",
+  render: () => "Working tree review in progress",
+})
+```
+
+## Dialogs and one-off output
+
+Use `api.ui.input()` to ask for text or `api.ui.confirm()` to ask for a yes/no
+answer. Both return `undefined` if dismissed or if there is no terminal dialog
+service; a confirmation answered with **No** returns `false`.
+
+Use `api.ui.overlay()` for a custom dialog. Pass a widget factory so Zaly can
+create it in the overlay's render scope. The method returns a handle in the
+terminal UI and `undefined` in headless mode. Call `close()` to remove the
+overlay and unmount its widget. Plugin unload closes any overlays left open.
+
+```ts
+import { text } from "@zaly/tui/widgets/text"
+
+const dialog = api.ui.overlay(() => text("Build details"))
+// Close programmatically when needed; Escape also closes the dialog.
+dialog?.close()
+```
+
+Use `api.ui.append()` for one-off transcript output. Awaiting it waits for
+insertion, not rendering. Entries use a bubble by default; set `bubble: false`
+to omit it. They are not saved, replayed, or sent to the model. For output that
+should survive replay, write a custom session record and register its renderer.
+
+```ts
+await api.ui.append({ render: () => "Build complete.", bubble: "success" })
+```
+
+Use `api.ui.terminal` to set the terminal's window or tab title or request a
+notification from the terminal emulator. Both methods are no-ops in headless
+mode. Terminal notifications are best-effort; use `api.ui.notify()` for an
+in-app notification instead.
+
+```ts
+api.ui.terminal.setTitle("zaly · review")
+api.ui.terminal.notify("Review complete")
+```
+
+Subscribe to `terminal:focus` and `terminal:blur` to react when the terminal
+window or tab gains or loses focus. These events are separate from widget
+focus. They report changes from the emulator, not the initial focus state,
+and never fire in headless mode.
 
 ## Search providers
 
@@ -429,15 +518,7 @@ registration order, and all are attempted even if one fails.
 
 ## api.agent
 
-Inspect and control the agent; check `agent.loaded` before sending messages.
-
-### api.agent.loaded
-
-```ts
-loaded: boolean
-```
-
-Whether an agent context is available, even if the agent has not initialized.
+Inspect and control the agent; check `api.session.ready` before sending messages.
 
 ### api.agent.messages
 
@@ -766,6 +847,17 @@ path: string | undefined
 
 The session history file path, if assigned.
 
+### api.session.ready
+
+```ts
+ready: boolean
+```
+
+Whether an active session is available to read or update. This can already
+be true during plugin activation on reload. It does not imply the model is
+ready or transcript replay is complete. Listen for `session:ready` to
+refresh session- or branch-specific state even when this flag stays true.
+
 ### api.session.workspace
 
 ```ts
@@ -786,7 +878,7 @@ The current branch head's node ID, or `undefined` if the session has no nodes.
 ### api.session.nodes
 
 ```ts
-nodes(opts?: Parameters<Session["nodes"]>[0]): Promise<SessionNode[]>
+nodes(opts?: SessionNodesOpts): Promise<SessionNode[]>
 ```
 
 Search migrated nodes newest-first. Scope defaults to the `active`
@@ -796,10 +888,11 @@ An explicit `head` is only supported with `branch`.
 ### api.session.getState
 
 ```ts
-getState(kind: string): Record<string, unknown> | undefined
+getState<T extends object = Record<string, unknown>>(kind: string): T | undefined
 ```
 
 Read a detached snapshot of branch-relative state, including built-in kinds.
+The optional type argument describes the expected shape; it does not validate stored data.
 
 ### api.session.setState
 
@@ -932,15 +1025,20 @@ List names of all built-in and registered tools, including inactive tools.
 ### api.tools.register
 
 ```ts
-register<Params extends TObject, Result extends ToolReturn>(def: ToolDef<Params, Result>): () => void
+register<Params extends TObject, Result extends ToolReturn>(def: ToolDef<Params, Result>, widget?: NoInfer<Pick<ToolWidget<Tool<Static<Params>, Result>>, "call" | "result">>): () => void
 ```
 
 Register a tool definition with a TypeBox parameter schema. Requires an
 active plugin. The tool contributes to the default set unless `default`
-is `false`; registration does not change the active selection. The tool
-is removed when the plugin unloads.
+is `false`; registration does not change the active selection.
 
-**Returns:** A function that unregisters the tool early.
+**`def`:** The tool definition, including its parameter schema and implementation.
+
+**`widget`:** Optional terminal rendering overrides for the tool's call preview,
+result body, or bubble style. Renderer props are inferred from the tool definition.
+
+**Returns:** A function that unregisters the tool and any associated widget early.
+Both are removed automatically when the plugin unloads.
 
 ## api.ui
 
@@ -961,6 +1059,14 @@ themes: ThemesApi
 ```
 
 Access the theme catalog to list, load, or register themes.
+
+### api.ui.terminal
+
+```ts
+terminal: TerminalApi
+```
+
+Set the terminal title or request a notification from the terminal emulator.
 
 ### api.ui.theme
 
@@ -987,7 +1093,7 @@ Open a picker and return the selected option, or `undefined` if dismissed.
 input(opts: string | InputProps): Promise<string | undefined>
 ```
 
-Prompt for text and return the submitted value, or `undefined` if dismissed.
+Prompt for text. Returns `undefined` if dismissed or there is no dialog service.
 
 ### api.ui.confirm
 
@@ -995,7 +1101,29 @@ Prompt for text and return the submitted value, or `undefined` if dismissed.
 confirm(opts: string | ConfirmProps): Promise<boolean | undefined>
 ```
 
-Prompt for confirmation: `true` for yes, `false` for no, or `undefined` if dismissed.
+Return `true` for yes, `false` for no, or `undefined` if dismissed or unavailable.
+
+### api.ui.overlay
+
+```ts
+overlay<T extends WidgetFactory>(w: T, opts?: Partial<OverlayState>): Overlay<[NodeOf<T>]> | undefined
+```
+
+Open a widget in a dialog overlay. Call `close()` on the returned overlay
+to remove it and unmount the widget. Open overlays also close on plugin
+unload. Returns `undefined` without a terminal dialog service.
+
+### api.ui.append
+
+```ts
+append(widget: StreamWidget): Promise<void>
+```
+
+Append a one-off widget to the transcript, wrapped in a bubble by default.
+Set `bubble` to a custom style or to `false` to omit the wrapper.
+The entry is not saved to the session, replayed, or sent to the model.
+Resolves once the widget is appended, without waiting for it to render.
+Without a terminal renderer, this is a no-op.
 
 ### api.ui.notify
 
@@ -1015,24 +1143,23 @@ bind(binding: KeyBinding): () => void
 Register a key binding until plugin unload, returning a function to remove
 it early. Requires an active plugin. Without a renderer, returns a no-op.
 
-### api.ui.registerActions
+### api.ui.registerAction
 
 ```ts
-registerActions(...action: Action[]): () => void
+registerAction<T extends ArgsOpts = ArgsOpts>(action: Action<T>): () => void
 ```
 
-Register actions until plugin unload, returning a function to remove them
-early. Requires an active plugin. Without a renderer, returns a no-op.
+Register an action until plugin unload. The handler's arguments are inferred
+from the action's `args` definition. Requires an active plugin. Without a
+renderer, returns a no-op.
+
+**Returns:** A function that unregisters the action early.
 
 ### api.ui.registerWidget
 
 ```ts
-registerWidget(widget: CustomWidget): () => void
+registerWidget(widget: CustomWidgets): () => void
 ```
-
-Register a custom renderer for a widget type and kind, even without an
-attached terminal renderer. Requires an active plugin. The returned
-function unregisters it early; otherwise it is removed on unload.
 
 ## api.ui.themes
 
@@ -1062,6 +1189,25 @@ register(theme: CustomTheme): () => void
 Make a custom theme available by ID without applying it. Requires an active
 plugin. The returned function unregisters it early; otherwise it is removed
 when the plugin unloads.
+
+## api.ui.terminal
+
+### api.ui.terminal.setTitle
+
+```ts
+setTitle(title: string): void
+```
+
+Set the terminal window or tab title. No-op in headless mode.
+
+### api.ui.terminal.notify
+
+```ts
+notify(message: string): void
+```
+
+Request a desktop notification from the terminal emulator, not an in-app
+toast. The emulator may ignore it. No-op in headless mode.
 
 ## Event reference
 
@@ -1094,4 +1240,6 @@ Use `ApiEvent<"event:name">` from `@zaly/plugin` for the event's typed payload.
 | `session:node` | No | No | Reports a newly committed node, not historical nodes. Not awaited. |
 | `session:ready` | No | No | The active session and branch are available through `api.session`. Fires on startup, plugin reload, and successful session switches or checkouts, after listeners are bound. Does not imply model readiness or completed replay. |
 | `session:switch` | No | Yes | Awaited before an explicit session switch or checkout, not initial startup. Inspect read-only session snapshots, or abort to leave the current state intact. |
+| `terminal:blur` | No | No | The terminal window or tab lost focus. Not awaited. Not emitted in headless mode. |
+| `terminal:focus` | No | No | The terminal window or tab gained focus. Not awaited. Not emitted in headless mode. |
 <!-- plugin-api:end -->

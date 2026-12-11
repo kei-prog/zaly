@@ -222,7 +222,7 @@ export class RemoteMcpManager {
         desc,
         name: localName,
         parallel: true,
-        params: schema as never,
+        params: () => schema as never,
       })
     })
   }

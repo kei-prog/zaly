@@ -18,6 +18,7 @@ import {
   AcpBrokerServer,
   canUseAcpBroker,
   computeAgyBrokerFingerprint,
+  computeBrokerEnvDigest,
   resolveAgyExecutable,
   resolveBrokerSocketPath,
 } from "../src/acp/broker.ts"
@@ -64,6 +65,7 @@ function record(event) {
   appendFileSync(
     logPath,
     JSON.stringify({
+      ghToken: process.env.GH_TOKEN ?? null,
       home: process.env.HOME ?? null,
       spawnId,
       xdgDataHome: process.env.XDG_DATA_HOME ?? null,
@@ -271,6 +273,7 @@ rl.on("line", (line) => {
 }
 
 function readEvents(logPath: string): {
+  ghToken?: string | null
   home?: string | null
   method?: string
   outcome?: string
@@ -388,10 +391,34 @@ test("computeAgyBrokerFingerprint detects auth and settings changes via stat met
 
   const socketPath = resolveBrokerSocketPath({ env })
   expect(socketPath.length).toBeLessThan(100)
-  const otherSocketPath = resolveBrokerSocketPath({
-    env: { ...env, HOME: join(home, "other-profile") },
+  // Pane-local UI/shell variables keep the same broker identity.
+  const samePaneSocket = resolveBrokerSocketPath({
+    env: {
+      ...env,
+      OSC7577_TOKEN: "pane-2-token",
+      PWD: "/tmp/other-dir",
+      REX_BLOCK: "block:other",
+      SHLVL: "4",
+      STARSHIP_SESSION_KEY: "starship-2",
+      __MISE_SESSION: "mise-2",
+    },
   })
-  expect(otherSocketPath).not.toBe(socketPath)
+  expect(samePaneSocket).toBe(socketPath)
+  expect(computeBrokerEnvDigest({ ...env, REX_BLOCK: "block:a", STARSHIP_SESSION_KEY: "k1" })).toBe(
+    computeBrokerEnvDigest({ ...env, REX_BLOCK: "block:b", STARSHIP_SESSION_KEY: "k2" })
+  )
+
+  // Any execution- or credential-bearing env difference isolates to a separate socket & digest.
+  expect(resolveBrokerSocketPath({ env: { ...env, HOME: join(home, "other-profile") } })).not.toBe(
+    socketPath
+  )
+  expect(resolveBrokerSocketPath({ env: { ...env, GH_TOKEN: "ghp_other" } })).not.toBe(socketPath)
+  expect(computeBrokerEnvDigest({ ...env, KUBECONFIG: "/tmp/kube-a" })).not.toBe(
+    computeBrokerEnvDigest({ ...env, KUBECONFIG: "/tmp/kube-b" })
+  )
+  expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: "/tmp/ssh-a" })).not.toBe(
+    computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: "/tmp/ssh-b" })
+  )
 })
 
 test("AcpBrokerServer shares one upstream across concurrent clients, isolates sessions, and skips redundant config RPCs", async () => {
@@ -614,7 +641,7 @@ test("AcpBackend falls back transparently to direct subprocess when broker is un
   expect(await backend.runSingle("fallback-ok")).toBe(`echo:${backend.sessionId}:fallback-ok`)
 })
 
-test("AcpBrokerServer preserves attaching client HOME/XDG env and rejects conflicting live session/load", async () => {
+test("AcpBrokerServer isolates execution env mismatches via fallback and rejects conflicting live session/load", async () => {
   const dir = makeTempDir()
   const homeA = join(dir, "home-a")
   const homeB = join(dir, "home-b")
@@ -625,8 +652,28 @@ test("AcpBrokerServer preserves attaching client HOME/XDG env and rejects confli
   const socketPath = join(dir, "ctx.sock")
   const { counterPath, logPath, scriptPath } = writeFakeAcpAgent(dir)
 
-  const envA: NodeJS.ProcessEnv = { ...process.env, HOME: homeA, XDG_DATA_HOME: xdgA }
-  const envB: NodeJS.ProcessEnv = { ...process.env, HOME: homeB, XDG_DATA_HOME: xdgB }
+  const envA: NodeJS.ProcessEnv = {
+    ...process.env,
+    GH_TOKEN: "token-a",
+    HOME: homeA,
+    XDG_DATA_HOME: xdgA,
+  }
+  const envASiblingTab: NodeJS.ProcessEnv = {
+    ...envA,
+    OSC7577_TOKEN: "pane-sibling",
+    REX_BLOCK: "block:sibling",
+    STARSHIP_SESSION_KEY: "sibling-key",
+  }
+  const envB: NodeJS.ProcessEnv = {
+    ...process.env,
+    GH_TOKEN: "token-b",
+    HOME: homeB,
+    XDG_DATA_HOME: xdgB,
+  }
+  const envSameHomeDifferentToken: NodeJS.ProcessEnv = {
+    ...envA,
+    GH_TOKEN: "token-different",
+  }
 
   const server = new AcpBrokerServer({
     allowCustomCommands: true,
@@ -646,6 +693,25 @@ test("AcpBrokerServer preserves attaching client HOME/XDG env and rejects confli
   })
   cleanups.push(() => a.dispose())
   await a.start()
+  expect(a.usingBroker).toBe(true)
+
+  // Sibling tab with different pane-local UI vars shares the same warm broker pool.
+  const sibling = new AcpBackend({
+    agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
+    broker: {
+      agentId: "agy",
+      command: [process.execPath, scriptPath],
+      env: envASiblingTab,
+      socketPath,
+    },
+    cwd: dir,
+    env: envASiblingTab,
+    stateFile: false,
+  })
+  cleanups.push(() => sibling.dispose())
+  await sibling.start()
+  expect(sibling.usingBroker).toBe(true)
+  expect(readFileSync(counterPath, "utf8").trim()).toBe("1")
 
   // Another client attempting to load A's live session must be rejected without stealing A's ownership.
   const thief = new AcpBackend({
@@ -664,7 +730,24 @@ test("AcpBrokerServer preserves attaching client HOME/XDG env and rejects confli
   await a.loadSession(a.sessionId)
   expect(await a.runSingle("after-self-reload")).toBe(`echo:${a.sessionId}:after-self-reload`)
 
-  // Client B attaches on the same socket with a distinct HOME/XDG_DATA_HOME; broker spawns an isolated upstream with B's env.
+  // Client with different GH_TOKEN (even same HOME/XDG) is rejected by broker and safely falls back to a direct subprocess with its own token.
+  const c = new AcpBackend({
+    agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
+    broker: {
+      agentId: "agy",
+      command: [process.execPath, scriptPath],
+      env: envSameHomeDifferentToken,
+      socketPath,
+    },
+    cwd: dir,
+    env: envSameHomeDifferentToken,
+    stateFile: false,
+  })
+  cleanups.push(() => c.dispose())
+  await c.start()
+  expect(c.usingBroker).toBe(false)
+
+  // Client with different HOME/XDG on the same explicit socket also falls back cleanly with its own HOME/XDG.
   const b = new AcpBackend({
     agent: { command: [process.execPath, scriptPath], id: "agy", label: "agy" },
     broker: { agentId: "agy", command: [process.execPath, scriptPath], env: envB, socketPath },
@@ -674,15 +757,19 @@ test("AcpBrokerServer preserves attaching client HOME/XDG env and rejects confli
   })
   cleanups.push(() => b.dispose())
   await b.start()
+  expect(b.usingBroker).toBe(false)
 
-  expect(readFileSync(counterPath, "utf8").trim()).toBe("2")
+  expect(readFileSync(counterPath, "utf8").trim()).toBe("3")
   const events = readEvents(logPath)
   const spawn1Init = events.find((e) => e.spawnId === 1 && e.method === "initialize")
   const spawn2Init = events.find((e) => e.spawnId === 2 && e.method === "initialize")
+  const spawn3Init = events.find((e) => e.spawnId === 3 && e.method === "initialize")
+  expect(spawn1Init?.ghToken).toBe("token-a")
   expect(spawn1Init?.home).toBe(homeA)
-  expect(spawn1Init?.xdgDataHome).toBe(xdgA)
-  expect(spawn2Init?.home).toBe(homeB)
-  expect(spawn2Init?.xdgDataHome).toBe(xdgB)
+  expect(spawn2Init?.ghToken).toBe("token-different")
+  expect(spawn3Init?.ghToken).toBe("token-b")
+  expect(spawn3Init?.home).toBe(homeB)
+  expect(spawn3Init?.xdgDataHome).toBe(xdgB)
 })
 
 test("AcpBrokerServer rejects non-agy commands by default so clients fall back safely", async () => {

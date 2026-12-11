@@ -28,7 +28,7 @@ import {
 } from "node:fs"
 import { createConnection, createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
-import { basename, delimiter, dirname, isAbsolute, join } from "pathe"
+import { basename, delimiter, dirname, join } from "pathe"
 
 export const ACP_BROKER_PROTOCOL_VERSION = 1
 export const DEFAULT_ACP_BROKER_IDLE_MS = 30 * 60_000
@@ -37,16 +37,6 @@ const PING_METHOD = "zaly/broker_ping"
 const CONNECT_TIMEOUT_MS = 300
 const SPAWN_WAIT_TIMEOUT_MS = 1800
 const EARLY_UPDATE_TTL_MS = 3000
-
-const POOL_ENV_CONTEXT_KEYS = [
-  "HOME",
-  "XDG_CONFIG_HOME",
-  "XDG_DATA_HOME",
-  "XDG_STATE_HOME",
-] as const
-
-type PoolEnvContextKey = (typeof POOL_ENV_CONTEXT_KEYS)[number]
-type PoolEnvContext = Partial<Record<PoolEnvContextKey, string>>
 
 const SESSION_SCOPED_METHODS = new Set([
   "session/close",
@@ -58,22 +48,44 @@ const SESSION_SCOPED_METHODS = new Set([
 ])
 
 /**
- * Pane- or invocation-local environment variables stripped from the shared
- * broker process so one tab's identity never leaks into another tab's hooks.
+ * Purely pane- or shell-invocation-local UI/prompt variables stripped from the
+ * shared broker process (and excluded from the execution environment digest) so
+ * sibling terminal tabs share a warm broker while any execution- or credential-
+ * bearing env difference isolates onto its own broker/direct subprocess.
  */
 const STRIPPED_BROKER_ENV_KEYS = [
   "AGENT",
   "AI_AGENT",
+  "KITTY_WINDOW_ID",
+  "MISE_SHELL",
   "OLDPWD",
+  "OSC7577_TOKEN",
   "PWD",
   "REX_BLOCK",
   "REX_SESSION",
   "REX_WINDOW",
   "SHLVL",
+  "STARSHIP_SESSION_KEY",
+  "STARSHIP_SHELL",
   "TERM_SESSION_ID",
+  "TMUX",
+  "TMUX_PANE",
+  "WEZTERM_PANE",
+  "WINDOWID",
   "ZALY",
   "ZALY_ACP_AGENT",
+  "ZALY_ACP_BROKER",
+  "ZALY_ACP_BROKER_IDLE_MS",
+  "ZALY_ACP_BROKER_SOCKET",
   "ZALY_CLIENT",
+  "_",
+  "__MISE_DIFF",
+  "__MISE_ORIG_PATH",
+  "__MISE_SESSION",
+  "__MISE_SHIM",
+  "__MISE_SHIM_FALLBACK_CHAIN",
+  "__MISE_ZSH_CHPWD_RAN",
+  "__MISE_ZSH_PRECMD_RUN",
 ] as const
 
 /**
@@ -290,51 +302,26 @@ export function computeAgyBrokerFingerprint(opts: {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16)
 }
 
-function extractPoolEnvContext(env: NodeJS.ProcessEnv = process.env): PoolEnvContext {
-  const ctx: PoolEnvContext = {}
-  for (const key of POOL_ENV_CONTEXT_KEYS) {
-    const val = env[key]
-    if (typeof val === "string" && val.length > 0) {
-      ctx[key] = val
-    }
-  }
-  return ctx
-}
-
-function parsePoolEnvContext(raw: unknown): PoolEnvContext | undefined {
-  if (!isObject(raw)) return undefined
-  const allowed = new Set<string>(POOL_ENV_CONTEXT_KEYS)
-  for (const key of Object.keys(raw)) {
-    if (!allowed.has(key)) return undefined
-  }
-  const ctx: PoolEnvContext = {}
-  for (const key of POOL_ENV_CONTEXT_KEYS) {
-    const val = raw[key]
-    if (val === undefined) continue
-    if (typeof val !== "string" || val.length === 0 || /[\0\r\n]/.test(val) || !isAbsolute(val)) {
-      return undefined
-    }
-    ctx[key] = val
-  }
-  return ctx
-}
-
-function applyPoolEnvContext(baseEnv: NodeJS.ProcessEnv, ctx: PoolEnvContext): NodeJS.ProcessEnv {
-  const next: NodeJS.ProcessEnv = { ...baseEnv }
-  for (const key of POOL_ENV_CONTEXT_KEYS) {
-    const val = ctx[key]
-    if (val === undefined) delete next[key]
-    else next[key] = val
-  }
-  return next
+/**
+ * Compute a digest over the entire execution environment after stripping only
+ * pane-/shell-UI-local variables. Any difference in credentials, tokens,
+ * `SSH_AUTH_SOCK`, `GH_TOKEN`, `KUBECONFIG`, `HOME`, `XDG_*`, `PATH`, etc.
+ * produces a different digest and therefore a distinct broker/fallback.
+ */
+export function computeBrokerEnvDigest(env: NodeJS.ProcessEnv = process.env): string {
+  const clean = buildBrokerEnv(env)
+  const entries = Object.entries(clean)
+    .filter((pair): pair is [string, string] => typeof pair[1] === "string")
+    .toSorted(([a], [b]) => a.localeCompare(b))
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex").slice(0, 24)
 }
 
 function brokerSocketHash(env: NodeJS.ProcessEnv): string {
   const entry = process.argv[1] ?? ""
   const stamp = entry ? statToken(entry) : "unknown"
-  const envContext = extractPoolEnvContext(env)
+  const envDigest = computeBrokerEnvDigest(env)
   return createHash("sha256")
-    .update(JSON.stringify({ envContext, protocol: ACP_BROKER_PROTOCOL_VERSION, stamp }))
+    .update(JSON.stringify({ envDigest, protocol: ACP_BROKER_PROTOCOL_VERSION, stamp }))
     .digest("hex")
     .slice(0, 8)
 }
@@ -354,8 +341,9 @@ function ensurePrivateDir(dir: string): void {
 
 /**
  * Resolve a short, private Unix domain socket path (<100 bytes on both Linux
- * and macOS) versioned by the current Zaly code stamp and HOME/XDG context so
- * upgrades and isolated profiles each get their own broker seamlessly.
+ * and macOS) versioned by the current Zaly code stamp and full execution
+ * environment digest so upgrades and distinct execution environments are
+ * automatically isolated onto separate brokers.
  */
 export function resolveBrokerSocketPath(
   opts: { env?: NodeJS.ProcessEnv; socketPath?: string } = {}
@@ -443,7 +431,6 @@ type BrokerClientConn = {
 class UpstreamPool {
   readonly agentId: string
   readonly command: string[]
-  readonly contextKey: string
   readonly key: string
   readonly clients = new Set<BrokerClientConn>()
   draining = false
@@ -472,7 +459,6 @@ class UpstreamPool {
   constructor(opts: {
     agentId: string
     command: string[]
-    contextKey: string
     env: NodeJS.ProcessEnv
     idleTimeoutMs: number
     key: string
@@ -481,7 +467,6 @@ class UpstreamPool {
   }) {
     this.agentId = opts.agentId
     this.command = opts.command
-    this.contextKey = opts.contextKey
     this.key = opts.key
     this.#env = opts.env
     this.#idleTimeoutMs = opts.idleTimeoutMs
@@ -1155,6 +1140,7 @@ export class AcpBrokerServer {
   readonly socketPath: string
   readonly #allowCustomCommands: boolean
   readonly #env: NodeJS.ProcessEnv
+  readonly #envDigest: string
   readonly #idleTimeoutMs: number
   readonly #logger?: Logger
   #server?: Server
@@ -1169,6 +1155,7 @@ export class AcpBrokerServer {
     this.socketPath = opts.socketPath
     this.#allowCustomCommands = opts.allowCustomCommands === true
     this.#env = buildBrokerEnv(opts.env)
+    this.#envDigest = computeBrokerEnvDigest(this.#env)
     this.#idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_ACP_BROKER_IDLE_MS
     this.#logger = opts.logger
   }
@@ -1316,14 +1303,19 @@ export class AcpBrokerServer {
     }
     const agentId = typeof params.agentId === "string" ? params.agentId : ""
     const fingerprint = typeof params.fingerprint === "string" ? params.fingerprint : ""
+    const envDigest = typeof params.envDigest === "string" ? params.envDigest : ""
     const rawCommand = Array.isArray(params.command) ? params.command : []
     const command = rawCommand.filter((v): v is string => typeof v === "string" && v.length > 0)
-    const envContext =
-      params.envContext !== undefined
-        ? parsePoolEnvContext(params.envContext)
-        : extractPoolEnvContext(this.#env)
-    if (!agentId || !fingerprint || command.length === 0 || !envContext) {
+    if (!agentId || !fingerprint || !envDigest || command.length === 0) {
       writeLine(client.socket, formatBrokerError(id, -32_602, "Invalid broker_attach parameters"))
+      client.socket.end()
+      return
+    }
+    if (envDigest !== this.#envDigest) {
+      writeLine(
+        client.socket,
+        formatBrokerError(id, -32_003, "Execution environment mismatch with shared ACP broker")
+      )
       client.socket.end()
       return
     }
@@ -1336,32 +1328,23 @@ export class AcpBrokerServer {
       return
     }
 
-    const contextKey = createHash("sha256")
-      .update(JSON.stringify(envContext))
-      .digest("hex")
-      .slice(0, 16)
     const poolKey = createHash("sha256")
-      .update(JSON.stringify({ agentId, command, contextKey, fingerprint }))
+      .update(JSON.stringify({ agentId, command, envDigest, fingerprint }))
       .digest("hex")
       .slice(0, 24)
 
     let pool = this.#pools.get(poolKey)
     if (!pool || pool.disposed) {
-      // Rotate out older pools for the same agent + HOME/XDG context once their live clients disconnect.
+      // Rotate out older pools for the same agent once their live clients disconnect.
       for (const existing of this.#pools.values()) {
-        if (
-          existing.agentId === agentId &&
-          existing.contextKey === contextKey &&
-          existing.key !== poolKey
-        ) {
+        if (existing.agentId === agentId && existing.key !== poolKey) {
           existing.markDraining()
         }
       }
       pool = new UpstreamPool({
         agentId,
         command,
-        contextKey,
-        env: applyPoolEnvContext(this.#env, envContext),
+        env: this.#env,
         idleTimeoutMs: this.#idleTimeoutMs,
         key: poolKey,
         logger: this.#logger,
@@ -1460,12 +1443,12 @@ async function sendHandshake(
   method: string,
   params: unknown,
   timeoutMs = 1000
-): Promise<{ buffered: string; ok: boolean }> {
+): Promise<{ buffered: string; ok: boolean; rejected: boolean }> {
   return await new Promise((resolve) => {
     let buf = ""
     const timer = setTimeout(() => {
       cleanup()
-      resolve({ buffered: "", ok: false })
+      resolve({ buffered: "", ok: false, rejected: false })
     }, timeoutMs)
     timer.unref()
 
@@ -1478,14 +1461,18 @@ async function sendHandshake(
       cleanup()
       try {
         const parsed = JSON.parse(line) as JsonRpcResponse
-        resolve({ buffered: rest, ok: !parsed.error && Boolean(parsed.result) })
+        resolve({
+          buffered: rest,
+          ok: !parsed.error && Boolean(parsed.result),
+          rejected: Boolean(parsed.error),
+        })
       } catch {
-        resolve({ buffered: "", ok: false })
+        resolve({ buffered: "", ok: false, rejected: false })
       }
     }
     const onClose = () => {
       cleanup()
-      resolve({ buffered: "", ok: false })
+      resolve({ buffered: "", ok: false, rejected: false })
     }
     const cleanup = () => {
       clearTimeout(timer)
@@ -1555,33 +1542,41 @@ export async function connectAcpBroker(
     hasElicitation: opts.hasElicitation,
   })
 
-  const envContext = extractPoolEnvContext(env)
+  const envDigest = computeBrokerEnvDigest(env)
 
-  const tryAttach = async (): Promise<{ buffered: string; socket: Socket } | undefined> => {
+  const tryAttach = async (): Promise<
+    | { buffered: string; kind: "attached"; socket: Socket }
+    | { kind: "rejected" }
+    | { kind: "unavailable" }
+  > => {
     let socket: Socket
     try {
       socket = await openSocket(socketPath)
     } catch {
-      return undefined
+      return { kind: "unavailable" }
     }
     const res = await sendHandshake(socket, ATTACH_METHOD, {
       agentId: opts.agentId,
       command: resolvedCommand,
-      envContext,
+      envDigest,
       fingerprint,
       protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
     })
     if (!res.ok) {
       socket.destroy()
-      return undefined
+      return { kind: res.rejected ? "rejected" : "unavailable" }
     }
-    return { buffered: res.buffered, socket }
+    return { buffered: res.buffered, kind: "attached", socket }
   }
 
   const existing = await tryAttach()
-  if (existing) {
+  if (existing.kind === "attached") {
     opts.logger?.debug(`[acp] attached to shared broker (${socketPath})`)
-    return existing
+    return { buffered: existing.buffered, socket: existing.socket }
+  }
+  if (existing.kind === "rejected") {
+    opts.logger?.debug("[acp] broker rejected attach; falling back to direct subprocess")
+    return undefined
   }
 
   const idleEnv = env.ZALY_ACP_BROKER_IDLE_MS ? Number(env.ZALY_ACP_BROKER_IDLE_MS) : undefined
@@ -1608,9 +1603,13 @@ export async function connectAcpBroker(
     delayMs = Math.min(60, delayMs + 10)
     // oxlint-disable-next-line no-await-in-loop
     const attached = await tryAttach()
-    if (attached) {
+    if (attached.kind === "attached") {
       opts.logger?.debug(`[acp] started and attached to shared broker (${socketPath})`)
-      return attached
+      return { buffered: attached.buffered, socket: attached.socket }
+    }
+    if (attached.kind === "rejected") {
+      opts.logger?.debug("[acp] broker rejected attach; falling back to direct subprocess")
+      return undefined
     }
   }
 

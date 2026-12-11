@@ -1339,6 +1339,7 @@ test("/agent live-switches ACP backends (e.g. agy -> claude) and preserves confi
     notify,
     pick: vi.fn(),
     renderer: { terminal: { mouse: false } },
+    state: { busy: false },
     switchAcpAgent,
     withLoading: async <T>(fn: () => Promise<T>) => fn(),
   } as unknown as App
@@ -1367,6 +1368,45 @@ test("/agent live-switches ACP backends (e.g. agy -> claude) and preserves confi
     expect.stringContaining("spawn failed"),
     expect.objectContaining({ level: "error" })
   )
+})
+
+test("/agent switches between local and ACP only when idle, and persists successful changes", async () => {
+  const update = vi.fn(async () => {})
+  const switchToLocal = vi.fn(async () => {})
+  const switchAcpAgent = vi.fn(async () => ({}))
+  const state = { busy: false, tasks: [] as string[] }
+  const target = {
+    acp: undefined as undefined | { agent: { id: string }; bridgeTools: string[] },
+    ctx: { $: {}, config: { update } },
+    notify: vi.fn(),
+    renderer: { terminal: { mouse: false } },
+    state,
+    switchAcpAgent,
+    switchToLocal,
+    withLoading: async <T>(fn: () => Promise<T>) => fn(),
+  }
+  const action = appActions({ app: target as unknown as App })["agent.switch"]
+  if (typeof action === "function" || !action.fn) throw new Error("missing action")
+  const run = (id: string) => action.fn!({ args: { target: id } } as never)
+  state.tasks.push("running")
+  await run("claude")
+  expect(switchAcpAgent).not.toHaveBeenCalled()
+  state.tasks = []
+  await run("claude")
+  expect(switchAcpAgent).toHaveBeenCalledWith("claude", { agentTools: undefined })
+  expect(update).toHaveBeenCalledWith({ agent: "claude" }, "user")
+  update.mockClear()
+  target.acp = { agent: { id: "claude" }, bridgeTools: [] }
+  state.busy = true
+  await run("local")
+  expect(switchToLocal).not.toHaveBeenCalled()
+  state.busy = false
+  switchToLocal.mockRejectedValueOnce(new Error("init failed"))
+  await run("local")
+  expect(update).not.toHaveBeenCalled()
+  await run("local")
+  expect(switchToLocal).toHaveBeenCalledTimes(2)
+  expect(update).toHaveBeenCalledWith({ agent: "local" }, "user")
 })
 
 test("AcpBackend advertises form elicitation when handled, routes ask_question roundtrips, populates answer summary, and aborts on stop", async () => {

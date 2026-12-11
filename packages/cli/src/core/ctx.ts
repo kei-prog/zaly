@@ -171,6 +171,8 @@ export class CliContext extends BaseLogger {
   }
 
   get effectiveAgent(): string | undefined {
+    if (this.#acp) return this.#acp.agent.id
+    if (this.#agent) return undefined
     if (this.flags.local === true) return undefined
     const flag = this.flags.agent?.trim()
     if (flag) {
@@ -186,6 +188,8 @@ export class CliContext extends BaseLogger {
   }
 
   get isAcp(): boolean {
+    if (this.#acp) return true
+    if (this.#agent) return false
     if (this.flags.local === true) return false
     const flag = this.flags.agent?.trim()
     if (flag && ["local", "none", "zaly"].includes(flag.toLowerCase())) return false
@@ -223,6 +227,18 @@ export class CliContext extends BaseLogger {
   set agent(agent: Agent) {
     this.#agent = agent
     void this.events.emit("agent", { agent })
+  }
+
+  async releaseLocalAgent(): Promise<void> {
+    const agent = this.#agent
+    const session = agent?.session ?? (await this.#cache.get("session"))
+    this.#agent = undefined
+    this.#cache.forget("session")
+    try {
+      await Promise.all([agent?.dispose(), this.#plugins?.dispose()])
+    } finally {
+      await session?.close()
+    }
   }
 
   async session(spec?: AgentOptions["session"]): Promise<Session> {

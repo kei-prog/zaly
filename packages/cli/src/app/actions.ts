@@ -259,76 +259,45 @@ export function appActions({ app }: { app: App }) {
         }
         if (!picked) return
 
-        if (picked.agentId === "local") {
-          await app.ctx.config.update({ agent: "local" }, "user")
-          app.notify(
-            acp
-              ? "Default set to **local** (non-ACP Zaly). Restart `zaly` (or launch `zaly --local` anytime)."
-              : "Default set to **local** (non-ACP Zaly).",
-            { level: "info" }
-          )
+        if (app.switching || app.state.busy || app.state.tasks?.length) {
+          app.notify("Wait for the current work to finish before switching agents.", {
+            level: "warn",
+          })
           return
         }
-
-        const configPatch =
-          picked.agentTools !== undefined
-            ? { agent: picked.agentId, agentTools: picked.agentTools }
-            : { agent: picked.agentId }
-
-        if (acp) {
-          if (acp.agent.id === picked.agentId) {
-            await app.ctx.config.update(configPatch, "user")
-            if (picked.agentTools !== undefined) {
-              const configured = app.ctx.$.agentTools
-              const target =
-                picked.agentTools && Array.isArray(configured) && configured.length > 0
-                  ? configured
-                  : picked.agentTools
-              await app.withLoading(() => acp.setBridgeTools(target))
-              app.notify(
-                picked.agentTools
-                  ? `Switched to **${picked.name}** (\`${acp.bridgeTools.join(", ")}\`) and saved as default.`
-                  : `Switched to **${picked.name}** (Zaly tools off) and saved as default.`,
-                { level: "info" }
-              )
-              return
+        const { agentId, agentTools, name } = picked
+        const patch = agentTools === undefined ? { agent: agentId } : { agent: agentId, agentTools }
+        const configured = app.ctx.$.agentTools
+        const tools =
+          agentTools && Array.isArray(configured) && configured.length ? configured : agentTools
+        app.switching = true
+        try {
+          let suffix = ""
+          await app.withLoading(async () => {
+            if (agentId === "local") {
+              if (acp) await app.switchToLocal()
+            } else if (acp?.agent.id === agentId) {
+              if (tools !== undefined) await acp.setBridgeTools(tools)
+            } else {
+              const next = await app.switchAcpAgent(agentId, { agentTools: tools })
+              if (next.currentModelId) suffix = ` (\`${next.currentModelId}\`)`
             }
-            app.notify(`Already connected to **${picked.name}** and saved as default.`, {
-              level: "info",
+          })
+          try {
+            await app.ctx.config.update(patch, "user")
+          } catch (error) {
+            app.notify(`Using **${name}**, but could not save the default: ${String(error)}`, {
+              level: "warn",
             })
             return
           }
-
-          const configured = app.ctx.$.agentTools
-          let targetTools: boolean | readonly string[] | undefined
-          if (picked.agentTools !== undefined) {
-            targetTools =
-              picked.agentTools && Array.isArray(configured) && configured.length > 0
-                ? configured
-                : picked.agentTools
-          }
-
-          try {
-            const next = await app.withLoading(() =>
-              app.switchAcpAgent(picked.agentId, { agentTools: targetTools })
-            )
-            await app.ctx.config.update(configPatch, "user")
-            const modelSuffix = next.currentModelId ? ` (\`${next.currentModelId}\`)` : ""
-            app.notify(`Switched to **${picked.name}**${modelSuffix} and saved as default.`, {
-              level: "info",
-            })
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error)
-            app.notify(`Failed to switch to **${picked.name}**:\n${msg}`, { level: "error" })
-          }
-          return
+          app.notify(`Using **${name}**${suffix} and saved as default.`, { level: "info" })
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error)
+          app.notify(`Failed to switch to **${name}**:\n${msg}`, { level: "error" })
+        } finally {
+          app.switching = false
         }
-
-        await app.ctx.config.update(configPatch, "user")
-        app.notify(
-          `Default set to **${picked.name}**. Restart \`zaly\` (or launch \`zaly --agent ${picked.agentId}\`).`,
-          { level: "info" }
-        )
       },
     }),
     "agent.tasks": defineAction({

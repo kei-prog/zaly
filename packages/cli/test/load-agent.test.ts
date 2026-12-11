@@ -114,3 +114,22 @@ test("explicit tools and prompt providers override the CLI defaults", async () =
     expect(load).not.toHaveBeenCalled()
   })
 })
+
+test("releasing local mode detaches model listeners and starts a fresh session on return", async () => {
+  await withContext(async (ctx) => {
+    ctx.flags = { ...ctx.flags, agent: "claude" }
+    const first = mockModel([])
+    const { agent } = await loadAgent(ctx, { model: first, session: {} })
+    expect(ctx.isAcp).toBe(false)
+    const previous = agent.session
+    const models = await ctx.models()
+    await ctx.releaseLocalAgent()
+    expect(ctx.$agent).toBeUndefined()
+    const second = mockModel([])
+    models.active = second
+    expect(agent.model).toBe(first)
+    const { agent: next } = await loadAgent(ctx, { model: second, session: {} })
+    expect(next.session).not.toBe(previous)
+    expect(next.model).toBe(second)
+  })
+})

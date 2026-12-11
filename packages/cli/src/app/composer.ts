@@ -136,6 +136,7 @@ export class Composer {
   }
 
   validate(value: string): boolean {
+    if (this.#app.switching) return false
     const ctx = this.ctx({ value })
     for (const plugin of this.plugins("validate", ctx)) {
       if (plugin === false) break
@@ -186,11 +187,10 @@ export class Composer {
   }
 
   get ui() {
-    const cliCtx = this.#app.ctx as App["ctx"] | undefined
-    const agentLabel = cliCtx?.effectiveAgent ?? cliCtx?.flags.agent?.trim() ?? ""
-    const placeholder = cliCtx?.isAcp
-      ? ` Ask ${agentLabel || "agent"} anything… (/ for actions)`
-      : " Ask zaly anything… (/ for actions)"
+    const placeholder = toAccessor(() => {
+      const name = this.#app.state.agentName ?? "zaly"
+      return ` Ask ${name} anything… (/ for actions)`
+    })
     const ret = (this.#input = input({
       canAttach: (att) => {
         if (this.#app.acp) return att.type === "image" && this.#app.acp.supportsImage

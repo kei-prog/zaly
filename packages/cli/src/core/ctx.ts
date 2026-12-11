@@ -241,6 +241,12 @@ export class CliContext extends BaseLogger {
     }
   }
 
+  async startLocalSession(): Promise<Session> {
+    // ACP startup flags can refer to an external session. Always use a fresh managed file.
+    const { loadSession } = await import("@zaly/agent/session")
+    return this.session(await loadSession())
+  }
+
   async session(spec?: AgentOptions["session"]): Promise<Session> {
     if (spec !== undefined) this.#cache.forget("session")
     if (this.#agent) return this.#agent.session

@@ -561,8 +561,7 @@ export class App {
     const prev = this.acp
     if (!prev) return
     try {
-      // Never interpret the ACP session id passed at startup as a local session.
-      await this.ctx.session({})
+      await this.ctx.startLocalSession()
       await this.ctx.plugins.load()
       await this.#prepareLocal()
     } catch (error) {

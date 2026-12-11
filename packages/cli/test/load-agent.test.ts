@@ -1,6 +1,8 @@
 import type { State } from "@zaly/config"
 
+import { loadSession } from "@zaly/agent/session"
 import { JsonFile } from "@zaly/shared/json"
+import { zalyPaths } from "@zaly/shared/paths"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "pathe"
@@ -132,4 +134,30 @@ test("releasing local mode detaches model listeners and starts a fresh session o
     expect(next.session).not.toBe(previous)
     expect(next.model).toBe(second)
   })
+})
+
+test("switching from an external session saves a new local conversation that can be reopened", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-local-switch-"))
+  const original = Object.getOwnPropertyDescriptor(zalyPaths, "sessions")!
+  Object.defineProperty(zalyPaths, "sessions", { configurable: true, get: () => dir })
+  try {
+    await withContext(async (ctx) => {
+      ctx.flags = { agent: "agy", session: "external-session" }
+      const session = await ctx.startLocalSession()
+      const { agent } = await loadAgent(ctx, { model: mockModel([]) })
+      expect(agent.session).toBe(session)
+      expect(session.path).toContain(dir)
+      await session.add({ content: "saved after switch", role: "user", ts: Date.now() })
+      await ctx.releaseLocalAgent()
+      const reopened = await loadSession({ path: session.path })
+      try {
+        expect(reopened.messages[0]?.content).toBe("saved after switch")
+      } finally {
+        await reopened.close()
+      }
+    })
+  } finally {
+    Object.defineProperty(zalyPaths, "sessions", original)
+    rmSync(dir, { force: true, recursive: true })
+  }
 })

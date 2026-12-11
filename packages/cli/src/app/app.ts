@@ -17,6 +17,7 @@ import { CopyHistory } from "./copy-history.ts"
 import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
 import { BtwController } from "./widgets/btw.ts"
+import { createReasoningVisibility } from "./widgets/reasoning.ts"
 import { ThreadSummaryController } from "./widgets/thread-summary.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
@@ -46,6 +47,7 @@ export class App {
   #toolHistory = new ToolHistory()
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
+  #reasoningVisibility: ReturnType<typeof createReasoningVisibility>
   #programStatus?: { dispose: () => void }
   #btw?: BtwController
   #threadSummary?: ThreadSummaryController
@@ -66,6 +68,7 @@ export class App {
       },
       { equals: { usage: false } }
     )
+    this.#reasoningVisibility = createReasoningVisibility(this.ctx.config)
     this.ctx.config.on("refresh", () => (this.#state.footer = structuredClone(ctx.$.ui.footer)))
   }
 
@@ -134,6 +137,14 @@ export class App {
 
   get btw(): BtwController | undefined {
     return this.#btw
+  }
+
+  get showReasoning(): boolean {
+    return this.#reasoningVisibility.get()
+  }
+
+  setShowReasoning(visible: boolean): void {
+    this.#reasoningVisibility.set(visible)
   }
 
   /** True if bootstrapping is complete and the app is interactive. */

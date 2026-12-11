@@ -7,6 +7,7 @@ import { reasoningLevels } from "@zaly/ai"
 import { prettyPath } from "@zaly/shared"
 import { defineAction } from "@zaly/tui"
 import { getCopyHistory } from "./copy-history.ts"
+import { shouldShowReasoning } from "./widgets/reasoning.ts"
 
 export type AppAction = keyof ReturnType<typeof appActions>
 
@@ -720,6 +721,52 @@ export function appActions({ app }: { app: App }) {
         await pickTheme(app)
       },
     },
+    "app.thinking": defineAction({
+      args: {
+        mode: {
+          desc: "toggle, on, off, show, or hide",
+          positional: true,
+          type: "string",
+        },
+        save: {
+          desc: "Also save as default in user config.json",
+          short: "s",
+          type: "boolean",
+        },
+      },
+      cmd: "thinking",
+      desc: "Show or hide agent thinking / reasoning messages.",
+      fn: async ({ args }) => {
+        const currentlyOn = shouldShowReasoning(app)
+        const rawMode = args?.mode?.trim().toLowerCase()
+        let enable: boolean
+        if (!rawMode || rawMode === "toggle") {
+          enable = !currentlyOn
+        } else if (rawMode === "on" || rawMode === "show") {
+          enable = true
+        } else if (rawMode === "off" || rawMode === "hide" || rawMode === "hidden") {
+          enable = false
+        } else {
+          app.notify(
+            `Unknown thinking option \`${rawMode}\`. Use \`toggle\`, \`on\`, \`off\`, \`show\`, or \`hide\`.`,
+            { level: "warn" }
+          )
+          return
+        }
+        app.setShowReasoning(enable)
+        const saveDefault = args?.save === true
+        if (saveDefault) {
+          await app.ctx.config.update({ ui: { reasoning: enable } }, "user")
+        }
+        const suffix = saveDefault ? " (saved as default)" : " (this session)"
+        app.notify(
+          enable
+            ? `Thinking messages **shown**${suffix}.`
+            : `Thinking messages **hidden**${suffix}.`,
+          { level: "info" }
+        )
+      },
+    }),
     "composer.edit": {
       cmd: "edit",
       desc: "Edit the draft in an external editor.",

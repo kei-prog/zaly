@@ -19,7 +19,7 @@ import { text } from "@zaly/tui/widgets/text"
 import { BtwBranch, createDefaultBtwTransportFactory } from "../btw.ts"
 import { assistantMessage } from "./assistant.ts"
 import { bubble } from "./bubble.ts"
-import { reasoningMessage } from "./reasoning.ts"
+import { reasoningMessage, shouldShowReasoning } from "./reasoning.ts"
 
 const BTW_OVERLAY_Z_INDEX = 55
 const BTW_CHROME_ROWS = 11
@@ -117,8 +117,12 @@ function buildToolRows(tools: () => readonly BtwToolItem[]): Node {
   )
 }
 
-function buildAssistantNode(entry: BtwAssistantEntry, cwd: string): Node {
-  const hasReasoning = memo(() => entry.reasoning.get().trim().length > 0)
+function buildAssistantNode(
+  entry: BtwAssistantEntry,
+  cwd: string,
+  showReasoning: () => boolean
+): Node {
+  const hasReasoning = memo(() => showReasoning() && entry.reasoning.get().trim().length > 0)
   const hasTools = memo(() => entry.tools.get().length > 0)
   const hasText = memo(() => entry.text.get().length > 0)
   const hasError = memo(() => Boolean(entry.error.get()))
@@ -173,11 +177,11 @@ function buildAssistantNode(entry: BtwAssistantEntry, cwd: string): Node {
   )
 }
 
-function buildEntryNode(entry: BtwEntry, cwd: string): Node {
+function buildEntryNode(entry: BtwEntry, cwd: string, showReasoning: () => boolean): Node {
   if (entry.kind === "user") {
     return bubble({ style: "user" }, text(entry.text))
   }
-  return buildAssistantNode(entry, cwd)
+  return buildAssistantNode(entry, cwd, showReasoning)
 }
 
 interface BtwTranscriptPaneState {
@@ -188,6 +192,7 @@ interface BtwTranscriptPaneState {
   offset: () => number
   queuedCount: () => number
   revision: () => number
+  showReasoning: () => boolean
 }
 
 /**
@@ -230,6 +235,7 @@ class BtwTranscriptPane extends Box<BtwTranscriptPaneState> {
 
   protected override async _render(ctx: RenderCtx): Promise<string[]> {
     void this.state.revision()
+    void this.state.showReasoning()
     const width = Math.max(16, ctx.width)
     const [rawBodyRows, dividerRows, inputRows] = await Promise.all([
       this.#body.render({ ...ctx, width }),
@@ -677,8 +683,9 @@ export class BtwController {
       )
     )
 
+    const showReasoning = memo(() => shouldShowReasoning(this.#app))
     const transcriptBody = each({
-      children: (entry) => buildEntryNode(entry, cwd),
+      children: (entry) => buildEntryNode(entry, cwd, showReasoning),
       items: activeEntries,
       key: (entry) => entry.id,
     })
@@ -722,6 +729,7 @@ export class BtwController {
         offset: this.#scrollOffset.get,
         queuedCount: activeQueued,
         revision: activeRevision,
+        showReasoning,
         width: "fill",
       },
       transcriptBody,

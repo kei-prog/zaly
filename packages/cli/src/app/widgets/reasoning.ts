@@ -1,6 +1,6 @@
 import type { Accessor, Reactive } from "@zaly/tui"
 
-import { memo, unwrap } from "@zaly/tui"
+import { memo, signal, unwrap } from "@zaly/tui"
 import { markdown } from "@zaly/tui/widgets/markdown"
 import { widget } from "@zaly/tui/widgets/widget"
 import { bubble } from "./bubble.ts"
@@ -17,6 +17,34 @@ import { bubble } from "./bubble.ts"
  * The `content` prop is `Reactive<string>` — pass a signal so each
  * delta-driven write re-renders only this bubble (not the whole stream).
  */
+
+export function createReasoningVisibility(config: {
+  readonly $: { readonly ui: { readonly reasoning: boolean } }
+  readonly on: (event: "refresh" | "update", fn: () => void) => unknown
+}): {
+  readonly get: () => boolean
+  readonly set: (visible: boolean) => void
+} {
+  let baseline = config.$.ui.reasoning
+  const [visible, setVisible] = signal(baseline)
+  const sync = () => {
+    const next = config.$.ui.reasoning
+    if (next !== baseline) {
+      baseline = next
+      setVisible(next)
+    }
+  }
+  config.on("refresh", sync)
+  config.on("update", sync)
+  return { get: visible, set: setVisible }
+}
+
+export function shouldShowReasoning(app: {
+  showReasoning?: boolean
+  $?: { ui?: { reasoning?: boolean } }
+}): boolean {
+  return app.showReasoning ?? app.$?.ui?.reasoning ?? true
+}
 
 export function stripReasoningMarkers(text: string): string {
   return text.replaceAll("<!-- -->", "").trim()

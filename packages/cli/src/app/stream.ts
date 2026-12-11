@@ -9,7 +9,7 @@ import { messageWidgets, sessionNodeWidgets } from "./message.ts"
 import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { compactionMarker } from "./widgets/compaction.ts"
-import { reasoningMessage } from "./widgets/reasoning.ts"
+import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
 import { toolCall, ToolView } from "./widgets/tool.ts"
 
 type StreamingWidget =
@@ -167,6 +167,10 @@ class AgentStream {
   }
 
   onDelta(type: "text" | "reasoning", delta: string): void {
+    if (type === "reasoning" && !shouldShowReasoning(this.app)) {
+      if (this.#active?.type === "reasoning") this.#flushActive()
+      return
+    }
     let active = this.get(type)
     if (!active) {
       const [content, setContent] = signal("")

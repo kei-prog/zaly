@@ -13,7 +13,7 @@ import { getCopyHistory } from "./copy-history.ts"
 import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { bubble } from "./widgets/bubble.ts"
-import { reasoningMessage } from "./widgets/reasoning.ts"
+import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
 import { toolCall, ToolView } from "./widgets/tool.ts"
 import { userMessage } from "./widgets/user.ts"
 
@@ -34,7 +34,7 @@ export function messageWidgets(
   app: App,
   opts: MessageWidgetsOpts = {}
 ): MessageWidgets[] {
-  const reasoning = app.$.ui.reasoning
+  const reasoning = shouldShowReasoning(app)
   const collapsed = new Set(app.$.ui.collapsedTools)
   const copyHistory = getCopyHistory(app)
   const ret: MessageWidgets[] = []

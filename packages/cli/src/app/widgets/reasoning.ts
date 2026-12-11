@@ -18,6 +18,13 @@ import { bubble } from "./bubble.ts"
  * delta-driven write re-renders only this bubble (not the whole stream).
  */
 
+export function shouldShowReasoning(app: {
+  showReasoning?: boolean
+  $?: { ui?: { reasoning?: boolean } }
+}): boolean {
+  return app.showReasoning ?? app.$?.ui?.reasoning ?? true
+}
+
 export function stripReasoningMarkers(text: string): string {
   return text.replaceAll("<!-- -->", "").trim()
 }

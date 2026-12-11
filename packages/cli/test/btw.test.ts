@@ -7,7 +7,7 @@ import type { AppState } from "../src/types.ts"
 import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { stripAnsi } from "@zaly/shared/ansi"
-import { createCtx, createRenderer, createStore } from "@zaly/tui"
+import { createCtx, createRenderer, createStore, signal } from "@zaly/tui"
 import { Picker } from "@zaly/tui/services/picker"
 import { input } from "@zaly/tui/widgets/input"
 import { EventEmitter } from "node:events"
@@ -296,6 +296,7 @@ rl.on("line", async (line) => {
 
 async function createTestAppHarness(opts?: {
   cols?: number
+  reasoning?: boolean
   rows?: number
   transportFactory?: () => Promise<BtwTransport>
 }) {
@@ -327,9 +328,10 @@ async function createTestAppHarness(opts?: {
   const copyHistory = new CopyHistory()
   const notifications: string[] = []
   const yanked: { label?: string; text: string }[] = []
+  const showReasoning = signal(opts?.reasoning ?? defaultSettings.ui.reasoning)
 
   const app = {
-    $: defaultSettings,
+    $: { ...defaultSettings, ui: { ...defaultSettings.ui, reasoning: showReasoning.get() } },
     actions: renderer.actions,
     composer: { input: composerInput, value: "" },
     config: { paths: { cwd: "/tmp/repo" } },
@@ -339,6 +341,12 @@ async function createTestAppHarness(opts?: {
     picker,
     ready: true,
     renderer,
+    setShowReasoning: (visible: boolean) => {
+      showReasoning.set(visible)
+    },
+    get showReasoning() {
+      return showReasoning.get()
+    },
     state,
     yank: async (text: string, yankOpts?: { label?: string }) => {
       yanked.push({ label: yankOpts?.label, text })
@@ -758,5 +766,64 @@ describe("BtwBranch and BtwController overlay UX", () => {
     const large = computeBtwOverlayDimensions(200, 50)
     expect(large.width).toBe(112)
     expect(large.maxBodyRows).toBeGreaterThan(20)
+  })
+
+  test("hides reasoning traces in /btw overlay when ui.reasoning is false and reacts to toggle", async () => {
+    let releasePrompt: (() => void) | undefined
+    const { app, btw, renderer, writer } = await createTestAppHarness({
+      reasoning: false,
+      transportFactory: async () => ({
+        close: async () => {},
+        forked: true,
+        label: "mock",
+        prompt: async (_text, cb) => {
+          cb.onStatus("streaming")
+          cb.onReasoningDelta("private side thought")
+          await new Promise<void>((resolve) => {
+            releasePrompt = resolve
+          })
+          cb.onTextDelta("clean side reply")
+          cb.onStatus("idle")
+          return "clean side reply"
+        },
+        stop: () => {},
+      }),
+    })
+
+    await btw.open({ initialPrompt: "check" })
+    await waitFor(() => expect(releasePrompt).toBeDefined())
+    await renderer.render()
+
+    const pendingOutput = stripAnsi(writer.chunks.join(""))
+    expect(pendingOutput).toContain("Thinking…")
+    expect(pendingOutput).not.toContain("private side thought")
+
+    writer.chunks.length = 0
+    releasePrompt?.()
+    await waitFor(() => expect(btw.activeBranch?.lastAssistantText()).toBe("clean side reply"))
+    await waitFor(() => {
+      const hiddenOutput = stripAnsi(writer.chunks.join(""))
+      expect(hiddenOutput).toContain("clean side reply")
+      expect(hiddenOutput).not.toContain("private side thought")
+    })
+
+    // Toggling reasoning on reveals the buffered reasoning trace immediately.
+    writer.chunks.length = 0
+    app.setShowReasoning(true)
+    await renderer.render()
+    await waitFor(() => {
+      const shownOutput = stripAnsi(writer.chunks.join(""))
+      expect(shownOutput).toContain("private side thought")
+    })
+
+    // Toggling reasoning off hides it again immediately.
+    writer.chunks.length = 0
+    app.setShowReasoning(false)
+    await renderer.render()
+    await waitFor(() => {
+      const rehiddenOutput = stripAnsi(writer.chunks.join(""))
+      expect(rehiddenOutput).toContain("clean side reply")
+      expect(rehiddenOutput).not.toContain("private side thought")
+    })
   })
 })

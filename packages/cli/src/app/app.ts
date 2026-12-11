@@ -1,6 +1,6 @@
 import type { Agent } from "@zaly/agent"
 import type { ConfigManager } from "@zaly/config"
-import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
+import type { ActionDef, Actions, Node, Renderer, Signal, SignalStore } from "@zaly/tui"
 import type { AcpBackend } from "../acp/backend.ts"
 import type { CliContext } from "../core/ctx.ts"
 import type { AppState } from "../types.ts"
@@ -46,6 +46,8 @@ export class App {
   #toolHistory = new ToolHistory()
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
+  #configReasoning: boolean
+  #showReasoning: Signal<boolean>
   #programStatus?: { dispose: () => void }
   #btw?: BtwController
   #threadSummary?: ThreadSummaryController
@@ -66,7 +68,16 @@ export class App {
       },
       { equals: { usage: false } }
     )
-    this.ctx.config.on("refresh", () => (this.#state.footer = structuredClone(ctx.$.ui.footer)))
+    this.#configReasoning = ctx.config.$.ui.reasoning
+    this.#showReasoning = signal(this.#configReasoning)
+    this.ctx.config.on("refresh", () => {
+      this.#state.footer = structuredClone(ctx.$.ui.footer)
+      const nextReasoning = ctx.$.ui.reasoning
+      if (nextReasoning !== this.#configReasoning) {
+        this.#configReasoning = nextReasoning
+        this.#showReasoning.set(nextReasoning)
+      }
+    })
   }
 
   notify: Notifier["notify"] = (msg, opts) => this.#notifier.notify(msg, opts)
@@ -134,6 +145,14 @@ export class App {
 
   get btw(): BtwController | undefined {
     return this.#btw
+  }
+
+  get showReasoning(): boolean {
+    return this.#showReasoning.get()
+  }
+
+  setShowReasoning(visible: boolean): void {
+    this.#showReasoning.set(visible)
   }
 
   /** True if bootstrapping is complete and the app is interactive. */

@@ -382,3 +382,95 @@ test.each(["flush", "reset"] as const)(
     expect(view.nodes).toHaveLength(2)
   }
 )
+
+test("ui.reasoning=false suppresses live native reasoning deltas without splitting text", async () => {
+  const nodes: Node[] = []
+  const ctx = await createCtx({ width: 160 })
+  const agent = Object.assign(new Emitter<AgentEvents>(), {
+    ctx: Object.assign(new Emitter<AgentContextEvents>(), { cwd: process.cwd() }),
+    session: new Emitter<SessionEvents>(),
+  })
+  const app = {
+    $: { ui: { collapsedTools: [], reasoning: false } },
+    agent,
+    ctx: { widgets: new WidgetCollection() },
+    renderer: {
+      stream: {
+        append: (create: () => Node) => {
+          const node = create()
+          nodes.push(node)
+          return node
+        },
+      },
+    },
+  } as unknown as App
+  const stream = attachStream(app)
+  streams.push(stream)
+
+  await agent.emit("stream-event", { event: { delta: "secret thought", type: "reasoning-delta" } })
+  expect(nodes).toHaveLength(0)
+
+  await agent.emit("stream-event", { event: { delta: "Hello ", type: "text-delta" } })
+  await agent.emit("stream-event", { event: { delta: "middle thought", type: "reasoning-delta" } })
+  await agent.emit("stream-event", { event: { delta: "world", type: "text-delta" } })
+  expect(nodes).toHaveLength(1)
+  const rows = await Promise.all(nodes.map((n) => n.render(ctx)))
+  const rendered = stripAnsi(rows.flat().join("\n"))
+  expect(rendered).toContain("Hello world")
+  expect(rendered).not.toContain("secret thought")
+  expect(rendered).not.toContain("middle thought")
+})
+
+test("ACP stream respects ui.reasoning and live showReasoning toggles", async () => {
+  const nodes: Node[] = []
+  const ctx = await createCtx({ width: 160 })
+  let showReasoning = false
+  const acp = Object.assign(new Emitter<{ "stream-event": { event: StreamEvent } }>(), {
+    cwd: process.cwd(),
+  })
+  const app = {
+    $: { ui: { collapsedTools: [], reasoning: false } },
+    acp,
+    ctx: { widgets: new WidgetCollection() },
+    renderer: {
+      stream: {
+        append: (create: () => Node) => {
+          const node = create()
+          nodes.push(node)
+          return node
+        },
+        reset: vi.fn(),
+      },
+    },
+    get showReasoning() {
+      return showReasoning
+    },
+  } as unknown as App
+  const stream = attachStream(app)
+  streams.push(stream)
+
+  await acp.emit("stream-event", {
+    event: { delta: "hidden acp thought", type: "reasoning-delta" },
+  })
+  await acp.emit("stream-event", { event: { delta: "visible reply", type: "text-delta" } })
+  expect(nodes).toHaveLength(1)
+
+  showReasoning = true
+  await acp.emit("stream-event", { event: { delta: "shown acp thought", type: "reasoning-delta" } })
+  expect(nodes).toHaveLength(2)
+  expect(nodes[1].state.sticky).toBe(true)
+
+  showReasoning = false
+  await acp.emit("stream-event", {
+    event: { delta: "suppressed tail thought", type: "reasoning-delta" },
+  })
+  expect(nodes).toHaveLength(2)
+  expect(nodes[1].state.sticky).toBe(false)
+
+  const rows = await Promise.all(nodes.map((n) => n.render(ctx)))
+  const rendered = stripAnsi(rows.flat().join("\n"))
+  expect(rendered).toContain("visible reply")
+  expect(rendered).toContain("shown acp thought")
+  expect(rendered).not.toContain("hidden acp thought")
+  expect(rendered).not.toContain("suppressed tail thought")
+})

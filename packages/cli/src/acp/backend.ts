@@ -994,6 +994,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#sessionTitle = normalizeTitle(opts?.title)
     this.#plan = []
     this.#sessionId = sessionId
+    this.#dropOutOfTurn()
     this.#replayUserBuf = ""
     this.#replaying = true
     void this.emit("session-reset", {})
@@ -1032,6 +1033,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.#ensureMcpServer()
     const res = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
     this.#sessionId = res.sessionId
+    this.#dropOutOfTurn()
     this.#quotaStuck = false
     this.#quotaError = undefined
     this.#applySessionState(res)
@@ -1438,6 +1440,16 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (!this.#autonomousTurn) return
     this.#autonomousTurn = false
     if (!this.#turnOpen()) this.#noteActivity()
+  }
+
+  /**
+   * Forget work the agent was running on its own in a session we just left:
+   * its updates no longer reach us, so nothing else would end it.
+   */
+  #dropOutOfTurn(): void {
+    this.#outOfTurn.cancel()
+    this.#autonomousTurn = false
+    if (!this.#turnOpen()) this.#setStatus("idle")
   }
 
   #settleOutOfTurn(force = false): void {

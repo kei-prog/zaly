@@ -33,6 +33,7 @@ async function until(check: () => boolean, timeoutMs = 3000): Promise<void> {
  *   task: two tool calls and a closing text with long quiet gaps between
  *   them, then the turn's result
  * - `@noresult`: such a turn whose result never arrives, unless cancelled
+ *   (`@deaf`: not even then)
  *
  * `@marks` makes it mark the end of every model turn with a cost-bearing
  * `usage_update`, as claude-agent-acp does.
@@ -87,7 +88,7 @@ rl.on("line", (line) => {
     if (text.includes("@noresult")) {
       setTimeout(() => {
         tool("auto-1")
-        onCancel = result
+        if (!text.includes("@deaf")) onCancel = result
       }, 20)
       return
     }
@@ -238,6 +239,35 @@ test("AcpBackend cancels a model turn the agent started on its own", async () =>
   backend.stop()
   await until(() => backend.status === "idle")
   expect(statuses).toEqual(["streaming", "idle", "running-tools", "idle"])
+})
+
+test("AcpBackend drops a model turn the agent started on its own when the session is left", async () => {
+  const { backend, statuses } = await connect()
+
+  backend.send({ content: "@marks @noresult @deaf", role: "user" })
+  await backend.waitIdle()
+  await until(() => backend.status === "running-tools")
+
+  // The old session's result can no longer reach us, so leaving ends the turn.
+  await backend.newSession()
+  expect(backend.status).toBe("idle")
+
+  // The new session starts clean: its idle compaction settles as usual.
+  backend.send({ content: "@compact", role: "user" })
+  await backend.waitIdle()
+  await until(() => statuses.at(-1) === "streaming" && statuses.at(-2) === "running-tools")
+  await until(() => backend.status === "idle")
+  expect(statuses).toEqual([
+    "streaming",
+    "idle",
+    "running-tools",
+    "idle",
+    "streaming",
+    "idle",
+    "running-tools",
+    "streaming",
+    "idle",
+  ])
 })
 
 test("AcpBackend still settles an idle compaction of an agent that marks the end of its turns", async () => {

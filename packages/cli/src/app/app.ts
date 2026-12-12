@@ -1,6 +1,7 @@
 import type { Agent } from "@zaly/agent"
 import type { ConfigManager } from "@zaly/config"
 import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
+import type { InputValue } from "@zaly/tui/widgets/input"
 import type { AcpBackend, acpAgentState } from "../acp/backend.ts"
 import type { CliContext } from "../core/ctx.ts"
 import type { AppState } from "../types.ts"
@@ -60,6 +61,8 @@ export class App {
   #toolHistory = new ToolHistory()
   #working = signal(0)
   #blocked = signal<BlockedStatus | undefined>(undefined)
+  #startupQueue: InputValue[] = []
+  #startupQueueSignal = signal<readonly InputValue[]>([])
   #reasoningVisibility: ReturnType<typeof createReasoningVisibility>
   #autoCollapseTools: ReturnType<typeof createAutoCollapseTools>
   #programStatus?: { dispose: () => void }
@@ -77,6 +80,7 @@ export class App {
     })
     this.#state = createStore<AppState>(
       {
+        ...(ctx.isAcp && ctx.effectiveAgent ? { agentName: ctx.effectiveAgent } : {}),
         busy: true,
         cwd: ctx.config.paths.cwd,
         footer: structuredClone(ctx.config.$.ui.footer),
@@ -181,6 +185,54 @@ export class App {
       !this.#loading &&
       (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
     )
+  }
+
+  /** True while startup is still in flight and user submits can be queued until ready. */
+  get canQueueStartupSubmit(): boolean {
+    return this.#loading && !this.switching && this.#state.status !== "error" && !this.isExiting()
+  }
+
+  /** Reactive snapshot of messages queued by the user while startup completes. */
+  get queuedStartupSubmits(): readonly InputValue[] {
+    return this.#startupQueueSignal.get()
+  }
+
+  /** Hold a message submitted during startup so it dispatches automatically once ready. */
+  enqueueStartupSubmit(item: InputValue): void {
+    this.#startupQueue.push({ attachments: [...item.attachments], value: item.value })
+    this.#startupQueueSignal.set([...this.#startupQueue])
+  }
+
+  /**
+   * Cancel any startup-queued messages and restore their text back into the composer
+   * so the user can edit or discard them without losing what they typed.
+   */
+  cancelStartupQueue(): boolean {
+    if (this.#startupQueue.length === 0) return false
+    this.#restoreStartupQueue()
+    return true
+  }
+
+  #restoreStartupQueue(items?: readonly InputValue[]): void {
+    const drained = items ? [...items] : this.#startupQueue.splice(0)
+    if (!items) this.#startupQueueSignal.set([])
+    if (drained.length === 0) return
+    const restored = drained
+      .map((item) => item.value)
+      .filter((v) => v.trim().length > 0)
+      .join("\n")
+    const hadAttachments = drained.some((item) => item.attachments.length > 0)
+    if (restored.length > 0) {
+      try {
+        const current = this.#composer.value
+        this.#composer.value = current.trim().length > 0 ? `${restored}\n${current}` : restored
+      } catch {}
+    }
+    if (hadAttachments) {
+      this.notify("Queued attachments were cleared — please re-attach if needed.", {
+        level: "info",
+      })
+    }
   }
 
   static async run(ctx: CliContext): Promise<void> {
@@ -419,6 +471,7 @@ export class App {
     this.#state.lastError = error instanceof Error ? error.message : String(error)
     this.#state.busy = false
     this.#state.status = "error"
+    this.#restoreStartupQueue()
     this.notify(error instanceof Error ? error.message : String(error), {
       level: "error",
     })
@@ -438,6 +491,7 @@ export class App {
       for (const node of this.#stickyLogs) node.state.sticky = false
       this.#stickyLogs = []
       await this.#submitInitialPrompt()
+      await this.#flushStartupQueue()
       return
     }
 
@@ -482,6 +536,36 @@ export class App {
     for (const node of this.#stickyLogs) node.state.sticky = false
     this.#stickyLogs = []
     await this.#submitInitialPrompt()
+    await this.#flushStartupQueue()
+  }
+
+  async #flushStartupQueue(): Promise<void> {
+    if (this.#startupQueue.length === 0 || this.isExiting()) return
+    await this.#initActionsPromise
+    if (this.isExiting()) return
+    while (this.#startupQueue.length > 0 && !this.isExiting()) {
+      const next = this.#startupQueue.shift()!
+      this.#startupQueueSignal.set([...this.#startupQueue])
+      try {
+        if (!this.#composer.validate(next.value)) {
+          const remaining = this.#startupQueue.splice(0)
+          this.#startupQueueSignal.set([])
+          this.#restoreStartupQueue([next, ...remaining])
+          return
+        }
+        // oxlint-disable-next-line no-await-in-loop
+        await this.#composer.submit(next)
+      } catch (error) {
+        this.#ctx.logger.child("app").error(error)
+        const remaining = this.#startupQueue.splice(0)
+        this.#startupQueueSignal.set([])
+        this.#restoreStartupQueue([next, ...remaining])
+        this.notify(error instanceof Error ? error.message : String(error), {
+          level: "error",
+        })
+        return
+      }
+    }
   }
 
   async #submitInitialPrompt(): Promise<void> {

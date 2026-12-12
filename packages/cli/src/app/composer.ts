@@ -57,6 +57,8 @@ export type ComposerPlugin = {
 
 type PluginFeat = "format" | "validate" | "submit" | "render"
 
+const STARTUP_IMMEDIATE_ACTION_IDS = new Set(["app.help", "global.quit"])
+
 export class Composer {
   #app: App
   #plugins: ComposerPlugin[] = []
@@ -165,9 +167,17 @@ export class Composer {
 
   async submit(value: InputValue): Promise<void> {
     if (value.value.trim() === "") return
+    if (!this.#app.ready && this.#app.canQueueStartupSubmit) {
+      const slash = value.value.match(/^\/([a-zA-Z0-9_:-]+)(?:\s+[\s\S]*)?$/)
+      const knownAction = slash ? this.#app.actions.find({ cmd: slash[1] }) : undefined
+      if (!knownAction || !STARTUP_IMMEDIATE_ACTION_IDS.has(knownAction.id)) {
+        this.#app.enqueueStartupSubmit(value)
+        return
+      }
+    }
     const ctx = this.ctx({
       ...value,
-      agent: this.#app.acp ? undefined : this.#app.agent,
+      agent: this.#app.acp ? undefined : this.#app.ctx.$agent,
       extra: [],
     })
     for (const plugin of this.plugins("submit", ctx)) {
@@ -194,7 +204,8 @@ export class Composer {
     const ret = (this.#input = input({
       canAttach: (att) => {
         if (this.#app.acp) return att.type === "image" && this.#app.acp.supportsImage
-        const model = this.#app.agent.model
+        if (!this.#app.ready) return this.#app.ctx.isAcp ? att.type === "image" : false
+        const model = this.#app.ctx.$agent?.model
         if (!model) return false
         if (att.type === "image" && model.canAttach("image")) return true
         if (att.type === "pdf" && model.canAttach("pdf")) return true

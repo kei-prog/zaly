@@ -28,6 +28,10 @@ function parseOsc7501(seq: string): Record<string, string> {
   return out
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 function makeState(overrides: Partial<AppState> = {}) {
   return createStore<AppState>({
     busy: true,
@@ -166,6 +170,8 @@ describe("attachProgramStatus", () => {
 
   test("renames default Rex window automatically without clobbering manual labels", async () => {
     expect(isPlaceholderRexWindowLabel("Window 4fd5b7bb")).toBe(true)
+    expect(isPlaceholderRexWindowLabel("Shell")).toBe(true)
+    expect(isPlaceholderRexWindowLabel("shell")).toBe(true)
     expect(isPlaceholderRexWindowLabel("")).toBe(true)
     expect(isPlaceholderRexWindowLabel("Rex作業自動化")).toBe(false)
     expect(formatOsc2Title("Tab\nTitle")).toBe("\x1b]2;Tab\x1b\\")
@@ -192,23 +198,52 @@ describe("attachProgramStatus", () => {
 
     // First auto title renames placeholder Window label.
     state.sessionTitle = "Omarex Zaly Support"
-    await Bun.sleep(20)
+    await sleep(20)
     expect(currentLabel).toBe("Omarex Zaly Support")
 
     // Updated session title renames previously auto-set label.
     state.sessionTitle = "Omarex Tab Title Sync"
-    await Bun.sleep(20)
+    await sleep(20)
     expect(currentLabel).toBe("Omarex Tab Title Sync")
 
     // Manual rename by user is respected and never overwritten.
     currentLabel = "手動で付けたタブ"
     state.sessionTitle = "Another Generated Title"
-    await Bun.sleep(20)
+    await sleep(20)
     expect(currentLabel).toBe("手動で付けたタブ")
     expect(calls.filter((c) => c[1] === "rename")).toEqual([
       ["window", "rename", "Omarex Zaly Support"],
       ["window", "rename", "Omarex Tab Title Sync"],
     ])
+
+    handle.dispose()
+  })
+
+  test("renames rex-rune default Shell window automatically", async () => {
+    let currentLabel = "Shell"
+    const renames: string[] = []
+    const state = makeState({ busy: false, loading: false, status: "ready" })
+
+    const handle = attachProgramStatus({
+      env: { REX_BLOCK: "block:rune" },
+      getBlocked: () => undefined,
+      rexRunner: async (args) => {
+        if (args[1] === "inspect") return JSON.stringify({ label: currentLabel })
+        if (args[1] === "rename") {
+          currentLabel = args[2] ?? currentLabel
+          renames.push(currentLabel)
+          return ""
+        }
+        return undefined
+      },
+      state,
+      writer: { write: () => {} },
+    })
+
+    state.sessionTitle = "Rexスレッド名修正"
+    await sleep(20)
+    expect(currentLabel).toBe("Rexスレッド名修正")
+    expect(renames).toEqual(["Rexスレッド名修正"])
 
     handle.dispose()
   })

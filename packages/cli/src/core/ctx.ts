@@ -314,6 +314,7 @@ export class CliContext extends BaseLogger {
     await this.dotenv()
     const { loadConfig } = await import("@zaly/config")
     this.#config = await loadConfig({
+      ...(this.#btwPayload?.cwd ? { cwd: this.#btwPayload.cwd } : {}),
       disabled: (["commands", "plugins", "skills", "themes"] as const).filter(
         (t) => this.flags[t] === false
       ),
@@ -332,11 +333,6 @@ export class CliContext extends BaseLogger {
   }
 
   #applyBtwPayload(payload: BtwLaunchPayload): void {
-    if (payload.cwd && payload.cwd !== process.cwd()) {
-      try {
-        process.chdir(payload.cwd)
-      } catch {}
-    }
     const validReasoning = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const
     const reasoning =
       payload.reasoning && (validReasoning as readonly string[]).includes(payload.reasoning)

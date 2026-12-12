@@ -54,10 +54,10 @@ export type BtwTransport = {
 export type BtwTransportFactory = () => Promise<BtwTransport>
 
 export type BtwCommandParsed =
-  | { mode: "close" }
-  | { mode: "list" }
-  | { mode: "new"; prompt?: string }
-  | { mode: "open"; prompt?: string }
+  | { inline?: boolean; mode: "close" }
+  | { inline?: boolean; mode: "list" }
+  | { inline?: boolean; mode: "new"; prompt?: string }
+  | { inline?: boolean; mode: "open"; prompt?: string }
 
 const LOCAL_MUTATING_TOOLS = new Set(["edit", "patch", "write"])
 const DEFAULT_CONTEXT_MAX_CHARS = 6000
@@ -66,28 +66,50 @@ const TITLE_MAX_CHARS = 36
 /**
  * Parse raw `/btw ...` arguments without choking on dashes, quotes, or code
  * snippets inside free-form user questions. Only leading control flags
- * (`--new`/`-n`, `--list`/`-l`, `--close`) are consumed as subcommands.
+ * (`--new`/`-n`, `--list`/`-l`, `--close`/`-c`, `--inline`/`-i`) are consumed
+ * as subcommands.
  */
 export function parseBtwCommandArgs(rawArgs?: string): BtwCommandParsed {
-  const trimmed = rawArgs?.trim() ?? ""
-  if (!trimmed) return { mode: "open" }
+  let remaining = rawArgs?.trim() ?? ""
+  if (!remaining) return { mode: "open" }
 
-  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed)
-  if (!match) return { mode: "open", prompt: trimmed }
+  let inline = false
+  let mode: BtwCommandParsed["mode"] = "open"
 
-  const head = match[1]!.toLowerCase()
-  const rest = match[2]?.trim() || undefined
+  while (remaining) {
+    const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(remaining)
+    if (!match) break
+    const head = match[1]!.toLowerCase()
+    const rest = match[2] ? match[2].trim() : ""
+    if (head === "--inline" || head === "-i") {
+      inline = true
+      remaining = rest
+      continue
+    }
+    if ((head === "--new" || head === "-n") && mode === "open") {
+      mode = "new"
+      remaining = rest
+      continue
+    }
+    if ((head === "--list" || head === "-l") && mode === "open") {
+      mode = "list"
+      remaining = rest
+      continue
+    }
+    if ((head === "--close" || head === "-c") && mode === "open") {
+      mode = "close"
+      remaining = rest
+      continue
+    }
+    break
+  }
 
-  if (head === "--new" || head === "-n") {
-    return { mode: "new", ...(rest ? { prompt: rest } : {}) }
-  }
-  if (head === "--list" || head === "-l") {
-    return { mode: "list" }
-  }
-  if (head === "--close" || head === "-c") {
-    return { mode: "close" }
-  }
-  return { mode: "open", prompt: trimmed }
+  const prompt = remaining || undefined
+  const inlineField = inline ? { inline: true as const } : {}
+  if (mode === "list") return { ...inlineField, mode: "list" }
+  if (mode === "close") return { ...inlineField, mode: "close" }
+  if (mode === "new") return { ...inlineField, mode: "new", ...(prompt ? { prompt } : {}) }
+  return { ...inlineField, mode: "open", ...(prompt ? { prompt } : {}) }
 }
 
 /**

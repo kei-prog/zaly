@@ -2,6 +2,8 @@ import type { Agent, AgentOptions } from "@zaly/agent"
 import type { CliContext } from "../core/ctx.ts"
 import type { AgentState } from "./types.ts"
 
+const BTW_MUTATING_TOOLS = new Set(["edit", "patch", "write"])
+
 /**
  * Build a fresh Agent from a resolved `Config` and a pre-loaded
  * session. Pre-loading the session lets the TUI paint replay history
@@ -14,6 +16,12 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
   const session = await ctx.session(opts?.session)
   const settings = ctx.config.$
   const ss = session.settings
+  const btwReadOnly =
+    Boolean(ctx.btwPayload) &&
+    ctx.btwPayload?.readOnly !== false &&
+    ctx.flags.permission === undefined &&
+    ctx.flags.yolo !== true
+  const baseAllow = opts?.allow
 
   const agent = await createAgent({
     auth: async () => ctx.auth(),
@@ -37,7 +45,9 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
     mask: () => ctx.$.masking,
     permissions: () => ({
       ...ctx.$.permissions,
-      preset: ctx.flags.permission ?? (ctx.flags.yolo ? "yolo" : ctx.$.permissions.preset),
+      preset: btwReadOnly
+        ? "readonly"
+        : (ctx.flags.permission ?? (ctx.flags.yolo ? "yolo" : ctx.$.permissions.preset)),
       projectConfigDir: ctx.config.project.dir,
       root: ctx.config.paths.root,
     }),
@@ -50,7 +60,9 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
         model,
         session: agent.ctx.session,
       })
-      return rendered.map((p) => p.text)
+      const base = rendered.map((p) => p.text)
+      const hint = ctx.btwPayload?.systemHint?.trim()
+      return hint ? [...base, hint] : base
     },
     request: {
       reasoning: ctx.localModelFlags.reasoning ?? ss.reasoning ?? settings.reasoning,
@@ -59,9 +71,18 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
     tools: async () => {
       const tools = await ctx.tools()
       const base = await tools.load()
-      return [...base, ...ctx.mcp.tools()]
+      const combined = [...base, ...ctx.mcp.tools()]
+      return btwReadOnly ? combined.filter((t) => !BTW_MUTATING_TOOLS.has(t.name)) : combined
     },
     ...opts,
+    ...(btwReadOnly
+      ? {
+          allow: async (req) => {
+            if (req.access.kind === "write") return false
+            return baseAllow ? baseAllow(req) : true
+          },
+        }
+      : {}),
     session,
   })
 

@@ -223,10 +223,15 @@ export function attachProgramStatus(opts: ProgramStatusOptions): { dispose: () =
     const status = opts.state.status
     const loading = opts.state.loading
     const sessionTitle = opts.state.sessionTitle
+    const btwPanel = opts.state.btwPanel
     const lastReplyText = opts.state.lastReplyText
     const lastError = opts.state.lastError
 
-    syncTabTitle(sessionTitle)
+    let displayTitle = sessionTitle
+    if (btwPanel) {
+      displayTitle = sessionTitle ? `btw: ${sessionTitle}` : "Zaly btw"
+    }
+    syncTabTitle(displayTitle)
 
     if (blocked) {
       emit({

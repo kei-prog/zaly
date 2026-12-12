@@ -44,6 +44,8 @@ export type AppState = {
   agentTools?: readonly string[]
   /** Open multi-turn side branches (`/btw`), omitted when none exist. */
   btwBranches?: { count: number; running: number }
+  /** Set when this Zaly window was launched as an external `/btw` side panel. */
+  btwPanel?: { forked: boolean }
   footer: FooterConfig
   cwd: string
   gitBranch?: string

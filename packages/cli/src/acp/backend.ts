@@ -410,6 +410,12 @@ export type AcpBackendOptions = {
   env?: NodeJS.ProcessEnv
   /** Opt-in remote MCP servers forwarded to the ACP agent (empty by default so ACP agents don't get duplicates). */
   extraMcpServers?: readonly AcpHttpMcpServer[]
+  /** Optional extra system hint appended to session creation/fork metadata (e.g. side-branch panel). */
+  extraSystemHint?: string
+  /** Chronological excerpt from a parent thread, injected on the first turn when `session/fork` is unavailable. */
+  fallbackContext?: string
+  /** Parent ACP session id to fork on startup via `session/fork` (falls back to `session/new` + `fallbackContext`). */
+  forkFromSessionId?: string
   logger?: Logger
   mode?: string
   model?: string
@@ -426,6 +432,8 @@ export type AcpBackendOptions = {
    * `OUT_OF_TURN_TURN_CAP_MS`).
    */
   outOfTurnTurnCapMs?: number
+  /** Enforce read-only permission guard on the primary session (used for external `/btw` panels). */
+  readOnly?: boolean
   reasoning?: string
   /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
   resumeLatest?: boolean
@@ -548,6 +556,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #quotaError?: string
   #stateFile?: AcpStateFile
   #branchSessions = new Map<string, AcpBranchSession>()
+  #forkedFromParent = false
+  #pendingFirstTurnPrefix?: string
   #outOfTurn = new OutOfTurnSettle()
   /** The agent runs a model turn of its own whose result has not arrived yet. */
   #autonomousTurn = false
@@ -678,7 +688,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   #wrapPermission(handler: AcpPermissionHandler | undefined): AcpPermissionHandler {
     return async (req) => {
-      if (this.#branchSessions.has(req.sessionId) && isMutatingAcpPermissionRequest(req)) {
+      if (
+        (this.#opts.readOnly === true || this.#branchSessions.has(req.sessionId)) &&
+        isMutatingAcpPermissionRequest(req)
+      ) {
         return rejectPermissionResult(req)
       }
       if (!handler) return { outcome: { outcome: "cancelled" } }
@@ -764,6 +777,11 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   get supportsForkSession(): boolean {
     return this.#initResult?.agentCapabilities?.sessionCapabilities?.fork !== undefined
+  }
+
+  /** True when this backend booted by forking a parent ACP session via `session/fork`. */
+  get forkedFromParent(): boolean {
+    return this.#forkedFromParent
   }
 
   get availableCommands(): readonly AcpAvailableCommand[] {
@@ -1223,7 +1241,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     const activeBridgeTools =
       this.#bridgeTools.length > 0 && this.#mcpServer?.url ? this.#bridgeTools : []
     const baseHint = isAgy ? buildAgySystemPromptAppend(activeBridgeTools) : undefined
-    const hintParts = [baseHint, isAgy ? opts?.extraSystemHint : undefined].filter(
+    const effectiveExtraHint = opts?.extraSystemHint ?? this.#opts.extraSystemHint
+    const hintParts = [baseHint, isAgy ? effectiveExtraHint : undefined].filter(
       (part): part is string => Boolean(part?.trim())
     )
     const hint = hintParts.length > 0 ? hintParts.join("\n\n") : undefined
@@ -1273,7 +1292,50 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.prepare()
 
     let resumed = false
-    if (opts.sessionId) {
+    if (opts.forkFromSessionId) {
+      if (this.supportsForkSession) {
+        this.#replayUserBuf = ""
+        this.#replaying = true
+        try {
+          const forked = await this.#client.forkSession({
+            cwd: this.cwd,
+            ...this.#sessionExtras(),
+            sessionId: opts.forkFromSessionId,
+          })
+          this.#sessionId = forked.sessionId
+          this.#forkedFromParent = true
+          this.#flushReplayUser()
+          this.#applySessionState(forked)
+          void this.emit("step-end", {})
+          resumed = true
+        } catch (error) {
+          this.#logger?.warn(
+            `ACP session/fork failed for \`${opts.forkFromSessionId}\` (${toError(error).message}); falling back to session/new with context`
+          )
+          this.#sessionId = ""
+          this.#tools.clear()
+          this.#elicitationSummaries.clear()
+          this.#usage = new AcpTokenUsage()
+          this.#replayUserBuf = ""
+        } finally {
+          this.#replaying = false
+        }
+      }
+      if (!resumed) {
+        const ctxParts: string[] = []
+        const hint = opts.extraSystemHint?.trim()
+        if (hint) ctxParts.push(hint)
+        const excerpt = opts.fallbackContext?.trim()
+        if (excerpt) ctxParts.push(`Context from the main conversation:\n${excerpt}`)
+        if (ctxParts.length > 0) {
+          this.#pendingFirstTurnPrefix = `<side_branch_context>\n${ctxParts.join("\n\n")}\n</side_branch_context>\n\n`
+        }
+      } else if (opts.extraSystemHint?.trim()) {
+        // Non-agy ACP agents ignore `_meta.antigravity.systemPrompt.append`, so
+        // reinforce the side-branch hint on the first turn there as well.
+        this.#pendingFirstTurnPrefix = `<side_branch_context>\n${opts.extraSystemHint.trim()}\n</side_branch_context>\n\n`
+      }
+    } else if (opts.sessionId) {
       if (!this.supportsLoadSession) {
         throw new Error(`Agent \`${this.agent.label}\` does not support \`--session\` resume`)
       }
@@ -1311,6 +1373,16 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       const created = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
       this.#sessionId = created.sessionId
       this.#applySessionState(created)
+      if (!this.#pendingFirstTurnPrefix && !opts.forkFromSessionId) {
+        const ctxParts: string[] = []
+        const hint = opts.extraSystemHint?.trim()
+        if (hint) ctxParts.push(hint)
+        const excerpt = opts.fallbackContext?.trim()
+        if (excerpt) ctxParts.push(`Context from the main conversation:\n${excerpt}`)
+        if (ctxParts.length > 0) {
+          this.#pendingFirstTurnPrefix = `<side_branch_context>\n${ctxParts.join("\n\n")}\n</side_branch_context>\n\n`
+        }
+      }
     }
 
     if (opts.model) {
@@ -1473,10 +1545,24 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
   }
 
+  #applyPendingFirstTurnPrefix(
+    prompt: ReturnType<typeof messagesToAcpPrompt>
+  ): ReturnType<typeof messagesToAcpPrompt> {
+    const prefix = this.#pendingFirstTurnPrefix
+    if (!prefix || prompt.length === 0) return prompt
+    this.#pendingFirstTurnPrefix = undefined
+    const first = prompt[0]!
+    if (first.type === "text") {
+      return [{ ...first, text: `${prefix}${first.text}` }, ...prompt.slice(1)]
+    }
+    return [{ text: prefix.trimEnd(), type: "text" }, ...prompt]
+  }
+
   #dispatchConcurrent(batch: Message[]): Promise<void> {
-    const prompt = messagesToAcpPrompt(batch)
+    const rawPrompt = messagesToAcpPrompt(batch)
     for (const m of batch) void this.emit("message", { message: m })
-    if (prompt.length === 0) return Promise.resolve()
+    if (rawPrompt.length === 0) return Promise.resolve()
+    const prompt = this.#applyPendingFirstTurnPrefix(rawPrompt)
 
     const hadInFlight = this.#inFlight.size > 0
     if (!hadInFlight) {
@@ -1548,9 +1634,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     let lastKind: AgentStopKind = "natural"
     while (this.#queue.length > 0 && !this.#disposed) {
       const batch = this.#queue.shift()!
-      const prompt = messagesToAcpPrompt(batch)
+      const rawPrompt = messagesToAcpPrompt(batch)
       for (const m of batch) void this.emit("message", { message: m })
-      if (prompt.length === 0) continue
+      if (rawPrompt.length === 0) continue
+      const prompt = this.#applyPendingFirstTurnPrefix(rawPrompt)
 
       this.#lastReplyText = ""
       this.#tools.clear()

@@ -408,8 +408,12 @@ function canonicalizeSshAuthSock(sockPath: string): string {
     } catch {
       return sockPath
     }
+    let parentDir = dirname(current)
+    try {
+      parentDir = realpathSync(parentDir)
+    } catch {}
     followed = true
-    current = resolvePath(dirname(current), target)
+    current = resolvePath(parentDir, target)
   }
   return sockPath
 }

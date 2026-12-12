@@ -458,6 +458,22 @@ test("computeAgyBrokerFingerprint detects auth and settings changes via stat met
     computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: liveTab2 })
   )
 
+  // Relative `..` targets inside a symlinked parent directory resolve against the physical parent.
+  const realRoot = join(rexAgentDir, "real")
+  const realTabs = join(realRoot, "tabs")
+  mkdirSync(realTabs, { mode: 0o700, recursive: true })
+  const realAgentSock = join(realRoot, "agent.sock")
+  writeFileSync(realAgentSock, "")
+  const tabsAlias = join(rexAgentDir, "alias-tabs")
+  symlinkSync(realTabs, tabsAlias)
+  const relTabViaAlias = join(tabsAlias, "t-rel")
+  symlinkSync("../agent.sock", join(realTabs, "t-rel"))
+  const directTabToReal = join(rexAgentDir, "t-direct-real")
+  symlinkSync(realAgentSock, directTabToReal)
+  expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: relTabViaAlias })).toBe(
+    computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: directTabToReal })
+  )
+
   // Symlink cycles must terminate safely without looping or throwing.
   const loopA = join(rexAgentDir, "loop-a")
   const loopB = join(rexAgentDir, "loop-b")

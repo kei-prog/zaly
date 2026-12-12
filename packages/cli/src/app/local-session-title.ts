@@ -182,14 +182,22 @@ export function attachLocalSessionTitle(opts: LocalSessionTitleOptions): { dispo
   const generateTitle = opts.generateTitle ?? generateLocalSessionTitle
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TITLE_TIMEOUT_MS
   const rootAc = new AbortController()
-  const started = new WeakSet<Session>()
   let sessionAc: AbortController | undefined
+  let currentSession: Session | undefined
+  let lastSyncedHead: string | undefined
   let generation = 0
   let disposed = false
   const isDisposed = () => disposed
 
-  const applyTitle = (session: Session, title: string, gen: number): void => {
-    if (isDisposed() || gen !== generation || opts.agent.session !== session) return
+  const applyTitle = (
+    session: Session,
+    title: string,
+    gen: number,
+    isCancelled?: () => boolean
+  ): void => {
+    if (isDisposed() || gen !== generation || isCancelled?.() || opts.agent.session !== session) {
+      return
+    }
     if (readSessionTitle(session)) return
     opts.state.sessionTitle = title
     void session
@@ -197,66 +205,82 @@ export function attachLocalSessionTitle(opts: LocalSessionTitleOptions): { dispo
       .catch((error) => opts.logger?.debug("Failed to persist local session title:", error))
   }
 
-  const triggerGeneration = (session: Session, promptText: string, gen: number): void => {
-    if (disposed || gen !== generation || started.has(session)) return
-    if (readSessionTitle(session)) return
-    started.add(session)
-
-    const fallback = deriveFallbackSessionTitle(promptText)
-    const model = opts.agent.model
-    if (!model) {
-      if (fallback) applyTitle(session, fallback, gen)
-      return
-    }
-
-    const reqAc = new AbortController()
-    const parentSignal = sessionAc?.signal
-    const onParentAbort = () => reqAc.abort()
-    if (parentSignal) {
-      if (parentSignal.aborted) {
-        reqAc.abort()
-        return
-      }
-      parentSignal.addEventListener("abort", onParentAbort, { once: true })
-    }
-    const timer = timeoutMs > 0 ? setTimeout(() => reqAc.abort(), timeoutMs) : undefined
-
-    void (async () => {
-      let generated: string | undefined
-      try {
-        const raw = await generateTitle({ model, prompt: promptText, signal: reqAc.signal })
-        generated = normalizeLocalSessionTitle(raw)
-      } catch (error) {
-        if (!isDisposed() && gen === generation) {
-          opts.logger?.debug("Local session title generation failed:", error)
-        }
-      } finally {
-        if (timer !== undefined) clearTimeout(timer)
-        parentSignal?.removeEventListener("abort", onParentAbort)
-      }
-      const title = generated ?? fallback
-      if (title) applyTitle(session, title, gen)
-    })()
-  }
-
   const bindSession = (session: Session): void => {
-    if (disposed) return
+    if (isDisposed()) return
     sessionAc?.abort()
     sessionAc = new AbortController()
+    currentSession = session
     const gen = ++generation
     const signal = sessionAc.signal
+    let cancelActive: (() => void) | undefined
+    let triggered = false
+
+    const cancelActiveRequest = (): void => {
+      cancelActive?.()
+      cancelActive = undefined
+    }
+
+    const triggerGeneration = (promptText: string): void => {
+      if (isDisposed() || gen !== generation || triggered || readSessionTitle(session)) return
+      triggered = true
+
+      const fallback = deriveFallbackSessionTitle(promptText)
+      const model = opts.agent.model
+      if (!model) {
+        if (fallback) applyTitle(session, fallback, gen)
+        return
+      }
+
+      cancelActiveRequest()
+      const reqAc = new AbortController()
+      let cancelled = false
+      const isCancelled = () => cancelled
+      const cancel = () => {
+        cancelled = true
+        reqAc.abort()
+      }
+      cancelActive = cancel
+      if (signal.aborted) {
+        cancel()
+        return
+      }
+      signal.addEventListener("abort", cancel, { once: true })
+      const timer = timeoutMs > 0 ? setTimeout(() => reqAc.abort(), timeoutMs) : undefined
+
+      void (async () => {
+        let generated: string | undefined
+        try {
+          const raw = await generateTitle({ model, prompt: promptText, signal: reqAc.signal })
+          generated = normalizeLocalSessionTitle(raw)
+        } catch (error) {
+          if (!isDisposed() && gen === generation && !isCancelled()) {
+            opts.logger?.debug("Local session title generation failed:", error)
+          }
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+          signal.removeEventListener("abort", cancel)
+          if (cancelActive === cancel) cancelActive = undefined
+        }
+        const title = generated ?? fallback
+        if (title) applyTitle(session, title, gen, isCancelled)
+      })()
+    }
 
     const syncFromSession = (): void => {
-      if (disposed || gen !== generation || opts.agent.session !== session) return
+      if (isDisposed() || gen !== generation || opts.agent.session !== session) return
+      lastSyncedHead = session.head
+      cancelActiveRequest()
       const saved = readSessionTitle(session)
       if (saved) {
+        triggered = true
         opts.state.sessionTitle = saved
         return
       }
+      triggered = false
       opts.state.sessionTitle = undefined
       const existingPrompt = firstUserPrompt(session)
       if (existingPrompt) {
-        triggerGeneration(session, existingPrompt, gen)
+        triggerGeneration(existingPrompt)
       }
     }
 
@@ -265,15 +289,19 @@ export function attachLocalSessionTitle(opts: LocalSessionTitleOptions): { dispo
     session.on(
       "node",
       ({ node }) => {
-        if (disposed || gen !== generation || opts.agent.session !== session) return
+        if (isDisposed() || gen !== generation || opts.agent.session !== session) return
+        lastSyncedHead = session.head
         if (node.type === "state" && node.kind === LOCAL_SESSION_TITLE_STATE_KIND) {
           const saved = readSessionTitle(session)
-          if (saved) opts.state.sessionTitle = saved
+          if (saved) {
+            triggered = true
+            opts.state.sessionTitle = saved
+          }
           return
         }
         if (node.type !== "message") return
         const text = extractUserMessageText(node.message)
-        if (text) triggerGeneration(session, text, gen)
+        if (text) triggerGeneration(text)
       },
       { signal }
     )
@@ -290,6 +318,7 @@ export function attachLocalSessionTitle(opts: LocalSessionTitleOptions): { dispo
   opts.agent.ctx.on(
     "session",
     ({ session }) => {
+      if (session === currentSession && session.head === lastSyncedHead) return
       bindSession(session)
     },
     { signal: rootAc.signal }

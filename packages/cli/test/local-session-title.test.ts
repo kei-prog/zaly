@@ -294,6 +294,39 @@ describe("attachLocalSessionTitle", () => {
     handle.dispose()
   })
 
+  test("regenerates title after checking out an untitled branch on the same session", async () => {
+    const session = await Session.load()
+    const fakeModel = {} as NonNullable<Agent["model"]>
+    const harness = makeFakeAgent(session, fakeModel)
+    const state = makeState()
+    let calls = 0
+
+    const handle = attachLocalSessionTitle({
+      agent: harness.agent,
+      env: {},
+      generateTitle: async () => {
+        calls++
+        return calls === 1 ? "最初のブランチタイトル" : "分岐後ブランチタイトル"
+      },
+      state,
+    })
+
+    const firstMsgId = await session.add({ content: "ブランチ検証の最初の質問", role: "user" })
+    await waitUntil(() => state.sessionTitle === "最初のブランチタイトル")
+    await waitUntil(() => readSessionTitle(session) === "最初のブランチタイトル")
+    expect(calls).toBe(1)
+
+    // Simulate `/tree` checkout back to the user message before the title state node.
+    await session.checkout(firstMsgId)
+    harness.switchSession(session)
+
+    await waitUntil(() => state.sessionTitle === "分岐後ブランチタイトル")
+    await waitUntil(() => readSessionTitle(session) === "分岐後ブランチタイトル")
+    expect(calls).toBe(2)
+
+    handle.dispose()
+  })
+
   test("aborts and falls back when title generation exceeds timeoutMs", async () => {
     const session = await Session.load()
     const fakeModel = {} as NonNullable<Agent["model"]>

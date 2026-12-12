@@ -1049,11 +1049,11 @@ export function appActions({ app }: { app: App }) {
         const canTryExternal = !parsed.inline && canTryExternalBase
 
         if (canTryExternal) {
-          const { closeHyprlandBtwPanels, launchExternalBtw, toggleHyprlandBtwPanel } =
+          const { closeExternalBtwPanels, launchExternalBtw, toggleHyprlandBtwPanel } =
             await import("./btw-launcher.ts")
 
           if (parsed.mode === "close") {
-            const closedWindows = await closeHyprlandBtwPanels()
+            const closedWindows = await closeExternalBtwPanels({ env: app.ctx.systemEnv })
             if (btw.branches.length > 0) await btw.closeBranch()
             if (closedWindows === 0 && btw.branches.length === 0) {
               app.notify("No side-branch panels are open.", { level: "info" })

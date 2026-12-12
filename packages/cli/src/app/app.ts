@@ -244,10 +244,16 @@ export class App {
 
   static async run(ctx: CliContext): Promise<void> {
     const app = new App(ctx)
+    let cleanupBtwPid: (() => void) | undefined
+    if (ctx.btwPayload?.panelPidFile) {
+      const { registerBtwPanelPid } = await import("./btw-launcher.ts")
+      cleanupBtwPid = registerBtwPanelPid(ctx.btwPayload.panelPidFile)
+    }
     const acpPreload = ctx.isAcp ? app.#preloadAcp() : undefined
     try {
       await app.#initRenderer()
     } catch (error) {
+      cleanupBtwPid?.()
       if (acpPreload) {
         await acpPreload
           .then((res) => ("backend" in res ? res.backend.dispose() : undefined))
@@ -259,11 +265,13 @@ export class App {
     const terminate = () => ctx.exit(143)
     const hangup = () => ctx.exit(129)
     const disposeStatus = () => {
+      cleanupBtwPid?.()
       void app.#btw?.dispose()
       app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
     }
     const restoreTerminal = () => {
+      cleanupBtwPid?.()
       void app.#btw?.dispose()
       app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
@@ -743,6 +751,12 @@ export class App {
       const forkFromSessionId =
         this.ctx.flags.new || sessionId ? undefined : btwPayload?.parentAcpSessionId
 
+      const btwReadOnly =
+        Boolean(btwPayload) &&
+        btwPayload?.readOnly !== false &&
+        this.ctx.flags.permission === undefined &&
+        this.ctx.flags.yolo !== true
+
       const backend = new AcpBackend({
         agent,
         cwd: this.config.paths.cwd,
@@ -759,6 +773,7 @@ export class App {
         model: this.ctx.flags.model,
         onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
         onPermission: (req) => allowAcp(req, this),
+        ...(btwReadOnly ? { readOnly: true } : {}),
         reasoning: this.ctx.flags.reasoning,
         resumeLatest,
         sessionId,

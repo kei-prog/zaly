@@ -1,3 +1,4 @@
+import type { ChildProcess, SpawnOptions } from "node:child_process"
 import type { App } from "./app.ts"
 
 import { execFile, spawn } from "node:child_process"
@@ -13,8 +14,12 @@ export const BTW_HYPRLAND_SPECIAL_WS = "zaly-btw"
 export const BTW_WINDOW_TITLE = "Zaly btw"
 
 const BTW_PAYLOAD_PREFIX = "zaly-btw-"
+const BTW_PID_PREFIX = "zaly-btw-pid-"
 const HYPRCTL_TIMEOUT_MS = 1500
 const OSASCRIPT_TIMEOUT_MS = 1500
+
+const trackedPanelPidFiles = new Set<string>()
+const trackedSpawnedPids = new Set<number>()
 
 const STRIPPED_SPAWN_ENV_KEYS = [
   "AGENT",
@@ -43,7 +48,9 @@ export type BtwLaunchPayload = {
   local?: boolean
   localSessionPath?: string
   model?: string
+  panelPidFile?: string
   parentAcpSessionId?: string
+  readOnly?: boolean
   reasoning?: string
   systemHint?: string
   version: 1
@@ -513,6 +520,66 @@ export async function ensureHyprlandBtwPanelVisible(): Promise<void> {
   )
 }
 
+/** Allocate a per-panel PID file path so `/btw --close` works on macOS and non-Hyprland Linux too. */
+export function allocateBtwPanelPidFile(dir = tmpdir()): string {
+  const path = join(dir, `${BTW_PID_PREFIX}${randomUUID()}.pid`)
+  trackedPanelPidFiles.add(path)
+  return path
+}
+
+/** Register the live child Zaly PID inside its panel PID file and return a cleanup callback. */
+export function registerBtwPanelPid(pidFile: string, pid = process.pid): () => void {
+  try {
+    writeFileSync(pidFile, `${pid}\n`, { encoding: "utf8", mode: 0o600 })
+  } catch {}
+  return () => {
+    try {
+      rmSync(pidFile, { force: true })
+    } catch {}
+  }
+}
+
+/**
+ * Spawn a detached process and await either the `spawn` or `error` event so
+ * asynchronous launch failures (ENOENT, bad interpreter, vanished cwd) reject
+ * cleanly instead of crashing the parent process with an unhandled `error`.
+ */
+export function spawnDetachedChecked(
+  command: string,
+  args: readonly string[],
+  opts: Omit<SpawnOptions, "detached" | "stdio">
+): Promise<ChildProcess> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let child: ChildProcess
+    try {
+      child = spawn(command, [...args], {
+        ...opts,
+        detached: true,
+        stdio: "ignore",
+      })
+    } catch (error) {
+      reject(error)
+      return
+    }
+    const onSpawn = () => {
+      if (settled) return
+      settled = true
+      child.off("error", onError)
+      child.unref()
+      resolve(child)
+    }
+    const onError = (error: Error) => {
+      if (settled) return
+      settled = true
+      child.off("spawn", onSpawn)
+      reject(error)
+    }
+    child.once("spawn", onSpawn)
+    child.once("error", onError)
+  })
+}
+
 /** Close all open Omarchy `org.omarchy.zaly-btw` panels. Returns closed count. */
 export async function closeHyprlandBtwPanels(): Promise<number> {
   const clients = await listHyprlandBtwClients()
@@ -527,6 +594,64 @@ export async function closeHyprlandBtwPanels(): Promise<number> {
       closed += 1
     } catch {}
   }
+  return closed
+}
+
+/**
+ * Close external `/btw` panels tracked by this process (works across macOS,
+ * non-Hyprland Linux, and Hyprland) plus any remaining Omarchy Hyprland panels.
+ */
+export async function closeExternalBtwPanels(
+  opts: {
+    env?: NodeJS.ProcessEnv
+    killPid?: (pid: number, signal: NodeJS.Signals) => void
+    pidFiles?: Iterable<string>
+  } = {}
+): Promise<number> {
+  const killPid = opts.killPid ?? ((pid, sig) => process.kill(pid, sig))
+  const seenPids = new Set<number>()
+  let closed = 0
+
+  const pidFiles = opts.pidFiles ? [...opts.pidFiles] : [...trackedPanelPidFiles]
+  for (const pidFile of pidFiles) {
+    let raw = ""
+    try {
+      raw = readFileSync(pidFile, "utf8").trim()
+    } catch {
+      if (!opts.pidFiles) trackedPanelPidFiles.delete(pidFile)
+      continue
+    }
+    const pid = Number.parseInt(raw, 10)
+    if (Number.isInteger(pid) && pid > 1 && !seenPids.has(pid)) {
+      seenPids.add(pid)
+      try {
+        killPid(pid, "SIGTERM")
+        closed += 1
+      } catch {}
+    }
+    try {
+      rmSync(pidFile, { force: true })
+    } catch {}
+    if (!opts.pidFiles) trackedPanelPidFiles.delete(pidFile)
+  }
+
+  if (!opts.pidFiles) {
+    for (const pid of trackedSpawnedPids) {
+      if (pid <= 1 || seenPids.has(pid)) continue
+      seenPids.add(pid)
+      try {
+        killPid(pid, "SIGTERM")
+        closed += 1
+      } catch {}
+    }
+    trackedSpawnedPids.clear()
+  }
+
+  const env = opts.env ?? process.env
+  if (process.platform === "linux" && env.HYPRLAND_INSTANCE_SIGNATURE) {
+    closed += await closeHyprlandBtwPanels()
+  }
+
   return closed
 }
 
@@ -555,6 +680,7 @@ export async function prepareBtwLaunchPayload(
       ...(initialPrompt ? { initialPrompt } : {}),
       ...(model ? { model } : {}),
       ...(acp.sessionId ? { parentAcpSessionId: acp.sessionId } : {}),
+      readOnly: true,
       ...(reasoning ? { reasoning } : {}),
       systemHint: SIDE_BRANCH_SYSTEM_HINT,
       version: 1,
@@ -582,6 +708,7 @@ export async function prepareBtwLaunchPayload(
     local: true,
     ...(localSessionPath ? { localSessionPath } : {}),
     ...(model ? { model } : {}),
+    readOnly: true,
     reasoning,
     systemHint: SIDE_BRANCH_SYSTEM_HINT,
     version: 1,
@@ -616,6 +743,8 @@ export async function launchExternalBtw(
   }
 
   const payload = await prepareBtwLaunchPayload(app, { initialPrompt: trimmedPrompt })
+  const panelPidFile = allocateBtwPanelPidFile()
+  payload.panelPidFile = panelPidFile
   const handoffPath = writeBtwLaunchFile(payload)
   const zalyCmd = resolveZalySpawnCommand({ env: app.ctx.systemEnv })
 
@@ -634,14 +763,17 @@ export async function launchExternalBtw(
   })
 
   try {
-    const child = spawn(spec.command, spec.args, {
+    const child = await spawnDetachedChecked(spec.command, spec.args, {
       cwd: payload.cwd,
-      detached: true,
       env: buildCleanGhosttyEnv(app.ctx.systemEnv),
-      stdio: "ignore",
     })
-    child.unref()
+    if (target.kind === "ghostty-linux" && !target.hyprland && typeof child.pid === "number") {
+      const spawnedPid = child.pid
+      trackedSpawnedPids.add(spawnedPid)
+      child.once("exit", () => trackedSpawnedPids.delete(spawnedPid))
+    }
   } catch (error) {
+    trackedPanelPidFiles.delete(panelPidFile)
     try {
       rmSync(handoffPath, { force: true })
     } catch {}

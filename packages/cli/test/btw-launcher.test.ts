@@ -8,14 +8,19 @@ import {
   BTW_HYPRLAND_CLASS,
   buildCleanGhosttyEnv,
   buildGhosttyLaunchSpec,
+  closeExternalBtwPanels,
   computeMacRightPanelGeometry,
   consumeBtwLaunchFile,
   detectBtwLaunchTarget,
   parseGhosttyFontHints,
+  registerBtwPanelPid,
   resolveZalySpawnCommand,
+  spawnDetachedChecked,
   writeBtwLaunchFile,
 } from "../src/app/btw-launcher.ts"
 import { parseBtwCommandArgs } from "../src/app/btw.ts"
+import { loadAgent } from "../src/core/agent.ts"
+import { CliContext } from "../src/core/ctx.ts"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
@@ -50,6 +55,7 @@ const failFork = ${JSON.stringify(failFork)};
 const prev = existsSync(counterPath) ? Number(readFileSync(counterPath, "utf8").trim() || "0") : 0;
 writeFileSync(counterPath, String(prev + 1), "utf8");
 let nextSession = 1;
+let pendingPerm = null;
 
 function record(event) {
   appendFileSync(logPath, JSON.stringify(event) + "\\n", "utf8");
@@ -101,6 +107,25 @@ rl.on("line", (line) => {
     const sid = msg.params?.sessionId;
     const text = (msg.params?.prompt ?? []).map((p) => p.text ?? "").join("\\n");
     record({ method: "session/prompt", sessionId: sid, text });
+    if (text.includes("request-write-perm") || text.includes("request-read-perm")) {
+      const kind = text.includes("request-write-perm") ? "edit" : "read";
+      const reqId = 9000 + nextSession++;
+      pendingPerm = { id: msg.id, reqId, sid };
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "session/request_permission",
+        params: {
+          sessionId: sid,
+          toolCall: { kind, title: kind === "edit" ? "edit file" : "read file" },
+          options: [
+            { kind: "allow_once", name: "Allow", optionId: "allow" },
+            { kind: "reject_once", name: "Reject", optionId: "reject" },
+          ],
+        },
+      });
+      return;
+    }
     send({
       jsonrpc: "2.0",
       method: "session/update",
@@ -113,6 +138,25 @@ rl.on("line", (line) => {
       },
     });
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (pendingPerm && msg.id === pendingPerm.reqId && ("result" in msg || "error" in msg)) {
+    const p = pendingPerm;
+    pendingPerm = null;
+    const outcome = msg.result?.outcome?.optionId ?? msg.result?.outcome?.outcome ?? "unknown";
+    record({ method: "permission_outcome", outcome, sessionId: p.sid });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: p.sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "perm:" + outcome },
+        },
+      },
+    });
+    send({ jsonrpc: "2.0", id: p.id, result: { stopReason: "end_turn" } });
     return;
   }
   if (msg.method === "session/close") {
@@ -468,5 +512,100 @@ describe("ACP broker cross-client session/fork and AcpBackend bootstrap fork", (
     expect(prompts[0]!.text).toContain("first question")
     // Second turn must not re-inject the context block
     expect(prompts[1]!.text).toBe("second question")
+  })
+
+  test("rejects async spawn errors cleanly instead of crashing the parent process", async () => {
+    const dir = makeTempDir()
+    let caught: unknown
+    try {
+      await spawnDetachedChecked(join(dir, "definitely-missing-ghostty-binary"), [], { cwd: dir })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(Error)
+  })
+
+  test("closes tracked external panels via PID files across non-Hyprland platforms", async () => {
+    const dir = makeTempDir()
+    const pidFile = join(dir, "zaly-btw-pid-test.pid")
+    const cleanup = registerBtwPanelPid(pidFile, 424_242)
+    expect(existsSync(pidFile)).toBe(true)
+
+    const killed: { pid: number; signal: string }[] = []
+    const closed = await closeExternalBtwPanels({
+      env: {},
+      killPid: (pid, signal) => {
+        killed.push({ pid, signal })
+      },
+      pidFiles: [pidFile],
+    })
+
+    expect(closed).toBe(1)
+    expect(killed).toEqual([{ pid: 424_242, signal: "SIGTERM" }])
+    expect(existsSync(pidFile)).toBe(false)
+    cleanup()
+  })
+
+  test("enforces read-only permission guard on external ACP and local /btw panels", async () => {
+    const dir = makeTempDir()
+    const { scriptPath } = writeFakeForkAcpAgent(dir, { supportsFork: true })
+
+    // 1. ACP panel with readOnly: true auto-rejects mutating requests while allowing read requests
+    const seenByHandler: string[] = []
+    const acp = new AcpBackend({
+      agent: { command: [process.execPath, scriptPath], id: "custom-ro", label: "RO" },
+      broker: false,
+      cwd: dir,
+      onPermission: async (req) => {
+        seenByHandler.push(req.toolCall?.kind ?? "unknown")
+        return { outcome: { optionId: "allow", outcome: "selected" } }
+      },
+      readOnly: true,
+      stateFile: false,
+      tools: [],
+    })
+    cleanups.push(() => acp.dispose())
+    await acp.start()
+
+    let out = ""
+    acp.on("stream-event", ({ event }) => {
+      if (event.type === "text-delta") out += event.delta
+    })
+
+    acp.send({ content: "request-write-perm", role: "user" })
+    await acp.waitIdle()
+    expect(out).toContain("perm:reject")
+    expect(seenByHandler).toEqual([])
+
+    out = ""
+    acp.send({ content: "request-read-perm", role: "user" })
+    await acp.waitIdle()
+    expect(out).toContain("perm:allow")
+    expect(seenByHandler).toEqual(["read"])
+
+    // 2. Local agent booted from --btw-file enforces readonly preset and drops edit/patch/write
+    const handoffPath = writeBtwLaunchFile(
+      {
+        cwd: dir,
+        local: true,
+        readOnly: true,
+        systemHint: SIDE_BRANCH_SYSTEM_HINT,
+        version: 1,
+      },
+      dir
+    )
+    const ctx = new CliContext({ btwFile: handoffPath, local: true, mcp: false })
+    await ctx.loadConfig()
+    const { agent } = await loadAgent(ctx)
+    cleanups.push(async () => {
+      await agent.dispose()
+      await ctx.cleanup()
+    })
+
+    const resolvedTools = await agent.ctx.tools()
+    const toolNames = resolvedTools.map((t) => t.name)
+    expect(toolNames).not.toContain("edit")
+    expect(toolNames).not.toContain("patch")
+    expect(toolNames).not.toContain("write")
   })
 })

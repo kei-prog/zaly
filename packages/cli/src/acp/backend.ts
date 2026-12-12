@@ -432,6 +432,8 @@ export type AcpBackendOptions = {
    * `OUT_OF_TURN_TURN_CAP_MS`).
    */
   outOfTurnTurnCapMs?: number
+  /** Enforce read-only permission guard on the primary session (used for external `/btw` panels). */
+  readOnly?: boolean
   reasoning?: string
   /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
   resumeLatest?: boolean
@@ -686,7 +688,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   #wrapPermission(handler: AcpPermissionHandler | undefined): AcpPermissionHandler {
     return async (req) => {
-      if (this.#branchSessions.has(req.sessionId) && isMutatingAcpPermissionRequest(req)) {
+      if (
+        (this.#opts.readOnly === true || this.#branchSessions.has(req.sessionId)) &&
+        isMutatingAcpPermissionRequest(req)
+      ) {
         return rejectPermissionResult(req)
       }
       if (!handler) return { outcome: { outcome: "cancelled" } }

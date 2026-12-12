@@ -223,6 +223,7 @@ export type AcpToolLocation = {
 }
 
 export type AcpToolCallUpdate = {
+  _meta?: Record<string, unknown> | null
   args?: Record<string, unknown>
   content?: AcpToolCallContent[]
   kind?: string
@@ -263,6 +264,8 @@ export type AcpSessionUpdate =
       sessionUpdate: "available_commands_update"
     }
   | {
+      /** Running session cost; claude-agent-acp sends it only with a model turn's result. */
+      cost?: { amount: number; currency: string } | null
       size?: number
       sessionUpdate: "usage_update"
       used?: number

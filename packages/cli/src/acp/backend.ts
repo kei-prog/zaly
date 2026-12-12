@@ -26,6 +26,7 @@ import type {
   AcpSessionState,
   AcpSessionSummary,
   AcpSessionUpdate,
+  AcpToolCallUpdate,
 } from "./types.ts"
 
 import { uuidv7 } from "@zaly/agent"
@@ -78,6 +79,12 @@ export const OUT_OF_TURN_SETTLE_MS = 1500
 export const OUT_OF_TURN_TOOL_CAP_MS = 15 * 60_000
 
 /**
+ * How long a model turn the agent started on its own may stay quiet, with no
+ * tool call pending, before it is settled without the result that ends it.
+ */
+export const OUT_OF_TURN_TURN_CAP_MS = 5 * 60_000
+
+/**
  * Timer for work the agent starts outside any prompt we sent: the adapter's
  * idle `/compact`, or the follow-up after a background task ends. A prompt
  * response is what normally returns the status to idle, and ACP v1 sends none
@@ -100,6 +107,19 @@ class OutOfTurnSettle {
     clearTimeout(this.#timer)
     this.#timer = undefined
   }
+}
+
+/**
+ * Whether the tool call is claude-agent-acp reporting a compaction. One that
+ * runs while idle is not part of a model turn, so no result follows it.
+ */
+function isCompactionToolCall(update: AcpToolCallUpdate): boolean {
+  const claudeCode = update._meta?.claudeCode
+  return (
+    typeof claudeCode === "object" &&
+    claudeCode !== null &&
+    (claudeCode as { toolName?: unknown }).toolName === "compact"
+  )
 }
 
 function hasPendingTool(tools: ReadonlyMap<string, TrackedToolCall>): boolean {
@@ -400,6 +420,12 @@ export type AcpBackendOptions = {
    * status settles back to idle (defaults to `OUT_OF_TURN_SETTLE_MS`).
    */
   outOfTurnSettleMs?: number
+  /**
+   * How long a model turn the agent started on its own may stay quiet, with no
+   * tool call pending, before it is settled without its result (defaults to
+   * `OUT_OF_TURN_TURN_CAP_MS`).
+   */
+  outOfTurnTurnCapMs?: number
   reasoning?: string
   /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
   resumeLatest?: boolean
@@ -523,6 +549,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #stateFile?: AcpStateFile
   #branchSessions = new Map<string, AcpBranchSession>()
   #outOfTurn = new OutOfTurnSettle()
+  /** The agent runs a model turn of its own whose result has not arrived yet. */
+  #autonomousTurn = false
+  /** The agent has marked the end of a model turn with a cost-bearing usage update. */
+  #turnResultSeen = false
   #preparePromise?: Promise<void>
   #startPromise?: Promise<void>
   #disposed = false
@@ -604,6 +634,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#branchSessions.clear()
       this.#lastStop = { error: err, kind: "error", reason: err.message }
       this.#outOfTurn.cancel()
+      this.#autonomousTurn = false
       this.#setStatus("idle")
       void this.emit("stop", { ...this.#lastStop, status: this.#status })
     })
@@ -963,6 +994,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#sessionTitle = normalizeTitle(opts?.title)
     this.#plan = []
     this.#sessionId = sessionId
+    this.#dropOutOfTurn()
     this.#replayUserBuf = ""
     this.#replaying = true
     void this.emit("session-reset", {})
@@ -1001,6 +1033,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.#ensureMcpServer()
     const res = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
     this.#sessionId = res.sessionId
+    this.#dropOutOfTurn()
     this.#quotaStuck = false
     this.#quotaError = undefined
     this.#applySessionState(res)
@@ -1071,7 +1104,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   stop(): void {
     this.#discardQueue()
-    if ((this.#running || this.#inFlight.size > 0) && this.#sessionId) {
+    if ((this.#turnOpen() || this.#autonomousTurn) && this.#sessionId) {
       this.#client.cancel(this.#sessionId)
     }
   }
@@ -1375,12 +1408,48 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
    */
   #noteActivity(status?: AgentStatus): void {
     if (status) this.#setStatus(status)
-    if (!this.#turnOpen()) {
-      this.#outOfTurn.arm(
-        () => this.#settleOutOfTurn(),
-        this.#opts.outOfTurnSettleMs ?? OUT_OF_TURN_SETTLE_MS
-      )
+    if (this.#turnOpen()) return
+    if (this.#autonomousTurn) {
+      // The turn's result ends it, so a quiet gap is the model thinking between
+      // steps. The caps only cover a result that never arrives.
+      const capMs = hasPendingTool(this.#tools)
+        ? OUT_OF_TURN_TOOL_CAP_MS
+        : (this.#opts.outOfTurnTurnCapMs ?? OUT_OF_TURN_TURN_CAP_MS)
+      this.#outOfTurn.arm(() => this.#settleOutOfTurn(true), capMs)
+      return
     }
+    this.#outOfTurn.arm(
+      () => this.#settleOutOfTurn(),
+      this.#opts.outOfTurnSettleMs ?? OUT_OF_TURN_SETTLE_MS
+    )
+  }
+
+  /**
+   * A tool call the agent started outside our prompts means it is running a
+   * model turn of its own (claude-agent-acp answering a finished background
+   * task, a scheduled wakeup). Agents that mark the end of a turn keep the
+   * status busy until that mark instead of settling on the first quiet gap.
+   */
+  #noteAutonomousToolCall(): void {
+    if (this.#turnResultSeen && !this.#turnOpen()) this.#autonomousTurn = true
+  }
+
+  /** The agent reported the result of a model turn. */
+  #noteTurnResult(): void {
+    this.#turnResultSeen = true
+    if (!this.#autonomousTurn) return
+    this.#autonomousTurn = false
+    if (!this.#turnOpen()) this.#noteActivity()
+  }
+
+  /**
+   * Forget work the agent was running on its own in a session we just left:
+   * its updates no longer reach us, so nothing else would end it.
+   */
+  #dropOutOfTurn(): void {
+    this.#outOfTurn.cancel()
+    this.#autonomousTurn = false
+    if (!this.#turnOpen()) this.#setStatus("idle")
   }
 
   #settleOutOfTurn(force = false): void {
@@ -1389,6 +1458,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#outOfTurn.arm(() => this.#settleOutOfTurn(true), OUT_OF_TURN_TOOL_CAP_MS)
       return
     }
+    this.#autonomousTurn = false
     this.#tools.clear()
     this.#elicitationSummaries.clear()
     void this.emit("step-end", {})
@@ -1417,6 +1487,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
     this.#lastReplyText = ""
     this.#outOfTurn.cancel()
+    this.#autonomousTurn = false
     this.#setStatus("streaming")
 
     const id = this.#nextInFlightId++
@@ -1487,6 +1558,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#quotaStuck = false
       this.#quotaError = undefined
       this.#outOfTurn.cancel()
+      this.#autonomousTurn = false
       this.#setStatus("streaming")
       try {
         // oxlint-disable-next-line no-await-in-loop
@@ -1576,7 +1648,12 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         const existing = this.#tools.get(toolUpdate.toolCallId)
         const { result, tracked } = mapToolCallUpdate(toolUpdate, existing)
         this.#tools.set(tracked.id, tracked)
-        if (!this.#replaying) this.#noteActivity(tracked.completed ? undefined : "running-tools")
+        if (!this.#replaying) {
+          if (toolUpdate.sessionUpdate === "tool_call" && !isCompactionToolCall(toolUpdate)) {
+            this.#noteAutonomousToolCall()
+          }
+          this.#noteActivity(tracked.completed ? undefined : "running-tools")
+        }
         void this.emit("tool-calls", { calls: [tracked.call] })
         if (result) {
           const summary = this.#elicitationSummaries.get(toolUpdate.toolCallId)
@@ -1597,6 +1674,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         if (typeof update.used === "number") {
           this.#usage.setContextUsed(update.used)
         }
+        if (update.cost && !this.#replaying) this.#noteTurnResult()
         void this.emit("state", {})
         return
       }

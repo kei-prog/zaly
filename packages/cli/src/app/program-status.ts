@@ -28,7 +28,7 @@ const ST = "\x1b\\"
 const OSC_2 = "\x1b]2;"
 const OSC_7501 = "\x1b]7501;"
 const SAFE_TOKEN = /^[A-Za-z0-9._/-]+$/
-const PLACEHOLDER_REX_WINDOW = /^Window\s+[0-9a-f]{6,}$/i
+const PLACEHOLDER_REX_WINDOW = /^(?:Window\s+[0-9a-f]{6,}|Shell)$/i
 const MAX_TITLE_CHARS = 80
 const MAX_TAB_TITLE_CHARS = 60
 const MAX_MSG_CHARS = 140
@@ -46,7 +46,10 @@ export function isRexTabTitleEnabled(env: NodeJS.ProcessEnv = process.env): bool
   return raw !== "0" && raw !== "false" && raw !== "off"
 }
 
-/** Returns true when a Rex window label is still empty or a default `Window <hex>` placeholder. */
+/**
+ * Returns true when a Rex window label is still empty or a default placeholder
+ * (`Window <hex>` from Rex/Omarex or `Shell` from rex-rune).
+ */
 export function isPlaceholderRexWindowLabel(label: string | undefined): boolean {
   const trimmed = label?.trim() ?? ""
   return trimmed.length === 0 || PLACEHOLDER_REX_WINDOW.test(trimmed)

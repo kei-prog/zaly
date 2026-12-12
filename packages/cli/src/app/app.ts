@@ -17,6 +17,7 @@ import { Picker } from "@zaly/tui/services/picker"
 import { agentState, loadAgent } from "../core/agent.ts"
 import { shouldResumeLatest } from "../core/session.ts"
 import { CopyHistory } from "./copy-history.ts"
+import { attachLocalSessionTitle } from "./local-session-title.ts"
 import { attachProgramStatus } from "./program-status.ts"
 import { ToolHistory } from "./tool-history.ts"
 import { BtwController } from "./widgets/btw.ts"
@@ -67,6 +68,7 @@ export class App {
   #reasoningVisibility: ReturnType<typeof createReasoningVisibility>
   #autoCollapseTools: ReturnType<typeof createAutoCollapseTools>
   #programStatus?: { dispose: () => void }
+  #localSessionTitle?: { dispose: () => void }
   #btw?: BtwController
   #threadSummary?: ThreadSummaryController
   #acpCleanup?: () => void
@@ -267,12 +269,14 @@ export class App {
     const disposeStatus = () => {
       cleanupBtwPid?.()
       void app.#btw?.dispose()
+      app.#localSessionTitle?.dispose()
       app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
     }
     const restoreTerminal = () => {
       cleanupBtwPid?.()
       void app.#btw?.dispose()
+      app.#localSessionTitle?.dispose()
       app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
       app.renderer.stop()
@@ -652,6 +656,14 @@ export class App {
     if (this.isExiting()) return
     const agent = this.agent
     agentState(agent, this.#state)
+    this.#localSessionTitle?.dispose()
+    this.#localSessionTitle = attachLocalSessionTitle({
+      agent,
+      env: this.#ctx.systemEnv,
+      logger: this.#ctx.logger.child("title"),
+      skip: Boolean(this.ctx.btwPayload),
+      state: this.#state,
+    })
 
     agent.ctx.on("session", async ({ session }) => {
       const { replay } = await import("./replay.ts")
@@ -671,6 +683,8 @@ export class App {
   #resetAgentView(): void {
     this.#acpCleanup?.()
     this.#acpCleanup = undefined
+    this.#localSessionTitle?.dispose()
+    this.#localSessionTitle = undefined
     this.#agentStream?.reset()
     void this.#btw?.resetAll()
     this.#copyHistory.clear()

@@ -83,6 +83,10 @@ export class ActionsComposer implements ComposerPlugin {
         return
       }
     }
+    if (action.fn) {
+      await action.fn(actionCtx)
+      return
+    }
     ctx.app.actions.dispatch(action, actionCtx)
   }
 }

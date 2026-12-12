@@ -197,6 +197,11 @@ export class App {
     return this.#startupQueueSignal.get()
   }
 
+  /** True while at least one message is queued in the startup submit queue. */
+  get hasQueuedStartupSubmits(): boolean {
+    return this.#startupQueue.length > 0
+  }
+
   /** Hold a message submitted during startup so it dispatches automatically once ready. */
   enqueueStartupSubmit(item: InputValue): void {
     this.#startupQueue.push({ attachments: [...item.attachments], value: item.value })

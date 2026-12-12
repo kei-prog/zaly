@@ -86,6 +86,9 @@ function createStubApp(opts: {
     enqueueStartupSubmit: (item: InputValue) => {
       queue.set([...queue.get(), item])
     },
+    get hasQueuedStartupSubmits() {
+      return queue.get().length > 0
+    },
     notify: (msg: string) => notifications.push(msg),
     get queuedStartupSubmits() {
       return queue.get()
@@ -148,6 +151,57 @@ test("composer validates and queues plain messages and non-immediate slash comma
   setFlags({ canQueue: false, ready: false })
   expect(composer.validate("blocked after error")).toBe(false)
   expect(notifications.at(-1)).toContain("App is not ready yet")
+})
+
+test("composer.submit awaits async slash actions before returning so queued follow-ups run in order", async () => {
+  const { app } = createStubApp({ canQueueStartupSubmit: false, ready: true })
+  const events: string[] = []
+  let activeSession = "sess-1"
+
+  const acp = {
+    send: (msgs: readonly { content: unknown }[]) => {
+      const content = msgs[0]?.content
+      events.push(`prompt:${activeSession}:${typeof content === "string" ? content : ""}`)
+    },
+    supportsImage: false,
+    waitIdle: async () => {},
+  }
+  ;(app as unknown as { acp: typeof acp }).acp = acp
+
+  app.actions.register(
+    {
+      "session.fail": {
+        cmd: "failnew",
+        desc: "failing async slash action",
+        fn: async () => {
+          await new Promise((r) => setTimeout(r, 15))
+          throw new Error("new session failed")
+        },
+      },
+      "session.new": {
+        cmd: "new",
+        desc: "async new session",
+        fn: async () => {
+          events.push("new:start")
+          await new Promise((r) => setTimeout(r, 30))
+          activeSession = "sess-2"
+          events.push("new:end")
+        },
+      },
+    },
+    { default: false }
+  )
+
+  const composer = createComposer(app)
+  void composer.ui
+
+  await composer.submit({ attachments: [], value: "/new" })
+  await composer.submit({ attachments: [], value: "after new" })
+  expect(events).toEqual(["new:start", "new:end", "prompt:sess-2:after new"])
+
+  await expect(composer.submit({ attachments: [], value: "/failnew" })).rejects.toThrow(
+    "new session failed"
+  )
 })
 
 test("app.stop cancels startup queue before touching an unloaded agent", () => {

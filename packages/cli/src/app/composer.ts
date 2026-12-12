@@ -59,6 +59,15 @@ type PluginFeat = "format" | "validate" | "submit" | "render"
 
 const STARTUP_IMMEDIATE_ACTION_IDS = new Set(["app.help", "global.quit"])
 
+function getLocalAgent(app: App): Agent | undefined {
+  if (app.acp) return undefined
+  try {
+    return app.agent
+  } catch {
+    return undefined
+  }
+}
+
 export class Composer {
   #app: App
   #plugins: ComposerPlugin[] = []
@@ -177,7 +186,7 @@ export class Composer {
     }
     const ctx = this.ctx({
       ...value,
-      agent: this.#app.acp ? undefined : this.#app.ctx.$agent,
+      agent: getLocalAgent(this.#app),
       extra: [],
     })
     for (const plugin of this.plugins("submit", ctx)) {
@@ -204,9 +213,12 @@ export class Composer {
     const ret = (this.#input = input({
       canAttach: (att) => {
         if (this.#app.acp) return att.type === "image" && this.#app.acp.supportsImage
-        if (!this.#app.ready) return this.#app.ctx.isAcp ? att.type === "image" : false
-        const model = this.#app.ctx.$agent?.model
-        if (!model) return false
+        const model = getLocalAgent(this.#app)?.model
+        if (!model) {
+          return !this.#app.ready && this.#app.canQueueStartupSubmit && this.#app.ctx.isAcp
+            ? att.type === "image"
+            : false
+        }
         if (att.type === "image" && model.canAttach("image")) return true
         if (att.type === "pdf" && model.canAttach("pdf")) return true
         return false

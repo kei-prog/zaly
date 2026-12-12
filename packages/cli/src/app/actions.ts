@@ -633,9 +633,14 @@ export function appActions({ app }: { app: App }) {
       cmd: "stop",
       desc: "Stop the current agent turn or running tool batch.",
       fn: () => {
-        if (app.cancelStartupQueue()) return
-        if (app.acp) app.acp.stop()
-        else app.ctx.$agent?.stop()
+        if (app.hasQueuedStartupSubmits && app.cancelStartupQueue()) return
+        if (app.acp) {
+          app.acp.stop()
+          return
+        }
+        try {
+          app.agent.stop()
+        } catch {}
       },
       keys: ["esc"],
     },

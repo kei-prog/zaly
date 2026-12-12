@@ -491,14 +491,20 @@ async function isHyprlandBtwSpecialVisible(): Promise<boolean> {
   }
 }
 
+export function hasHyprlandBtwInSpecialWorkspace(clients: readonly HyprClient[]): boolean {
+  const expected = `special:${BTW_HYPRLAND_SPECIAL_WS}`
+  return clients.some((win) => win.workspace?.name === expected)
+}
+
 /**
  * Toggle an already-open Omarchy `special:zaly-btw` Ghostty panel in 0ms.
- * Returns `true` when an existing panel was toggled/focused, or `false` if no
- * btw Ghostty window is currently open.
+ * Only dispatches `toggle_special` when a panel actually lives in
+ * `special:zaly-btw`, avoiding toggling an empty special workspace on Hyprland
+ * setups that do not define a custom `org.omarchy.zaly-btw` workspace rule.
  */
 export async function toggleHyprlandBtwPanel(): Promise<boolean> {
   const clients = await listHyprlandBtwClients()
-  if (clients.length === 0) return false
+  if (!hasHyprlandBtwInSpecialWorkspace(clients)) return false
   const res = await execFileQuiet(
     "hyprctl",
     ["dispatch", `hl.dsp.workspace.toggle_special("${BTW_HYPRLAND_SPECIAL_WS}")`],

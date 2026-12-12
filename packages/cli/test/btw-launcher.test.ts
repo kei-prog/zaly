@@ -12,6 +12,7 @@ import {
   computeMacRightPanelGeometry,
   consumeBtwLaunchFile,
   detectBtwLaunchTarget,
+  hasHyprlandBtwInSpecialWorkspace,
   parseGhosttyFontHints,
   registerBtwPanelPid,
   resolveZalySpawnCommand,
@@ -374,6 +375,20 @@ describe("btw external Ghostty launcher", () => {
     })
     expect(existsSync(path)).toBe(false)
     expect(consumeBtwLaunchFile(path)).toBeUndefined()
+  })
+
+  test("only targets special:zaly-btw toggle when a panel actually lives in that special workspace", () => {
+    expect(hasHyprlandBtwInSpecialWorkspace([])).toBe(false)
+    expect(
+      hasHyprlandBtwInSpecialWorkspace([
+        { class: BTW_HYPRLAND_CLASS, workspace: { id: 1, name: "1" } },
+      ])
+    ).toBe(false)
+    expect(
+      hasHyprlandBtwInSpecialWorkspace([
+        { class: BTW_HYPRLAND_CLASS, workspace: { id: -98, name: "special:zaly-btw" } },
+      ])
+    ).toBe(true)
   })
 
   test("resolves current bun/node entry command cleanly", () => {

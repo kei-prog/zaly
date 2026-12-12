@@ -169,6 +169,28 @@ export class AuthManager {
     const logins: AuthLogin[] = []
     const oauth = await this.#oauthOpts(provider)
 
+    if (provider.id === "openai-chatgpt" && oauth) {
+      const path = this.#json.path
+      return [
+        {
+          desc: "Continue with ChatGPT",
+          login: async (opts) => {
+            const { loginChatGPT } = await import("./chatgpt.ts")
+            const old = this.get(provider.id)
+            const token = await loginChatGPT(
+              opts,
+              path,
+              old?.type === "oauth" ? old.token.chatgpt : undefined
+            )
+            if (opts.signal?.aborted) return
+            const key = await oauth.apiKey(token)
+            await this.set(provider.id, { key: key.key, token, type: "oauth" })
+            return key
+          },
+          method: "oauth-browser",
+        },
+      ]
+    }
     if (oauth?.browser)
       logins.push({
         desc: `Login to ${provider.name} via browser`,
@@ -281,8 +303,14 @@ export class AuthManager {
       }
       const oauth = await this.#oauthOpts(provider)
       if (!oauth) return
-      const { refreshToken } = await import("./oauth/token.ts")
-      const current = await refreshToken(token, oauth)
+      let current: OAuthToken
+      if (provider.id === "openai-chatgpt") {
+        const { refreshChatGPT } = await import("./chatgpt.ts")
+        current = await refreshChatGPT(token)
+      } else {
+        const { refreshToken } = await import("./oauth/token.ts")
+        current = await refreshToken(token, oauth)
+      }
       const { source: _source, ...key } = await oauth.apiKey(current)
       result = { ...key, token: current, type: "oauth" }
       return { ...secrets, [id]: result }

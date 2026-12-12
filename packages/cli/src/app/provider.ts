@@ -17,7 +17,14 @@ type AuthStatus = {
   details?: string
 }
 
-const recommended = new Set(["openai", "openai-codex", "anthropic", "openrouter", "google"])
+const recommended = new Set([
+  "openai",
+  "openai-chatgpt",
+  "openai-codex",
+  "anthropic",
+  "openrouter",
+  "google",
+])
 
 function isRecommended(p: ModelProvider): boolean {
   return recommended.has(p.id) || p.source !== "models.dev"
@@ -219,6 +226,10 @@ export async function login(app: App, provider?: ModelProvider): Promise<void> {
     )
     if (!apiKey) return
 
+    if (provider.id === "openai-chatgpt") {
+      const models = await app.ctx.models()
+      models.refresh()
+    }
     app.notify(`Logged in to **${provider.name}** successfully.`, {
       level: "success",
       title: "Login",

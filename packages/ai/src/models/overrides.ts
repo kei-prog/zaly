@@ -40,6 +40,22 @@ const codexModels: Record<string, number> = {
 
 // oxlint-disable-next-line sort-keys
 export const builtinOverrides: Record<string, Partial<ModelProvider> | undefined> = {
+  "openai-chatgpt": {
+    api: "openai-responses",
+    baseUrl: "https://api.openai.com/v1",
+    doc: "https://developers.openai.com/siwc/token-sharing-open-source",
+    id: "openai-chatgpt",
+    models: [],
+    name: "OpenAI — Sign in with ChatGPT",
+    oauth: async () => import("../auth/chatgpt.ts").then((m) => m.chatgptOAuth),
+    quirks: {
+      maxTokensField: "none",
+      responsesInclude: ["reasoning.encrypted_content"],
+      responsesStore: false,
+      responsesSystemAs: "instructions",
+      temperatureSupported: false,
+    },
+  },
   // ── OpenAI Codex (ChatGPT subscription backend) ─────────────────────
   // Synthetic provider that clones the codex-family models from the
   // openai catalog and routes them at the chatgpt.com backend used by

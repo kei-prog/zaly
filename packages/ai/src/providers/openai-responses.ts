@@ -108,7 +108,9 @@ interface ResponsesRequest {
   model: string
   input: ResponsesInputItem[]
   instructions?: string
-  tools?: ResponsesTool[]
+  tools?:
+    | ResponsesTool[]
+    | { type: "namespace"; name: string; description: string; tools: ResponsesTool[] }[]
   tool_choice?: "auto" | "required" | "none" | { type: "function"; name: string }
   temperature?: number
   max_output_tokens?: number
@@ -150,6 +152,7 @@ interface ResponsesMessageItem {
 
 interface ResponsesFunctionCallItem {
   type: "function_call"
+  namespace?: string
   call_id: string
   name: string
   arguments: string
@@ -244,6 +247,19 @@ async function buildRequest(req: ProviderRequest): Promise<ResponsesRequest> {
   if (quirks.responsesStore !== undefined) out.store = quirks.responsesStore
   if (quirks.responsesInclude !== undefined) out.include = quirks.responsesInclude
 
+  if (model.provider.id === "openai-chatgpt") {
+    if (out.tools)
+      out.tools = [
+        {
+          description: "Zaly local tools",
+          name: "zaly",
+          tools: out.tools as ResponsesTool[],
+          type: "namespace",
+        },
+      ]
+    for (const item of input) if (item.type === "function_call") item.namespace = "zaly"
+    if (typeof out.tool_choice === "object") Object.assign(out.tool_choice, { namespace: "zaly" })
+  }
   return out
 }
 

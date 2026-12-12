@@ -276,6 +276,24 @@ class ModelCollection extends BaseCollection<
   async #buildCatalog(): Promise<ModelCatalog> {
     const overrides = await this.#overrides()
     const cat = await loadCatalog()
+    const plan = cat.provider("openai-chatgpt")
+    const auth = this.#auth
+    if (plan && auth?.get(plan.id)?.type === "oauth") {
+      try {
+        const key = await auth.getAuth(plan)
+        if (key?.source === "oauth") {
+          const { chatGPTModels } = await import("./auth/chatgpt.ts")
+          overrides.push({
+            id: plan.id,
+            models: await chatGPTModels(key.key),
+            name: plan.name,
+            replaceModels: true,
+          })
+        }
+      } catch (error) {
+        this.#logger?.warn("Unable to load ChatGPT models. Try /login again.", error)
+      }
+    }
     return cat.fork(overrides, { logger: this.#logger })
   }
 

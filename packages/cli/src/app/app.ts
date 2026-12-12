@@ -1,11 +1,13 @@
 import type { Agent } from "@zaly/agent"
 import type { ConfigManager } from "@zaly/config"
 import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
-import type { AcpBackend } from "../acp/backend.ts"
+import type { AcpBackend, acpAgentState } from "../acp/backend.ts"
 import type { CliContext } from "../core/ctx.ts"
 import type { AppState } from "../types.ts"
+import type { attachAcpCommands } from "./acp-commands.ts"
 import type { Composer } from "./composer.ts"
 import type { BlockedStatus, Osc7501BlockedKind } from "./program-status.ts"
+import type { attachStream } from "./stream.ts"
 
 import { createRenderer, createStore, effect, memo, signal, toAccessor } from "@zaly/tui"
 import { Dialog } from "@zaly/tui/services/dialog"
@@ -21,6 +23,15 @@ import { createReasoningVisibility } from "./widgets/reasoning.ts"
 import { ThreadSummaryController } from "./widgets/thread-summary.ts"
 import { createAutoCollapseTools } from "./widgets/tool-group.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
+
+type AcpPreloadResult =
+  | {
+      acpAgentState: typeof acpAgentState
+      attachAcpCommands: typeof attachAcpCommands
+      attachStream: typeof attachStream
+      backend: AcpBackend
+    }
+  | { error: unknown }
 
 /**
  * App = the long-lived glue between Agent and Renderer. Startup is
@@ -174,7 +185,17 @@ export class App {
 
   static async run(ctx: CliContext): Promise<void> {
     const app = new App(ctx)
-    await app.#initRenderer()
+    const acpPreload = ctx.isAcp ? app.#preloadAcp() : undefined
+    try {
+      await app.#initRenderer()
+    } catch (error) {
+      if (acpPreload) {
+        await acpPreload
+          .then((res) => ("backend" in res ? res.backend.dispose() : undefined))
+          .catch(() => {})
+      }
+      throw error
+    }
     const interrupt = () => ctx.exit(130)
     const terminate = () => ctx.exit(143)
     const hangup = () => ctx.exit(129)
@@ -195,7 +216,7 @@ export class App {
     ctx.events.on("exit", disposeStatus)
     process.once("exit", restoreTerminal)
     try {
-      const startup = app.#initSessionAndAgent().catch((error) => {
+      const startup = app.#initSessionAndAgent(acpPreload).catch((error) => {
         if (!ctx.exiting) app.#handleInitError(error)
       })
       const code = await ctx.waitExit()
@@ -406,9 +427,9 @@ export class App {
   /** Phase B — load session first (cheap), paint replay, then build
    *  the agent (heavy). The user sees their conversation history
    *  before model resolution finishes. */
-  async #initSessionAndAgent(): Promise<void> {
+  async #initSessionAndAgent(acpPreload?: Promise<AcpPreloadResult>): Promise<void> {
     if (this.ctx.isAcp) {
-      await this.ctx.timings.span("startup", (t) => t.span("acp", () => this.initAcp()))
+      await this.ctx.timings.span("startup", (t) => t.span("acp", () => this.initAcp(acpPreload)))
       if (this.isExiting()) return
       if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
       this.#loading = false
@@ -575,58 +596,97 @@ export class App {
     await prev.dispose().catch((error) => this.ctx.logger.error(error))
   }
 
-  async initAcp(): Promise<void> {
-    const [
-      { AcpBackend, acpAgentState },
-      { resolveAcpAgent },
-      { attachStream },
-      { allowAcp },
-      { askElicitation },
-      { attachAcpCommands },
-    ] = await Promise.all([
-      import("../acp/backend.ts"),
-      import("../acp/presets.ts"),
-      import("./stream.ts"),
-      import("./permissions.ts"),
-      import("./elicitation.ts"),
-      import("./acp-commands.ts"),
-    ])
+  async #preloadAcp(): Promise<AcpPreloadResult> {
+    try {
+      const [
+        { AcpBackend, acpAgentState },
+        { resolveAcpAgent },
+        { attachStream },
+        { allowAcp },
+        { askElicitation },
+        { attachAcpCommands },
+      ] = await Promise.all([
+        import("../acp/backend.ts"),
+        import("../acp/presets.ts"),
+        import("./stream.ts"),
+        import("./permissions.ts"),
+        import("./elicitation.ts"),
+        import("./acp-commands.ts"),
+      ])
 
-    const agent = resolveAcpAgent({
-      agent: this.ctx.effectiveAgent,
-      agentCmd: this.ctx.flags.agentCmd,
-      configured: this.$.agents,
-      env: this.ctx.systemEnv,
-    })
-    if (!agent) throw new Error("ACP agent configuration could not be resolved")
+      const agent = resolveAcpAgent({
+        agent: this.ctx.effectiveAgent,
+        agentCmd: this.ctx.flags.agentCmd,
+        configured: this.$.agents,
+        env: this.ctx.systemEnv,
+      })
+      if (!agent) throw new Error("ACP agent configuration could not be resolved")
 
-    const extraMcpServers =
-      this.ctx.flags.mcp === false
-        ? []
-        : await this.ctx.mcp.resolveAcpForwardServers({
-            forwardAll: this.ctx.flags.forwardMcp === true,
-          })
+      const extraMcpServers =
+        this.ctx.flags.mcp === false
+          ? []
+          : await this.ctx.mcp.resolveAcpForwardServers({
+              forwardAll: this.ctx.flags.forwardMcp === true,
+            })
 
-    const backend = new AcpBackend({
-      agent,
-      cwd: this.config.paths.cwd,
-      env: {
-        ...this.ctx.systemEnv,
-        ...agent.env,
-      },
-      extraMcpServers,
-      logger: this.ctx.logger.child("acp"),
-      mode: this.ctx.flags.agentMode,
-      model: this.ctx.flags.model,
-      onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
-      onPermission: (req) => allowAcp(req, this),
-      reasoning: this.ctx.flags.reasoning,
-      resumeLatest: shouldResumeLatest(this.ctx.flags),
-      sessionId: this.ctx.flags.new ? undefined : this.ctx.flags.session,
-      stateFile: true,
-      tools: this.ctx.effectiveAgentTools,
-      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
-    })
+      const resumeLatest = shouldResumeLatest(this.ctx.flags)
+      const sessionId = this.ctx.flags.new ? undefined : this.ctx.flags.session
+
+      const backend = new AcpBackend({
+        agent,
+        cwd: this.config.paths.cwd,
+        env: {
+          ...this.ctx.systemEnv,
+          ...agent.env,
+        },
+        extraMcpServers,
+        logger: this.ctx.logger.child("acp"),
+        mode: this.ctx.flags.agentMode,
+        model: this.ctx.flags.model,
+        onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
+        onPermission: (req) => allowAcp(req, this),
+        reasoning: this.ctx.flags.reasoning,
+        resumeLatest,
+        sessionId,
+        stateFile: true,
+        tools: this.ctx.effectiveAgentTools,
+        version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
+      })
+
+      // Overlap ACP bootstrap with Phase A renderer setup. New sessions have no
+      // replay events to miss, so start the full session creation immediately;
+      // resumed sessions prepare transport + initialize first so replay streams
+      // only after `attachStream` is mounted.
+      const hasReplay = Boolean(sessionId) || resumeLatest
+      const preflight = hasReplay ? backend.prepare() : backend.start()
+      preflight.catch(() => {})
+
+      return {
+        acpAgentState,
+        attachAcpCommands,
+        attachStream,
+        backend,
+      }
+    } catch (error) {
+      return { error }
+    }
+  }
+
+  async initAcp(acpPreload?: Promise<AcpPreloadResult>): Promise<void> {
+    const preloaded = await (acpPreload ?? this.#preloadAcp())
+    if ("error" in preloaded) throw preloaded.error
+
+    const { acpAgentState, attachAcpCommands, attachStream, backend } = preloaded
+    if (this.isExiting()) {
+      await backend.dispose()
+      return
+    }
+
+    await this.#initActionsPromise
+    if (this.isExiting()) {
+      await backend.dispose()
+      return
+    }
 
     this.#ctx.acp = backend
     const detachState = acpAgentState(backend, this.#state)

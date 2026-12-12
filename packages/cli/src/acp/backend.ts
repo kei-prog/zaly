@@ -9,6 +9,7 @@ import type {
 } from "@zaly/ai"
 import type { Logger } from "@zaly/shared/logger"
 import type { AgentState, PlanEntry, PlanEntryStatus } from "../core/types.ts"
+import type { AcpBrokerConnectOptions } from "./broker.ts"
 import type { AcpElicitationHandler, AcpPermissionHandler } from "./client.ts"
 import type { TrackedToolCall } from "./mapper.ts"
 import type { AcpBridgeToolName } from "./mcp-server.ts"
@@ -29,6 +30,7 @@ import type {
 
 import { uuidv7 } from "@zaly/agent"
 import { Emitter, formatNumber, normPath, prettyPath, toError } from "@zaly/shared"
+import { canUseAcpBroker } from "./broker.ts"
 import { AcpClient } from "./client.ts"
 import { formatElicitationSummary } from "./elicitation.ts"
 import {
@@ -382,6 +384,8 @@ export type AcpBackendEvents = {
 
 export type AcpBackendOptions = {
   agent: AcpResolvedAgent
+  /** Reuse a shared local ACP broker when eligible (defaults to automatic for `agy`). */
+  broker?: boolean | Partial<AcpBrokerConnectOptions>
   cwd: string
   env?: NodeJS.ProcessEnv
   /** Opt-in remote MCP servers forwarded to the ACP agent (empty by default so ACP agents don't get duplicates). */
@@ -519,6 +523,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #stateFile?: AcpStateFile
   #branchSessions = new Map<string, AcpBranchSession>()
   #outOfTurn = new OutOfTurnSettle()
+  #preparePromise?: Promise<void>
+  #startPromise?: Promise<void>
   #disposed = false
 
   constructor(opts: AcpBackendOptions) {
@@ -537,12 +543,39 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       const restoreDir = typeof opts.restoreDir === "string" ? opts.restoreDir : undefined
       this.#stateFile = new AcpStateFile(opts.stateFile, { restoreDir })
     }
+    const baseEnv = opts.env ?? process.env
     const clientEnv: NodeJS.ProcessEnv = {
-      ...(opts.env ?? process.env),
+      ...baseEnv,
       ZALY_ACP_AGENT: opts.agent.id,
       ZALY_CLIENT: "1",
     }
+    let brokerConfig: AcpBrokerConnectOptions | undefined
+    if (opts.broker && typeof opts.broker === "object") {
+      brokerConfig = {
+        agentId: opts.agent.id,
+        command: opts.agent.command,
+        env: baseEnv,
+        logger: opts.logger,
+        ...opts.broker,
+      }
+    } else if (
+      opts.broker !== false &&
+      canUseAcpBroker({
+        agentEnv: opts.agent.env,
+        agentId: opts.agent.id,
+        command: opts.agent.command,
+        env: baseEnv,
+      })
+    ) {
+      brokerConfig = {
+        agentId: opts.agent.id,
+        command: opts.agent.command,
+        env: baseEnv,
+        logger: opts.logger,
+      }
+    }
     this.#client = new AcpClient({
+      broker: brokerConfig,
       command: opts.agent.command,
       cwd: opts.cwd,
       env: clientEnv,
@@ -587,8 +620,21 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
   }
 
-  async start(): Promise<void> {
-    await this.#bootstrap(this.#opts)
+  /**
+   * Connect to the ACP server (via shared broker when eligible, or direct child)
+   * and complete the `initialize` handshake. Safe to call ahead of `start()`
+   * to overlap connection setup with UI initialization.
+   */
+  prepare(): Promise<void> {
+    return (this.#preparePromise ??= this.#prepare(this.#opts))
+  }
+
+  start(): Promise<void> {
+    return (this.#startPromise ??= this.#bootstrap(this.#opts))
+  }
+
+  get usingBroker(): boolean {
+    return this.#client.usingBroker
   }
 
   set onElicitation(handler: AcpElicitationHandler | undefined) {
@@ -1173,9 +1219,9 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
   }
 
-  async #bootstrap(opts: AcpBackendOptions): Promise<void> {
+  async #prepare(opts: AcpBackendOptions): Promise<void> {
     await this.#ensureMcpServer()
-    this.#client.start()
+    await this.#client.connect()
     this.#initResult = await this.#client.initialize({
       clientCapabilities: {
         ...(this.#client.hasElicitationHandler ? { elicitation: { form: {} } } : {}),
@@ -1188,6 +1234,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       },
       protocolVersion: 1,
     })
+  }
+
+  async #bootstrap(opts: AcpBackendOptions): Promise<void> {
+    await this.prepare()
 
     let resumed = false
     if (opts.sessionId) {
@@ -1232,20 +1282,23 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
     if (opts.model) {
       const match = findAcpModel(this.listModels(), opts.model)
-      if (match) await this.setModel(match.id)
-      else this.#logger?.warn(`ACP model \`${opts.model}\` not found in available models`)
+      if (match) {
+        if (match.id !== this.currentModelId) await this.setModel(match.id)
+      } else {
+        this.#logger?.warn(`ACP model \`${opts.model}\` not found in available models`)
+      }
     }
 
     if (opts.reasoning) {
       const match = this.listReasoningLevels().find((r) => r.id === opts.reasoning)
-      if (match) await this.setReasoning(match.id)
+      if (match && match.id !== this.currentReasoningId) await this.setReasoning(match.id)
     }
 
     if (opts.mode) {
       const match = this.listModes().find(
         (m) => m.id === opts.mode || m.name.toLowerCase() === opts.mode?.toLowerCase()
       )
-      if (match) await this.setMode(match.id)
+      if (match && match.id !== this.currentModeId) await this.setMode(match.id)
     }
 
     this.#quotaStuck = false

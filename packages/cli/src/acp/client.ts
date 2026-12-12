@@ -1,5 +1,7 @@
 import type { Logger } from "@zaly/shared/logger"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
+import type { Socket } from "node:net"
+import type { AcpBrokerConnectOptions } from "./broker.ts"
 import type {
   AcpCreateElicitationParams,
   AcpCreateElicitationResult,
@@ -28,6 +30,7 @@ import type {
 
 import { Emitter, toError } from "@zaly/shared"
 import { spawn } from "node:child_process"
+import { connectAcpBroker, resolveAgyExecutable } from "./broker.ts"
 
 export type AcpClientEvents = {
   exit: { code?: number; exitSignal?: NodeJS.Signals }
@@ -45,6 +48,7 @@ export type AcpElicitationHandler = (
 ) => Promise<AcpCreateElicitationResult>
 
 export type AcpClientOptions = {
+  broker?: AcpBrokerConnectOptions
   command: string[]
   cwd: string
   env?: NodeJS.ProcessEnv
@@ -70,10 +74,13 @@ function formatRpcError(method: string, error: JsonRpcError): Error {
 }
 
 /**
- * Low-level stdio JSON-RPC 2.0 client for Agent Client Protocol (ACP) servers.
+ * Low-level stdio/Unix-socket JSON-RPC 2.0 client for Agent Client Protocol (ACP) servers.
  */
 export class AcpClient extends Emitter<AcpClientEvents> {
   #proc?: ChildProcessWithoutNullStreams
+  #socket?: Socket
+  #connectPromise?: Promise<void>
+  #usingBroker = false
   #nextId = 1
   #pending = new Map<JsonRpcId, PendingRequest>()
   #stdoutBuf = ""
@@ -96,6 +103,10 @@ export class AcpClient extends Emitter<AcpClientEvents> {
     return this.#onElicitation !== undefined
   }
 
+  get usingBroker(): boolean {
+    return this.#usingBroker
+  }
+
   set onElicitation(handler: AcpElicitationHandler | undefined) {
     this.#onElicitation = handler
   }
@@ -108,9 +119,58 @@ export class AcpClient extends Emitter<AcpClientEvents> {
     return this.#closed
   }
 
+  async connect(): Promise<void> {
+    if (this.#socket || this.#proc || this.#closed) return
+    if (this.#connectPromise) return this.#connectPromise
+    this.#connectPromise = (async () => {
+      if (this.#opts.broker) {
+        const attached = await connectAcpBroker({
+          ...this.#opts.broker,
+          hasElicitation: this.#opts.broker.hasElicitation ?? this.hasElicitationHandler,
+          logger: this.#opts.broker.logger ?? this.#opts.logger,
+        })
+        if (this.#closed) {
+          attached?.socket.destroy()
+          return
+        }
+        if (attached) {
+          this.#attachSocket(attached.socket, attached.buffered)
+          return
+        }
+      }
+      if (!this.#closed) this.start()
+    })().finally(() => {
+      this.#connectPromise = undefined
+    })
+    return this.#connectPromise
+  }
+
+  #attachSocket(socket: Socket, buffered: string): void {
+    this.#socket = socket
+    this.#usingBroker = true
+    socket.setEncoding("utf8")
+    socket.on("data", (chunk: string) => this.#onStdout(chunk))
+    socket.on("error", (error) => {
+      if (this.#closed) return
+      this.#failAll(new Error(`ACP broker connection error: ${error.message}`))
+    })
+    socket.on("close", () => {
+      const wasClosed = this.#closed
+      this.#closed = true
+      this.#socket = undefined
+      if (wasClosed) return
+      this.#failAll(new Error("ACP broker connection closed unexpectedly"))
+      void this.emit("exit", { code: 1 })
+    })
+    if (buffered.length > 0) {
+      this.#onStdout(buffered)
+    }
+  }
+
   start(): void {
-    if (this.#proc) return
-    const [cmd, ...args] = this.#opts.command
+    if (this.#proc || this.#socket) return
+    const resolved = resolveAgyExecutable(this.#opts.command, this.#opts.env ?? process.env)
+    const [cmd, ...args] = resolved
     if (!cmd) throw new Error("ACP command cannot be empty")
     const proc = spawn(cmd, args, {
       cwd: this.#opts.cwd,
@@ -262,8 +322,17 @@ export class AcpClient extends Emitter<AcpClientEvents> {
   }
 
   #write(payload: JsonRpcNotification | JsonRpcRequest | JsonRpcResponse): void {
+    if (this.#closed) {
+      throw new Error("ACP agent process is not running")
+    }
+    const socket = this.#socket
+    if (socket) {
+      if (socket.destroyed) throw new Error("ACP broker connection is closed")
+      socket.write(`${JSON.stringify(payload)}\n`)
+      return
+    }
     const proc = this.#proc
-    if (!proc || this.#closed || proc.stdin.destroyed) {
+    if (!proc || proc.stdin.destroyed) {
       throw new Error("ACP agent process is not running")
     }
     proc.stdin.write(`${JSON.stringify(payload)}\n`)
@@ -284,7 +353,7 @@ export class AcpClient extends Emitter<AcpClientEvents> {
   }
 
   request<T>(method: string, params?: unknown): Promise<T> {
-    if (!this.#proc) this.start()
+    if (!this.#proc && !this.#socket) this.start()
     const id = this.#nextId++
     const { promise, reject, resolve } = Promise.withResolvers<T>()
     this.#pending.set(id, {
@@ -302,7 +371,7 @@ export class AcpClient extends Emitter<AcpClientEvents> {
   }
 
   notify(method: string, params?: unknown): void {
-    if (!this.#proc || this.#closed) return
+    if ((!this.#proc && !this.#socket) || this.#closed) return
     try {
       this.#write({ jsonrpc: "2.0", method, params })
     } catch (error) {
@@ -362,9 +431,17 @@ export class AcpClient extends Emitter<AcpClientEvents> {
   async dispose(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+    const socket = this.#socket
+    this.#socket = undefined
     const proc = this.#proc
     this.#proc = undefined
     this.#failAll(new Error("ACP client disposed"))
+    if (socket) {
+      try {
+        socket.end()
+        socket.destroy()
+      } catch {}
+    }
     if (!proc) return
     try {
       proc.stdin.end()

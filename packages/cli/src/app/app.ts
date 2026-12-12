@@ -60,6 +60,7 @@ export class App {
   #copyHistory = new CopyHistory()
   #toolHistory = new ToolHistory()
   #working = signal(0)
+  readonly browseBlocked = signal<BlockedStatus | undefined>(undefined)
   #blocked = signal<BlockedStatus | undefined>(undefined)
   #startupQueue: InputValue[] = []
   #startupQueueSignal = signal<readonly InputValue[]>([])
@@ -392,7 +393,7 @@ export class App {
 
     this.#renderer.start()
     this.#programStatus = attachProgramStatus({
-      getBlocked: () => this.#blocked.get(),
+      getBlocked: () => this.#blocked.get() ?? this.browseBlocked.get(),
       state: this.#state,
       writer: this.#renderer.terminal,
     })

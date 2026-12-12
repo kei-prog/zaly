@@ -5,6 +5,7 @@ import type { App } from "./app.ts"
 import type { ToolGroupController } from "./widgets/tool-group.ts"
 
 import { signal, toAccessor } from "@zaly/tui"
+import { BrowseHandoffs } from "./browse-handoffs.ts"
 import { getCopyHistory } from "./copy-history.ts"
 import { messageWidgets, sessionNodeWidgets } from "./message.ts"
 import { getToolHistory } from "./tool-history.ts"
@@ -44,7 +45,10 @@ class AgentStream {
   #toolsPending = signal(false)
   #toolGroup?: ToolGroupController
 
+  #handoffs: BrowseHandoffs
+
   constructor(public app: App) {
+    this.#handoffs = new BrowseHandoffs(app)
     this.attach()
   }
 
@@ -74,6 +78,7 @@ class AgentStream {
     this.#toolsPending.set(false)
     for (const entry of this.#tools.values()) entry.view?.close()
     this.#tools.clear()
+    this.#handoffs.clear()
     if (opts.collapseTools) this.#finishToolGroup()
     if (hadActive) getCopyHistory(this.app)?.touch()
   }
@@ -329,8 +334,22 @@ class AgentStream {
         },
         opts
       )
-      acp.on("tool-calls", ({ calls }) => this.onToolCalls(calls), opts)
-      acp.on("tool-result", ({ call, result }) => this.onToolResult(call, result), opts)
+      acp.on(
+        "tool-calls",
+        ({ calls, replay }) => {
+          this.onToolCalls(calls)
+          if (!replay) for (const call of calls) this.#handoffs.track(call)
+        },
+        opts
+      )
+      acp.on(
+        "tool-result",
+        ({ call, result }) => {
+          this.#handoffs.finish(call.id)
+          this.onToolResult(call, result)
+        },
+        opts
+      )
       acp.on("step-end", () => this.flush({ collapseTools: true }), opts)
       acp.on(
         "stop",

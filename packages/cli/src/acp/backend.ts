@@ -398,7 +398,7 @@ export type AcpBackendEvents = {
   "step-end": Record<string, never>
   stop: AgentStop & { status: AgentStatus }
   "stream-event": { event: StreamEvent }
-  "tool-calls": { calls: ToolCallPart[] }
+  "tool-calls": { calls: ToolCallPart[]; replay?: boolean }
   "tool-result": { call: ToolCallPart; result: ToolResult }
 }
 
@@ -1654,7 +1654,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
           }
           this.#noteActivity(tracked.completed ? undefined : "running-tools")
         }
-        void this.emit("tool-calls", { calls: [tracked.call] })
+        void this.emit("tool-calls", { calls: [tracked.call], replay: this.#replaying })
         if (result) {
           const summary = this.#elicitationSummaries.get(toolUpdate.toolCallId)
           if (summary !== undefined) {

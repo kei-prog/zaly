@@ -449,7 +449,7 @@ export function openCopyHints(app: App, opts: OpenCopyHintsOpts = {}): boolean {
       app.notify("Nothing to copy.", { level: "warn" })
       return
     }
-    void app.yank(content, { label: hintTargetLabel(target.kind) })
+    void app.yank(content, { label: hintTargetLabel(target.kind), mirror: true })
   }
 
   // Paint one compact floating badge right over each visible bubble icon (col 1..3).

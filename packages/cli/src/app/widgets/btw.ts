@@ -609,7 +609,7 @@ export class BtwController {
       this.#app.notify("No side-branch reply to copy yet.", { level: "warn" })
       return
     }
-    await this.#app.yank(reply, { label: "side-branch reply" })
+    await this.#app.yank(reply, { label: "side-branch reply", mirror: true })
   }
 
   #ensureOverlayOpen(): void {

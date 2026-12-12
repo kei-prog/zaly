@@ -460,7 +460,7 @@ export function appActions({ app }: { app: App }) {
       fn: async () => {
         const sel = app.renderer.selection.text
         if (sel) {
-          await app.yank(sel)
+          await app.yank(sel, { mirror: true })
           return
         }
 
@@ -471,7 +471,7 @@ export function appActions({ app }: { app: App }) {
         if (allTargets.length === 0) {
           const draft = app.composer.value
           if (!draft) return app.notify("Nothing to copy yet.", { level: "warn" })
-          await app.yank(draft, { label: "draft" })
+          await app.yank(draft, { label: "draft", mirror: true })
           return
         }
 
@@ -536,6 +536,7 @@ export function appActions({ app }: { app: App }) {
           if (picked) {
             await app.yank(picked.copyText, {
               label: picked.label,
+              mirror: true,
             })
           }
         }
@@ -548,6 +549,14 @@ export function appActions({ app }: { app: App }) {
         await openPicker()
       },
       keys: ["ctrl-y"],
+    },
+    "app.copySelection": {
+      desc: "Copy selected text.",
+      fn: async () => {
+        const sel = app.renderer.selection.text
+        if (sel) await app.yank(sel, { mirror: true })
+      },
+      keys: ["ctrl-shift-c"],
     },
     "app.help": {
       cmd: "help",

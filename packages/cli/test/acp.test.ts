@@ -4,6 +4,7 @@ import type { AcpRequestPermissionParams } from "../src/acp/types.ts"
 import type { App } from "../src/app/app.ts"
 import type { AppState } from "../src/types.ts"
 
+import { zalyPersonality } from "@zaly/agent"
 import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { stripAnsi } from "@zaly/shared/ansi"
@@ -781,7 +782,7 @@ rl.on("line", (line) => {
   expect(records[1].method).toBe("session/load")
   expect(records[1].params.mcpServers).toEqual([])
   expect(records[1].params._meta).toEqual({
-    antigravity: { systemPrompt: { append: buildAgyHostPromptHint() } },
+    antigravity: { systemPrompt: { append: buildAgySystemPromptAppend() } },
   })
   expect(JSON.stringify(records[1].params._meta)).not.toContain('ServerName="zaly"')
 
@@ -1557,16 +1558,16 @@ rl.on("line", (line) => {
   expect(fallbackReply).toBe("FALLBACK_ERROR:-32601")
 })
 
-test("buildAgySystemPromptAppend always includes static Zaly host hint and appends MCP tools when enabled", () => {
-  const hostOnly = buildAgySystemPromptAppend([])
-  expect(hostOnly).toBe(buildAgyHostPromptHint())
-  expect(hostOnly).toContain("Zaly")
-  expect(hostOnly).toContain("zaly --session")
-  expect(hostOnly).toContain("za --session")
-  expect(hostOnly).not.toContain('ServerName="zaly"')
+test("buildAgySystemPromptAppend includes Zaly host and personality and appends MCP tools when enabled", () => {
+  const withoutTools = buildAgySystemPromptAppend([])
+  expect(withoutTools).toBe([buildAgyHostPromptHint(), zalyPersonality].join("\n\n"))
+  expect(withoutTools).toContain("Zaly")
+  expect(withoutTools).toContain("zaly --session")
+  expect(withoutTools).toContain("za --session")
+  expect(withoutTools).not.toContain('ServerName="zaly"')
 
   const withTools = buildAgySystemPromptAppend(["grep"])
-  expect(withTools).toContain(buildAgyHostPromptHint())
+  expect(withTools).toContain(withoutTools)
   expect(withTools).toContain('ServerName="zaly"')
   expect(withTools).toContain("`grep`")
 })

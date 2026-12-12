@@ -10,7 +10,7 @@ import type { Composer } from "./composer.ts"
 import type { BlockedStatus, Osc7501BlockedKind } from "./program-status.ts"
 import type { attachStream } from "./stream.ts"
 
-import { Spawn } from "@zaly/shared/process"
+import { Spawn, TextStream } from "@zaly/shared/process"
 import { createRenderer, createStore, effect, memo, signal, toAccessor } from "@zaly/tui"
 import { Dialog } from "@zaly/tui/services/dialog"
 import { Notifier } from "@zaly/tui/services/notifier"
@@ -313,17 +313,27 @@ export class App {
     const { clipboard } = await import("@zaly/tui/clipboard")
     const ok = await this.ctx.logger.try(() => clipboard.write(text))
     if (ok) {
-      const mirror = process.env.ZALY_COPY_MIRROR
+      const mirror = process.env.ZALY_COPY_MIRROR?.trim()
       if (opts?.mirror && mirror && process.platform === "darwin") {
         // Preserve copy order without blocking the local clipboard on SSH.
         this.#mirror = this.#mirror.then(async () => {
           await this.ctx.logger.try(async () => {
-            await new Spawn(mirror, [], {
-              stderr: false,
+            const res = await new Spawn(mirror, [], {
+              maxBuffer: 16_384,
+              stderr: new TextStream(),
               stdin: text,
               stdout: false,
               timeout: 5000,
             }).result
+            if (res.killed || res.code !== 0) {
+              const detail = res.stderr.trim()
+              const reason = res.killed
+                ? `killed (${res.killReason ?? "unknown"})`
+                : `exit ${res.code}`
+              this.ctx.logger.warn(
+                `Clipboard mirror failed (${reason})${detail ? `: ${detail}` : ""}`
+              )
+            }
           })
         })
       }

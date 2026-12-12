@@ -22,13 +22,14 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
 } from "node:fs"
 import { createConnection, createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
-import { basename, delimiter, dirname, join } from "pathe"
+import { basename, delimiter, dirname, join, resolve as resolvePath } from "pathe"
 
 export const ACP_BROKER_PROTOCOL_VERSION = 1
 export const DEFAULT_ACP_BROKER_IDLE_MS = 30 * 60_000
@@ -366,10 +367,60 @@ function safeBrokerCwd(env: NodeJS.ProcessEnv = process.env): string {
   return tmpdir()
 }
 
+/**
+ * Canonicalize per-tab `SSH_AUTH_SOCK` symlinks (such as Rex's
+ * `.../rex/agent/<client>/t-<tab> -> .../s-<session>`) to their underlying
+ * target path while preserving strict isolation between distinct SSH agents.
+ * Only follows symlinks owned by the current user and handles dangling targets
+ * (where the multiplexer creates the session socket lazily) safely.
+ */
+function canonicalizeSshAuthSock(sockPath: string): string {
+  const uid = process.getuid?.()
+  let current = sockPath
+  let followed = false
+  const seen = new Set<string>()
+  for (let hop = 0; hop < 8; hop++) {
+    if (seen.has(current)) return sockPath
+    seen.add(current)
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(current)
+    } catch {
+      if (!followed) return sockPath
+      try {
+        return join(realpathSync(dirname(current)), basename(current))
+      } catch {
+        return current
+      }
+    }
+    if (!st.isSymbolicLink()) {
+      if (!followed) return sockPath
+      try {
+        return realpathSync(current)
+      } catch {
+        return current
+      }
+    }
+    if (uid !== undefined && st.uid !== uid) return sockPath
+    let target: string
+    try {
+      target = readlinkSync(current)
+    } catch {
+      return sockPath
+    }
+    followed = true
+    current = resolvePath(dirname(current), target)
+  }
+  return sockPath
+}
+
 function buildBrokerEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = { ...env }
   for (const key of STRIPPED_BROKER_ENV_KEYS) {
     delete clean[key]
+  }
+  if (typeof clean.SSH_AUTH_SOCK === "string" && clean.SSH_AUTH_SOCK.length > 0) {
+    clean.SSH_AUTH_SOCK = canonicalizeSshAuthSock(clean.SSH_AUTH_SOCK)
   }
   return clean
 }

@@ -419,6 +419,53 @@ test("computeAgyBrokerFingerprint detects auth and settings changes via stat met
   expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: "/tmp/ssh-a" })).not.toBe(
     computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: "/tmp/ssh-b" })
   )
+
+  // Rex-style per-tab SSH_AUTH_SOCK symlinks pointing to the same session socket share one broker,
+  // even when the target socket is created lazily (dangling symlink), while distinct targets isolate.
+  const rexAgentDir = join(home, "rex-agent")
+  mkdirSync(rexAgentDir, { mode: 0o700, recursive: true })
+  const sessionA = join(rexAgentDir, "s-session-a")
+  const sessionB = join(rexAgentDir, "s-session-b")
+  const tabA1 = join(rexAgentDir, "t-tab-a1")
+  const tabA2 = join(rexAgentDir, "t-tab-a2")
+  const tabB1 = join(rexAgentDir, "t-tab-b1")
+  symlinkSync(sessionA, tabA1)
+  symlinkSync(sessionA, tabA2)
+  symlinkSync(sessionB, tabB1)
+
+  expect(resolveBrokerSocketPath({ env: { ...env, SSH_AUTH_SOCK: tabA1 } })).toBe(
+    resolveBrokerSocketPath({ env: { ...env, SSH_AUTH_SOCK: tabA2 } })
+  )
+  expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: tabA1 })).toBe(
+    computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: tabA2 })
+  )
+  // Different underlying SSH agent targets must still strictly isolate.
+  expect(resolveBrokerSocketPath({ env: { ...env, SSH_AUTH_SOCK: tabA1 } })).not.toBe(
+    resolveBrokerSocketPath({ env: { ...env, SSH_AUTH_SOCK: tabB1 } })
+  )
+  expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: tabA1 })).not.toBe(
+    computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: tabB1 })
+  )
+
+  // Existing target behind symlinks also canonicalizes identically across sibling tabs.
+  const liveSession = join(rexAgentDir, "s-live")
+  writeFileSync(liveSession, "")
+  const liveTab1 = join(rexAgentDir, "t-live-1")
+  const liveTab2 = join(rexAgentDir, "t-live-2")
+  symlinkSync(liveSession, liveTab1)
+  symlinkSync(liveSession, liveTab2)
+  expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: liveTab1 })).toBe(
+    computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: liveTab2 })
+  )
+
+  // Symlink cycles must terminate safely without looping or throwing.
+  const loopA = join(rexAgentDir, "loop-a")
+  const loopB = join(rexAgentDir, "loop-b")
+  symlinkSync(loopB, loopA)
+  symlinkSync(loopA, loopB)
+  expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: loopA })).not.toBe(
+    computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: loopB })
+  )
 })
 
 test("AcpBrokerServer shares one upstream across concurrent clients, isolates sessions, and skips redundant config RPCs", async () => {
@@ -652,16 +699,26 @@ test("AcpBrokerServer isolates execution env mismatches via fallback and rejects
   const socketPath = join(dir, "ctx.sock")
   const { counterPath, logPath, scriptPath } = writeFakeAcpAgent(dir)
 
+  const rexAgentDir = join(dir, "rex-agent")
+  mkdirSync(rexAgentDir, { mode: 0o700, recursive: true })
+  const sharedAgentTarget = join(rexAgentDir, "s-shared-session")
+  const tabSockA = join(rexAgentDir, "t-tab-a")
+  const tabSockSibling = join(rexAgentDir, "t-tab-sibling")
+  symlinkSync(sharedAgentTarget, tabSockA)
+  symlinkSync(sharedAgentTarget, tabSockSibling)
+
   const envA: NodeJS.ProcessEnv = {
     ...process.env,
     GH_TOKEN: "token-a",
     HOME: homeA,
+    SSH_AUTH_SOCK: tabSockA,
     XDG_DATA_HOME: xdgA,
   }
   const envASiblingTab: NodeJS.ProcessEnv = {
     ...envA,
     OSC7577_TOKEN: "pane-sibling",
     REX_BLOCK: "block:sibling",
+    SSH_AUTH_SOCK: tabSockSibling,
     STARSHIP_SESSION_KEY: "sibling-key",
   }
   const envB: NodeJS.ProcessEnv = {

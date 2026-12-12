@@ -458,7 +458,8 @@ test("computeAgyBrokerFingerprint detects auth and settings changes via stat met
     computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: liveTab2 })
   )
 
-  // Relative `..` targets inside a symlinked parent directory resolve against the physical parent.
+  // Relative `..` targets inside a symlinked parent directory or after an embedded symlink
+  // component (`tab -> alias/../agent.sock`) resolve using filesystem semantics.
   const realRoot = join(rexAgentDir, "real")
   const realTabs = join(realRoot, "tabs")
   mkdirSync(realTabs, { mode: 0o700, recursive: true })
@@ -468,9 +469,14 @@ test("computeAgyBrokerFingerprint detects auth and settings changes via stat met
   symlinkSync(realTabs, tabsAlias)
   const relTabViaAlias = join(tabsAlias, "t-rel")
   symlinkSync("../agent.sock", join(realTabs, "t-rel"))
+  const embeddedAliasTab = join(rexAgentDir, "t-embedded-alias")
+  symlinkSync("alias-tabs/../agent.sock", embeddedAliasTab)
   const directTabToReal = join(rexAgentDir, "t-direct-real")
   symlinkSync(realAgentSock, directTabToReal)
   expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: relTabViaAlias })).toBe(
+    computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: directTabToReal })
+  )
+  expect(computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: embeddedAliasTab })).toBe(
     computeBrokerEnvDigest({ ...env, SSH_AUTH_SOCK: directTabToReal })
   )
 

@@ -29,7 +29,7 @@ import {
 } from "node:fs"
 import { createConnection, createServer } from "node:net"
 import { homedir, tmpdir } from "node:os"
-import { basename, delimiter, dirname, join, resolve as resolvePath } from "pathe"
+import { basename, delimiter, dirname, join } from "pathe"
 
 export const ACP_BROKER_PROTOCOL_VERSION = 1
 export const DEFAULT_ACP_BROKER_IDLE_MS = 30 * 60_000
@@ -368,54 +368,83 @@ function safeBrokerCwd(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
+ * Resolve a path left-to-right following POSIX symlink semantics so any
+ * intermediate symlink is expanded before subsequent `..` segments are
+ * collapsed, while preserving a trailing non-existent component (e.g. a
+ * lazily created Rex session socket). Rejects symlinks owned by other
+ * non-root users and aborts on symlink loops or `..` past missing entries.
+ */
+function resolveSymlinkPathPosix(rawPath: string, uid: number | undefined): string | undefined {
+  let resolved = "/"
+  if (!rawPath.startsWith("/")) {
+    try {
+      resolved = realpathSync(process.cwd())
+    } catch {
+      resolved = process.cwd()
+    }
+  }
+  const queue = rawPath.split("/").filter((s) => s.length > 0)
+  let hops = 0
+  while (queue.length > 0) {
+    const seg = queue.shift()!
+    if (seg === ".") continue
+    if (seg === "..") {
+      resolved = dirname(resolved)
+      continue
+    }
+    const next = join(resolved, seg)
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(next)
+    } catch (error) {
+      // Preserve a non-existent tail only on ENOENT when no `..` follows it.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || queue.includes("..")) {
+        return undefined
+      }
+      resolved = next
+      for (const rem of queue) {
+        if (rem !== ".") resolved = join(resolved, rem)
+      }
+      return resolved
+    }
+    if (st.isSymbolicLink()) {
+      if (uid !== undefined && st.uid !== uid && st.uid !== 0) return undefined
+      if (++hops > 32) return undefined
+      let target: string
+      try {
+        target = readlinkSync(next)
+      } catch {
+        return undefined
+      }
+      if (target.startsWith("/")) resolved = "/"
+      const targetParts = target.split("/").filter((s) => s.length > 0)
+      queue.unshift(...targetParts)
+      continue
+    }
+    if (queue.length > 0 && !st.isDirectory()) return undefined
+    resolved = next
+  }
+  return resolved
+}
+
+/**
  * Canonicalize per-tab `SSH_AUTH_SOCK` symlinks (such as Rex's
  * `.../rex/agent/<client>/t-<tab> -> .../s-<session>`) to their underlying
  * target path while preserving strict isolation between distinct SSH agents.
- * Only follows symlinks owned by the current user and handles dangling targets
+ * Only rewrites symlinks owned by the current user and handles dangling targets
  * (where the multiplexer creates the session socket lazily) safely.
  */
 function canonicalizeSshAuthSock(sockPath: string): string {
   const uid = process.getuid?.()
-  let current = sockPath
-  let followed = false
-  const seen = new Set<string>()
-  for (let hop = 0; hop < 8; hop++) {
-    if (seen.has(current)) return sockPath
-    seen.add(current)
-    let st: ReturnType<typeof lstatSync>
-    try {
-      st = lstatSync(current)
-    } catch {
-      if (!followed) return sockPath
-      try {
-        return join(realpathSync(dirname(current)), basename(current))
-      } catch {
-        return current
-      }
-    }
-    if (!st.isSymbolicLink()) {
-      if (!followed) return sockPath
-      try {
-        return realpathSync(current)
-      } catch {
-        return current
-      }
-    }
-    if (uid !== undefined && st.uid !== uid) return sockPath
-    let target: string
-    try {
-      target = readlinkSync(current)
-    } catch {
-      return sockPath
-    }
-    let parentDir = dirname(current)
-    try {
-      parentDir = realpathSync(parentDir)
-    } catch {}
-    followed = true
-    current = resolvePath(parentDir, target)
+  let st: ReturnType<typeof lstatSync>
+  try {
+    st = lstatSync(sockPath)
+  } catch {
+    return sockPath
   }
-  return sockPath
+  if (!st.isSymbolicLink()) return sockPath
+  if (uid !== undefined && st.uid !== uid) return sockPath
+  return resolveSymlinkPathPosix(sockPath, uid) ?? sockPath
 }
 
 function buildBrokerEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {

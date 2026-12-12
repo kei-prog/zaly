@@ -27,7 +27,10 @@ export class MessageComposer implements ComposerPlugin {
   }
 
   validate(_text: string, ctx: ComposerCtx): true | string {
-    if (!ctx.app.ready) return "App is not ready yet. Please wait a moment and try again."
+    if (!ctx.app.ready) {
+      if (ctx.app.canQueueStartupSubmit) return true
+      return "App is not ready yet. Please wait a moment and try again."
+    }
     if (ctx.app.acp) return true
     if (!ctx.app.agent.model)
       return "No active model. Please use `/model` to select a model and try again."

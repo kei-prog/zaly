@@ -12,9 +12,11 @@ import { actionsSource, filesSource } from "@zaly/tui/widgets/completions"
 import { divider } from "@zaly/tui/widgets/divider"
 import { each } from "@zaly/tui/widgets/each"
 import { overlay } from "@zaly/tui/widgets/overlay"
+import { show } from "@zaly/tui/widgets/show"
 import { text } from "@zaly/tui/widgets/text"
 import { widget } from "@zaly/tui/widgets/widget"
 import { resolve } from "pathe"
+import { previewStatusLine } from "../program-status.ts"
 import { footer } from "./footer.ts"
 
 /**
@@ -49,11 +51,23 @@ export const appUi = ({
     })
   }
 
+  const queued = memo(() => app.queuedStartupSubmits)
+
   return box(
     { padding: [1, 0, 0, 0] },
     slot("ui:above"),
     box(
       { flexDirection: "column", flexGrow: 1, padding: [0, 1], style: "ui", width: "fill" },
+      show({
+        children: () =>
+          text(({ style }) => {
+            const items = queued()
+            const preview = previewStatusLine(items[0]?.value, 60) ?? "(message)"
+            const extra = items.length > 1 ? ` (+${items.length - 1} more)` : ""
+            return `${style.accent("⏳ Queued")} ${style.dim("·")} ${preview}${style.dim(`${extra} · Esc to edit`)}`
+          }),
+        when: memo(() => queued().length > 0),
+      }),
       divider(),
       box(
         { flexDirection: "row", gap: 1 },

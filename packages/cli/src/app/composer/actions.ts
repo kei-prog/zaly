@@ -40,7 +40,10 @@ export class ActionsComposer implements ComposerPlugin {
     ctx.stop()
 
     const action = ctx.app.actions.find({ cmd: actionMatch[2] })
-    if (!action) return `Unknown action: \`${actionMatch[2]}\`.`
+    if (!action) {
+      if (!ctx.app.ready && ctx.app.canQueueStartupSubmit) return true
+      return `Unknown action: \`${actionMatch[2]}\`.`
+    }
     return true
   }
 
@@ -79,6 +82,10 @@ export class ActionsComposer implements ComposerPlugin {
         )
         return
       }
+    }
+    if (action.fn) {
+      await action.fn(actionCtx)
+      return
     }
     ctx.app.actions.dispatch(action, actionCtx)
   }

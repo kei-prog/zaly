@@ -1025,7 +1025,7 @@ export function appActions({ app }: { app: App }) {
     }),
     "session.btw": {
       cmd: "btw",
-      desc: "Open or continue a multi-turn side branch from the current conversation (--new, --list, --close).",
+      desc: "Open a right-docked Ghostty `/btw` panel forked from this conversation (--new, --close, --inline, --list).",
       fn: async ({ rawArgs, source }) => {
         if (!app.ready) {
           app.notify("Wait until the session finishes loading before opening a side branch.", {
@@ -1035,12 +1035,60 @@ export function appActions({ app }: { app: App }) {
         }
         const btw = app.btw
         if (!btw) return
+        const canTryExternalBase = !btw.preferInline && Boolean(app.ctx)
+
+        if (source === "key" && !canTryExternalBase) {
+          await btw.toggle()
+          return
+        }
+
+        const { parseBtwCommandArgs } = await import("./btw.ts")
+        const parsed =
+          source === "key" ? parseBtwCommandArgs(undefined) : parseBtwCommandArgs(rawArgs)
+
+        const canTryExternal = !parsed.inline && canTryExternalBase
+
+        if (canTryExternal) {
+          const { closeHyprlandBtwPanels, launchExternalBtw, toggleHyprlandBtwPanel } =
+            await import("./btw-launcher.ts")
+
+          if (parsed.mode === "close") {
+            const closedWindows = await closeHyprlandBtwPanels()
+            if (btw.branches.length > 0) await btw.closeBranch()
+            if (closedWindows === 0 && btw.branches.length === 0) {
+              app.notify("No side-branch panels are open.", { level: "info" })
+            }
+            return
+          }
+
+          if (parsed.mode === "list") {
+            if (btw.branches.length > 0) {
+              await btw.pickBranch()
+              return
+            }
+            if (await toggleHyprlandBtwPanel()) return
+            app.notify("No side-branch panels are open. Run `/btw` to open one.", { level: "info" })
+            return
+          }
+
+          try {
+            const res = await launchExternalBtw(app, {
+              forceNew: parsed.mode === "new",
+              initialPrompt: parsed.prompt,
+            })
+            if (res.kind !== "fallback") return
+          } catch (error) {
+            app.notify(
+              `Failed to open Ghostty btw panel (${error instanceof Error ? error.message : String(error)}); falling back to inline overlay.`,
+              { level: "warn" }
+            )
+          }
+        }
+
         if (source === "key") {
           await btw.toggle()
           return
         }
-        const { parseBtwCommandArgs } = await import("./btw.ts")
-        const parsed = parseBtwCommandArgs(rawArgs)
         switch (parsed.mode) {
           case "list": {
             await btw.pickBranch()

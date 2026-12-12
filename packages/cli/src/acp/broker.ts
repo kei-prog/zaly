@@ -41,7 +41,6 @@ const EARLY_UPDATE_TTL_MS = 3000
 
 const SESSION_SCOPED_METHODS = new Set([
   "session/close",
-  "session/fork",
   "session/prompt",
   "session/set_config_option",
   "session/set_mode",
@@ -655,7 +654,11 @@ class UpstreamPool {
       return
     }
 
-    if (method === "session/new" || method === "session/load") {
+    // Allow `session/fork` from sibling clients (e.g. external `/btw` Ghostty
+    // panels) so a new window can fork a live parent session without stealing
+    // ownership of the parent; the newly minted child sessionId is claimed by
+    // the caller when the response arrives.
+    if (method === "session/new" || method === "session/load" || method === "session/fork") {
       void this.#handleSessionBootRequest(client, originalId, method, msg.params)
       return
     }
@@ -731,7 +734,7 @@ class UpstreamPool {
   async #handleSessionBootRequest(
     client: BrokerClientConn,
     originalId: JsonRpcId,
-    method: "session/load" | "session/new",
+    method: "session/fork" | "session/load" | "session/new",
     params: unknown
   ): Promise<void> {
     if (!this.#booted) {

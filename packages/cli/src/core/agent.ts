@@ -50,7 +50,9 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
         model,
         session: agent.ctx.session,
       })
-      return rendered.map((p) => p.text)
+      const base = rendered.map((p) => p.text)
+      const hint = ctx.btwPayload?.systemHint?.trim()
+      return hint ? [...base, hint] : base
     },
     request: {
       reasoning: ctx.localModelFlags.reasoning ?? ss.reasoning ?? settings.reasoning,

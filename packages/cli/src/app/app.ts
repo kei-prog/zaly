@@ -87,6 +87,7 @@ export class App {
         footer: structuredClone(ctx.config.$.ui.footer),
         loading: true,
         scroll: { below: 0, offset: 0, total: 0 },
+        ...(ctx.btwPayload ? { btwPanel: { forked: false } } : {}),
         status: "loading",
       },
       { equals: { usage: false } }
@@ -494,6 +495,7 @@ export class App {
       this.#loading = false
       this.#state.busy = false
       this.#state.status = "ready"
+      this.#applyBtwPanelState()
       for (const node of this.#stickyLogs) node.state.sticky = false
       this.#stickyLogs = []
       await this.#submitInitialPrompt()
@@ -539,10 +541,26 @@ export class App {
     this.#loading = false
     this.#state.busy = false
     this.#state.status = "ready"
+    this.#applyBtwPanelState()
     for (const node of this.#stickyLogs) node.state.sticky = false
     this.#stickyLogs = []
     await this.#submitInitialPrompt()
     await this.#flushStartupQueue()
+  }
+
+  #applyBtwPanelState(): void {
+    const payload = this.ctx.btwPayload
+    if (!payload) return
+    const forked = this.ctx.isAcp
+      ? Boolean(this.acp?.forkedFromParent)
+      : Boolean(payload.localSessionPath)
+    this.#state.btwPanel = { forked }
+    if (!this.ctx.flags.initialPrompt?.trim()) {
+      const msg = forked
+        ? "Side panel forked from parent conversation — main thread stays clean."
+        : "Side panel ready with parent conversation context — main thread stays clean."
+      this.notify(msg, { level: "info", timeout: 3500, title: "btw" })
+    }
   }
 
   async #flushStartupQueue(): Promise<void> {
@@ -719,8 +737,11 @@ export class App {
               forwardAll: this.ctx.flags.forwardMcp === true,
             })
 
+      const btwPayload = this.ctx.btwPayload
       const resumeLatest = shouldResumeLatest(this.ctx.flags)
       const sessionId = this.ctx.flags.new ? undefined : this.ctx.flags.session
+      const forkFromSessionId =
+        this.ctx.flags.new || sessionId ? undefined : btwPayload?.parentAcpSessionId
 
       const backend = new AcpBackend({
         agent,
@@ -730,6 +751,9 @@ export class App {
           ...agent.env,
         },
         extraMcpServers,
+        ...(btwPayload?.systemHint ? { extraSystemHint: btwPayload.systemHint } : {}),
+        ...(btwPayload?.contextExcerpt ? { fallbackContext: btwPayload.contextExcerpt } : {}),
+        ...(forkFromSessionId ? { forkFromSessionId } : {}),
         logger: this.ctx.logger.child("acp"),
         mode: this.ctx.flags.agentMode,
         model: this.ctx.flags.model,
@@ -745,9 +769,9 @@ export class App {
 
       // Overlap ACP bootstrap with Phase A renderer setup. New sessions have no
       // replay events to miss, so start the full session creation immediately;
-      // resumed sessions prepare transport + initialize first so replay streams
-      // only after `attachStream` is mounted.
-      const hasReplay = Boolean(sessionId) || resumeLatest
+      // resumed or forked sessions prepare transport + initialize first so
+      // replay streams only after `attachStream` is mounted.
+      const hasReplay = Boolean(sessionId ?? forkFromSessionId) || resumeLatest
       const preflight = hasReplay ? backend.prepare() : backend.start()
       preflight.catch(() => {})
 

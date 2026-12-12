@@ -300,6 +300,7 @@ class BtwTranscriptPane extends Box<BtwTranscriptPaneState> {
 export class BtwController {
   readonly #app: App
   readonly #transportFactory: BtwTransportFactory
+  readonly #preferInline: boolean
   readonly #branches = signal<readonly BtwBranch[]>([])
   readonly #activeId = signal<number | undefined>(undefined)
   readonly #open = signal(false)
@@ -319,6 +320,7 @@ export class BtwController {
 
   constructor(app: App, opts: BtwControllerOptions = {}) {
     this.#app = app
+    this.#preferInline = Boolean(opts.transportFactory)
     this.#transportFactory = opts.transportFactory ?? createDefaultBtwTransportFactory(app)
     this.#cols.set(app.renderer.terminal.cols || 96)
     this.#rows.set(app.renderer.terminal.rows || 30)
@@ -348,6 +350,11 @@ export class BtwController {
 
   get isOpen(): boolean {
     return this.#open.get()
+  }
+
+  /** True when a custom in-process transport was injected (e.g. tests), bypassing external window launch. */
+  get preferInline(): boolean {
+    return this.#preferInline
   }
 
   get branches(): readonly BtwBranch[] {

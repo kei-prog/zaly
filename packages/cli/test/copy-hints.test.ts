@@ -201,6 +201,9 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
       session: new Emitter<SessionEvents>(),
     })
     const yanked: { label?: string; text: string }[] = []
+    const yankSpy = vi.fn(async (content: string, opts?: { label?: string; mirror?: boolean }) => {
+      yanked.push({ label: opts?.label, text: content })
+    })
     const notify = vi.fn()
     const pick = vi.fn()
 
@@ -220,9 +223,7 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
       pick,
       renderer,
       toolHistory,
-      yank: vi.fn(async (content: string, opts?: { label?: string }) => {
-        yanked.push({ label: opts?.label, text: content })
-      }),
+      yank: yankSpy,
     } as unknown as App
 
     renderer.actions.register(appActions({ app }))
@@ -235,8 +236,36 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
       renderer.stop()
     })
 
-    return { agent, app, composerInput, copyHistory, notify, pick, renderer, stdin, stdout, yanked }
+    return {
+      agent,
+      app,
+      composerInput,
+      copyHistory,
+      notify,
+      pick,
+      renderer,
+      stdin,
+      stdout,
+      yankSpy,
+      yanked,
+    }
   }
+
+  test("Ctrl-Shift-C copies only the selection without opening hints", async () => {
+    const { renderer, stdin, yankSpy, yanked } = await createHarness(50, 22)
+    for (const selected of [undefined, "選択した文字"]) {
+      Object.defineProperty(renderer.selection, "text", {
+        configurable: true,
+        value: selected,
+        writable: true,
+      })
+      stdin.send("\x1b[99;6u")
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    expect(yanked).toEqual([{ label: undefined, text: "選択した文字" }])
+    expect(yankSpy).toHaveBeenCalledWith("選択した文字", { mirror: true })
+    expect(renderer.overlay.active).toHaveLength(0)
+  })
 
   test("Ctrl-y hints only user inputs and turn-final outputs, copying exact unwrapped raw text", async () => {
     const { agent, app, composerInput, renderer, stdin, stdout, yanked } = await createHarness(

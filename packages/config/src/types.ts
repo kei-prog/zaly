@@ -159,6 +159,7 @@ export type ResolvedConfig = {
   permissions: {
     /** Permissions preset to use. Defaults to "permissive". */
     preset: PermissionPresetName
+    bash?: PathRules
     network?: PathRules
     read?: PathRules
     write?: PathRules
@@ -182,11 +183,7 @@ export type ResolvedConfig = {
   }
 }
 
-export type Config = Simplify<
-  DeepPartial<ResolvedConfig> & {
-    $schema?: string
-  }
->
+export type Config = Simplify<DeepPartial<ResolvedConfig>>
 
 export type ConfigInput = Omit<Config, "keymap"> & {
   keymap?: Record<string, string | string[]>

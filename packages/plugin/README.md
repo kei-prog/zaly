@@ -3,12 +3,9 @@
 Plugin-facing API and loader helpers for zaly.
 
 See [Using Plugins](https://zaly.dev/extend/plugins) for installation and
-[Building Plugins](https://zaly.dev/reference/plugin-api) for development and API reference.
+[Building Plugins](https://zaly.dev/extend/building-plugins) for development.
 Plugin authors import `PluginApi` as a type from `@zaly/plugin`. The host uses
 `@zaly/plugin/host` to load and dispose plugin modules.
-
-> [!WARNING]
-> Alpha package. The plugin API is not frozen.
 
 ## Install
 
@@ -36,8 +33,6 @@ export default function plugin(api: PluginApi) {
   })
 }
 ```
-
-Exact plugin capabilities may change during alpha.
 
 ## License
 

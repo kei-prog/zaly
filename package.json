@@ -1,8 +1,8 @@
 {
   "name": "zaly",
-  "version": "0.7.0",
+  "version": "0.9.0",
   "private": true,
-  "description": "Hackable terminal coding agent.",
+  "description": "Terminal coding agent with instant resume and TypeScript plugins.",
   "homepage": "https://zaly.dev",
   "bugs": {
     "url": "https://github.com/folke/zaly/issues"
@@ -25,6 +25,7 @@
     "docs:dev": "bun docs:generate && vitepress dev docs",
     "docs:generate": "bun packages/dev/src/docs.ts",
     "docs:preview": "vitepress preview docs",
+    "docs:termsvg": "termsvg export docs/public/demos/quickstart.cast -o docs/public/demos/quickstart.svg --theme packages/cli/demo/termsvg.theme.json",
     "fmt": "z fmt",
     "knip": "knip",
     "lint": "z lint",

@@ -62,12 +62,12 @@ exchange in the conversation:
 ```
 
 Commands you enter with `!` run outside the agent's sandbox, with your own
-permissions. Only execute commands you trust. [Custom commands](../extend/commands.md) can also
+permissions. Only execute commands you trust. [Command templates](../extend/commands.md) can also
 execute shell snippets while their prompt is being prepared.
 
 ## Being explicit
 
 Separate planning from execution when it matters: “inspect this, don't edit yet”
 is clearer than relying on the agent to infer your intent. Use a restrictive
-[permission preset](../configuration/permissions.md) when you need actual approval
+[permission preset](../config/permissions.md) when you need actual approval
 gates; instructions alone are not a security boundary.

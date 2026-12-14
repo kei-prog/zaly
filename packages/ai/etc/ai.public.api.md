@@ -84,6 +84,7 @@ export type AuthLoginMethod = "api-key" | "oauth-browser" | "oauth-device" | "en
 // @public (undocumented)
 export class AuthManager {
     static basic(): AuthManager;
+    canRotateOnQuota(provider: Pick<ModelProvider, "id">): boolean;
     // (undocumented)
     delete(name: string): Promise<void>;
     // (undocumented)
@@ -98,6 +99,7 @@ export class AuthManager {
         env?: string[];
         resolve?: boolean;
     }): Promise<ApiKey | undefined>;
+    listAccounts(providerId: string): OAuthAccountInfo[];
     // (undocumented)
     static load(path: string, opts?: AuthManagerOpts): Promise<AuthManager>;
     // (undocumented)
@@ -105,14 +107,22 @@ export class AuthManager {
     login(provider: ModelProvider): Promise<AuthLogin[]>;
     needAuth(provider: ModelProvider): boolean;
     resolve(secret: string, id: string): Promise<string | undefined>;
+    rotateAccountOnQuota(provider: Pick<ModelProvider, "id">, opts?: {
+        cooldownMs?: number;
+        now?: number;
+        resetsAt?: number;
+        triedIds?: Set<string>;
+    }): Promise<QuotaRotateResult>;
     // (undocumented)
     set(name: string, secret: AuthSecret): Promise<void>;
+    switchAccount(providerId: string, accountId: string): Promise<boolean>;
 }
 
 // @public (undocumented)
 export type AuthManagerOpts = {
     logger?: Logger;
     bash?: boolean | string[];
+    codexSwitcher?: false | ((opts: SwitchCodexViaCcswapOptions) => Promise<SwitchCodexViaCcswapResult | undefined>);
     env?: boolean;
 };
 
@@ -150,6 +160,30 @@ export type CatalogModel = ModelInfo & {
     };
     provider?: ModelProviderOverride;
 };
+
+// @public (undocumented)
+export type CcswapCodexAccount = {
+    active?: boolean;
+    disabled?: boolean;
+    email?: string;
+    number?: number | string;
+    standby?: boolean;
+    usageStatus?: string;
+    windows?: CcswapWindow[];
+};
+
+// @public (undocumented)
+export type CcswapWindow = {
+    id?: string;
+    pct?: number | null;
+    resetsAt?: string | null;
+};
+
+// @public (undocumented)
+export type CodexCcswapRunner = (cmd: string, args: string[], timeoutMs: number) => Promise<{
+    exitCode: number;
+    stdout: string;
+}>;
 
 // @public
 export function collect(stream: AsyncIterable<StreamEvent>, opts?: CollectOptions): Promise<{
@@ -436,7 +470,9 @@ export type Modality = "text" | "audio" | "image" | "video" | "pdf";
 // @public
 export class Model<T extends AnyProvider = string> {
     constructor(opts: {
+        auth?: AuthManager;
         id: string;
+        logger?: Logger;
         spec: ModelSpec;
         provider: Provider<T>;
     });
@@ -580,6 +616,14 @@ export interface ModelSpec extends ProviderOptions, ModelInfo {
 export type ModelStreamOptions = Omit<StreamOptions, "model" | "quirks"> & CollectOptions;
 
 // @public (undocumented)
+export type OAuthAccountInfo = {
+    active: boolean;
+    exhaustedUntil?: number;
+    id: string;
+    label: string;
+};
+
+// @public (undocumented)
 export type OAuthBrowserLogin = OAuthProvider & OAuthLogin & OAuthBrowserOpts;
 
 // @public (undocumented)
@@ -679,6 +723,8 @@ export type OAuthResponse<T> = {
 
 // @public (undocumented)
 export type OAuthSecret = {
+    accounts?: StoredOAuthAccount[];
+    activeAccountId?: string;
     type: "oauth";
     token: OAuthToken;
 } & StoredApiKey;
@@ -686,6 +732,13 @@ export type OAuthSecret = {
 // @public (undocumented)
 export type OAuthToken = {
     access: string;
+    chatgpt?: {
+        clientId: string;
+        email?: string;
+        hostId?: string;
+        scopes: string[];
+        subject: string;
+    };
     refresh?: string;
     expires: number;
 };
@@ -778,6 +831,12 @@ export type ParseResult<T = unknown> = {
 export type PdfPart = FilePart<"pdf", "application/pdf">;
 
 // @public
+export function pickNextCodexSlot(accounts: readonly CcswapCodexAccount[], opts?: {
+    now?: number;
+    triedIds?: ReadonlySet<string>;
+}): CcswapCodexAccount | undefined;
+
+// @public
 export interface Provider<T extends string = string> {
     // (undocumented)
     id: T;
@@ -831,6 +890,34 @@ export type Quirks = {
     friendlyErrors?: "codex";
     toolCallExtraContent?: string;
 };
+
+// @public
+export class QuotaLimitError extends Error {
+    constructor(message: string, opts?: QuotaLimitErrorOptions);
+    // (undocumented)
+    readonly code?: string;
+    // (undocumented)
+    readonly resetsAt?: number;
+    // (undocumented)
+    readonly status?: number;
+}
+
+// @public (undocumented)
+export type QuotaLimitErrorOptions = {
+    code?: string;
+    resetsAt?: number;
+    status?: number;
+};
+
+// @public (undocumented)
+export type QuotaRotateResult = {
+    accountId?: string;
+    accountLabel?: string;
+    switched: boolean;
+};
+
+// @public
+export function readCodexCliAuth(authPath?: string): OAuthSecret | undefined;
 
 // @public (undocumented)
 export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -933,6 +1020,16 @@ export function sanitizeText(): <T extends ContentPart>(ct: ContentTransform<T>)
     text: string;
 })>;
 
+// @public (undocumented)
+export type StoredOAuthAccount = {
+    exhaustedUntil?: number;
+    headers?: Record<string, string>;
+    id: string;
+    key: string;
+    label?: string;
+    token: OAuthToken;
+};
+
 // @public
 export type StreamEvent = {
     type: "text-delta";
@@ -989,6 +1086,25 @@ export function stringifyContent(content: Content | ContentPart, opts?: {
     markdown?: boolean;
     sep?: string;
 }): string;
+
+// @public
+export function switchCodexViaCcswap(opts?: SwitchCodexViaCcswapOptions): Promise<SwitchCodexViaCcswapResult | undefined>;
+
+// @public (undocumented)
+export type SwitchCodexViaCcswapOptions = {
+    ccswapBin?: string;
+    codexAuthPath?: string;
+    now?: number;
+    runner?: CodexCcswapRunner;
+    triedIds?: ReadonlySet<string>;
+};
+
+// @public (undocumented)
+export type SwitchCodexViaCcswapResult = {
+    accountId: string;
+    accountLabel: string;
+    secret: OAuthSecret;
+};
 
 // @public
 export interface TextPart {

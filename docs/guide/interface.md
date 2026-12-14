@@ -1,13 +1,26 @@
 # Interface
 
+## Display modes
+
+The default is fullscreen. To preserve native terminal scrollback instead:
+
+```sh
+zaly --mode scrollback
+```
+
+Or set `ui.mode` in [configuration](../config/index.md). No terminal
+customization is required to get started.
+
 ## Composer
 
 The input at the bottom is where you write messages. **Enter** submits;
-**Shift+Enter** or **Alt+Enter** inserts a newline when supported by your terminal.
+**Shift+Enter**, **Alt+Enter**, or **Ctrl+J** inserts a newline. See
+[keybindings](../reference/keybindings.md) if a shortcut doesn’t work.
 Type `/` for action completion and `@` to reference project files.
 
-Use `/history` to pick an earlier input. Pasting an image can attach it when the
-selected model accepts images. Attachment support is checked against the model.
+Use `/history` to pick an earlier input. Press **Ctrl+V** to attach a clipboard
+image when the selected model accepts images. If your terminal captures Ctrl+V
+for its own text paste (as Windows Terminal does by default), use **Alt+V**.
 
 ## Messages and tool previews
 

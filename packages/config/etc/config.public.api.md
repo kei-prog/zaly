@@ -28,9 +28,7 @@ export type AcpAgentConfig = {
 };
 
 // @public (undocumented)
-export type Config = Simplify<DeepPartial<ResolvedConfig> & {
-    $schema?: string;
-}>;
+export type Config = Simplify<DeepPartial<ResolvedConfig>>;
 
 // @public (undocumented)
 export type ConfigEvents = {
@@ -264,6 +262,7 @@ export type ResolvedConfig = {
     };
     permissions: {
         preset: PermissionPresetName;
+        bash?: PathRules;
         network?: PathRules;
         read?: PathRules;
         write?: PathRules;

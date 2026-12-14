@@ -1,5 +1,93 @@
 # Changelog
 
+## [0.9.0](https://github.com/folke/zaly/compare/v0.8.0...v0.9.0) (2026-12-13)
+
+
+### 🚀 Enhancements
+
+* **agent:** scope Bash approvals through permission manager ([f9d757f](https://github.com/folke/zaly/commit/f9d757f3460de5a9c25c87a55643c578efe60673))
+* **cli:** show used config files in --print-config ([5395d6a](https://github.com/folke/zaly/commit/5395d6a747c5dff1b51399d7a6138f5b96608ad4))
+* **tui:** also map alt+v to paste for terminals that swallow ctrl+v ([cbbc44d](https://github.com/folke/zaly/commit/cbbc44d805e3c37a0d69a2c3743641b36e86d7a7))
+
+
+### 🩹 Fixes
+
+* **cli:** preserve OAuth URLs when opening Windows browsers ([6933a78](https://github.com/folke/zaly/commit/6933a786cefdec1d14553c729c632490887f080e))
+* improve Windows runtime and test compatibility ([5169c73](https://github.com/folke/zaly/commit/5169c73a7f195fbf38841a65b8689bbe47eb4b0f))
+* **tui:** allow builds without a Tokyo Night checkout ([019e344](https://github.com/folke/zaly/commit/019e344f16ad9b18c99c9033ea85320e6fd69190))
+* **tui:** normalize pasted newlines and support Ctrl+J ([d4d742a](https://github.com/folke/zaly/commit/d4d742ac35d3aea4be986bd2fa528f5363314ca8))
+* **tui:** read Windows clipboard images as PNG ([86d41cc](https://github.com/folke/zaly/commit/86d41ccf3c0dc31395b395a4b0f214bb0a67e708))
+
+
+### 🔥 Performance
+
+* **cli:** --print-config uses inspect() instead of shiki ([86548f8](https://github.com/folke/zaly/commit/86548f8bbee4ad844fa76d5884f2cf3d23a342a6))
+
+
+### 🎨 Styles
+
+* format ([a10156d](https://github.com/folke/zaly/commit/a10156d68e02c258687659f66bbf80e5efa50965))
+
+
+### 📖 Documentation
+
+* added animated svg to readme ([fe47813](https://github.com/folke/zaly/commit/fe478130c07b013aec69b1c269720910068f5fb9))
+* better readme ([b5f8cb3](https://github.com/folke/zaly/commit/b5f8cb348e8ce76396e5aafa17ac7d350c45ce70))
+* readme again ([1cce6dd](https://github.com/folke/zaly/commit/1cce6ddd8a577bdc22ec2071909b576d294d406b))
+* regen ([6045929](https://github.com/folke/zaly/commit/6045929d21bcb845d9f325ac62c35cc6cf258f05))
+* streamline onboarding and config navigation ([56a98a3](https://github.com/folke/zaly/commit/56a98a31819098bb3eb1c06df0c2bfc3e296e36f))
+* update ([408515a](https://github.com/folke/zaly/commit/408515ab551fa3f0c68aa73c64162795c9633799))
+* update supported terminal section ([0fae053](https://github.com/folke/zaly/commit/0fae053f35961809e00e6ef0aff9cf0190d305e5))
+* updated main readme ([d2f5b96](https://github.com/folke/zaly/commit/d2f5b96a533883d7bf062da3381eab4e8b9cba15))
+* updated readme ([b7f1299](https://github.com/folke/zaly/commit/b7f12997e84d8832c89405e55f0ed65c95c21519))
+
+
+### ✅ Tests
+
+* bump timeout for schema gen tests ([83bbbcd](https://github.com/folke/zaly/commit/83bbbcd9b79b385791154c24355239c86cd82257))
+* fix inspect tests ([6efb23c](https://github.com/folke/zaly/commit/6efb23caf75d2abc7ee3eec9f1c0cb730d8aa437))
+
+## [0.8.0](https://github.com/folke/zaly/compare/v0.7.0...v0.8.0) (2026-12-13)
+
+
+### 🚀 Enhancements
+
+* **agent:** bundle version-matched documentation ([f3fc398](https://github.com/folke/zaly/commit/f3fc398207df7a9b5cdcfc5fbb059c2f5454aa19))
+* **cli:** allow passing an extra plugin to load with --plugin ([26f4b24](https://github.com/folke/zaly/commit/26f4b24baac9ae9626f2119e0a964128c57f2735))
+* **config:** publish JSON schemas and add file metadata ([c04003e](https://github.com/folke/zaly/commit/c04003e1edacef545218b4beff070143b5f1bf94))
+* **tui:** added responsive() widget, reactive on render layout ([ac64b4c](https://github.com/folke/zaly/commit/ac64b4c0bfac15126c59a502d754188c175899bc))
+* **tui:** reactive Node.renderHeight ([62e2b97](https://github.com/folke/zaly/commit/62e2b971314bac9ad19dca0da0170ee00865f6b6))
+
+
+### 🩹 Fixes
+
+* **agent:** respect model changes before proactive compaction ([5f9421c](https://github.com/folke/zaly/commit/5f9421c7e9c570c786b76f0ba8ffe02e3f08953b))
+* **agent:** trim trailing newlines of command templates ([8bd72b2](https://github.com/folke/zaly/commit/8bd72b2a3420a37b0dd9a9250849cd22c3eb6514))
+* **tui:** account for footer in maxHeight for select() ([09aa0d8](https://github.com/folke/zaly/commit/09aa0d8075df777bdd389fa0e49605617b6320c7))
+* **tui:** picker now honors maxHeight ([5a1fb5b](https://github.com/folke/zaly/commit/5a1fb5bb9f7e55ece470582e50f7b043ff1081c9))
+
+
+### 📖 Documentation
+
+* added bun test --parallel as a fast option to AGENTS.md ([17ad958](https://github.com/folke/zaly/commit/17ad9586d6f53d4f1dd3534e469011eafc0a62ae))
+* fonts ([949d0c2](https://github.com/folke/zaly/commit/949d0c269d041769f1eb407dfb308a919a0510f3))
+* gen docs ([40c4399](https://github.com/folke/zaly/commit/40c4399f5314ea7c8af5adb1e2e5a9f84edf6f1b))
+* refresh homepage and terminal demos ([2913e8d](https://github.com/folke/zaly/commit/2913e8d3bf94cf417a5380a71eb33b7681fcda25))
+* reorganize plugin guides and generate widget references ([12faf06](https://github.com/folke/zaly/commit/12faf06d74aec996a8961219ecc3a71f57cbabc2))
+* **vhs:** updated vhs and asccinema casts ([9945188](https://github.com/folke/zaly/commit/9945188e9cfcecfb1d922734fb529a9674c8fbfd))
+
+
+### ✅ Tests
+
+* fix prompt tests ([19fbf9b](https://github.com/folke/zaly/commit/19fbf9b1436bbcdd99fb8c742e9adf3d5224f54e))
+* **tui:** verify the select counter fits its row budget ([10fedcd](https://github.com/folke/zaly/commit/10fedcd2e1c71476cdec5b90452ec84a61846fa7))
+
+
+### 📦 Build
+
+* bump bun to 1.4.5 ([bd35a07](https://github.com/folke/zaly/commit/bd35a07e44fd89cd0db7995399d5f953d26e328d))
+* bun z test --bun, now runs bun test with --parallel ([4efe35a](https://github.com/folke/zaly/commit/4efe35a32583cd4bfc9c1ed59a38eb0d1b70171c))
+
 ## [0.7.0](https://github.com/folke/zaly/compare/v0.6.0...v0.7.0) (2026-12-11)
 
 

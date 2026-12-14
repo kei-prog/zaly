@@ -49,12 +49,14 @@ export class ConfigManager extends Emitter<ConfigEvents> {
     this.#state = new JsonFile(zalyPaths.state, {
       default: {},
       logger: this.#opts.logger.child("state"),
+      schema: "https://zaly.dev/schemas/state.schema.json",
       validate: (data) =>
         import("./schemas/state.ts").then(({ validateState }) => validateState(data)),
     })
     this.#models = new JsonFile(zalyPaths.models, {
       default: {} as ModelsJson,
       logger: this.#opts.logger.child("models"),
+      schema: "https://zaly.dev/schemas/models.schema.json",
       validate: (data) =>
         import("./schemas/models.ts").then(({ validateModels }) => validateModels(data)),
     })
@@ -84,7 +86,7 @@ export class ConfigManager extends Emitter<ConfigEvents> {
     ]
     validatePermissionPaths(this.#opts.settings?.permissions)
     const permissions: ResolvedConfig["permissions"] = { preset: config.permissions.preset }
-    for (const kind of ["read", "write", "network"] as const) {
+    for (const kind of ["bash", "read", "write", "network"] as const) {
       const scoped = layers.flatMap((rules) => (rules?.[kind] ? [rules[kind]] : []))
       if (!scoped.length) continue
       permissions[kind] = {}

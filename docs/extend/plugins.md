@@ -2,7 +2,7 @@
 
 Plugins extend zaly with features such as new tools, commands, and interface
 customizations. They run locally with zaly’s privileges, so only enable plugins
-from sources you trust. To write your own, see [Building Plugins](../reference/plugin-api.md).
+from sources you trust. To write your own, see [Building Plugins](./building-plugins.md).
 
 ## Install and manage plugins
 
@@ -23,7 +23,7 @@ A resource pack groups the standard `commands/`, `skills/`, `themes/`, and/or
 `plugins/` directories for reuse. It can distribute prompts and themes without
 requiring every user to copy files manually.
 
-Use the same [resource layout](../configuration/resources.md) as project and user
+Use the same [resource layout](../config/resources.md) as project and user
 resources. Installing a pack and enabling its resources are separate. Use
 `/resources --plugin` to choose which resources to load. Selections are saved in
 your user config; resources from project packs start disabled.

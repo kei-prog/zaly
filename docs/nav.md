@@ -25,17 +25,14 @@ footer or relevant sidebars rather than becoming more top-level sections.
 
 ## Homepage
 
-- `index.md` — “Hackable terminal coding agent,” install command, short demo,
-  key capabilities, alpha notice, and a clear Get started link.
+- `index.md` — “Code your coding agent,” terminal demos, key capabilities,
+  and a clear Get started link.
 
 ## Guide
 
 ### Getting started
 
-- `guide/index.md` — what zaly is, requirements, and the shortest path to trying it.
-- `guide/installation.md` — npm/Bun installation, updating, and uninstalling.
-- `guide/first-session.md` — authenticate, choose a model, open a project, send a
-  task, approve tool use, and resume the session later.
+- `guide/index.md` — install zaly, check terminal support, and start your first session.
 
 ### Everyday usage
 
@@ -53,30 +50,28 @@ footer or relevant sidebars rather than becoming more top-level sections.
 - `guide/troubleshooting.md` — authentication, provider errors, terminal behavior,
   permissions, diagnostics, and reporting a useful issue.
 
-## Configuration
+## Config
 
-- `configuration/index.md` — configuration files, scopes, precedence, editing,
+- `config/index.md` — configuration files, scopes, precedence, editing,
   reload behavior, and a minimal example. Establish the mental model here.
-- `configuration/models.md` — providers, authentication, model selection,
+- `config/models.md` — providers, authentication, model selection,
   reasoning settings, and supported overrides. Split provider-specific setup into
   individual pages only when necessary.
-- `configuration/permissions.md` — presets, allow/ask/deny rules, workspace
+- `config/permissions.md` — presets, allow/ask/deny rules, workspace
   boundaries, sensitive files, and concrete examples. Explain the consequences
   of `yolo` clearly.
-- `configuration/resources.md` — where instructions, skills, commands, themes,
+- `config/resources.md` — where instructions, skills, commands, themes,
   packs, and plugins are discovered; user versus project scope; enabling and
   disabling resources. Keep trust behavior aligned with what is implemented.
-- `configuration/appearance.md` — themes and terminal/display options, with links
+- `config/appearance.md` — themes and terminal/display options, with links
   to relevant settings rather than duplicating the full settings reference.
 
 ## Extend
 
 - `extend/index.md` — which extension mechanism to choose, with links to examples.
 - `extend/instructions.md` — writing project instructions and how they are loaded.
-- `extend/commands.md` — custom command files, arguments, shell execution, and
-  practical examples. Distinguish these from built-in slash commands.
-- `extend/templates.md` — interpolation, conditions, trimming, available values,
-  helpers, environment access, and shell quoting. Link from command documentation.
+- `extend/commands.md` — command templates, arguments, expressions, helpers,
+  shell execution, and practical examples. Distinguish these from built-in slash commands.
 - `extend/skills.md` — skill layout, metadata, activation, and bundled files.
 - `extend/packs.md` — bundling/distributing reusable resources and controlling
   which ones are enabled.
@@ -121,7 +116,7 @@ Write these before expanding the whole tree:
 3. Model/provider setup.
 4. Configuration locations, precedence, and permissions.
 5. Conversation controls, sessions, and context management.
-6. Custom commands, templates, and skills — distinctive zaly capabilities.
+6. Command templates and skills — distinctive zaly capabilities.
 7. CLI, slash-command, keybinding, and settings references as they become useful.
 
 Initially, related topics can share pages: `guide/index.md` can contain the first
@@ -136,7 +131,6 @@ of the conversation guide. Avoid empty navigation groups or placeholder pages.
   - We should mainly mention the different ways to authenticate
   - OpenAI Codex with ChatGPT subscription deserves a special mention
 - Which terminal/platform combinations do we actively document and test?
-  - for now, I'd limit to Linux / MacOS. Haven't tested Windows yet.
   - Ghostty & Kitty have full support for the inline KGP.
   - other terminals that are good, but without images: Alacritty, WezTerm, iTerm2
 - Should package/API documentation eventually get its own top-level section?

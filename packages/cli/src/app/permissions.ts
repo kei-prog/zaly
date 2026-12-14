@@ -21,7 +21,10 @@ export async function allow(req: PermissionRequest, app: App): Promise<boolean> 
   items.push({ text: req.desc === undefined ? "Allow once" : "Allow for this turn", value: true })
   for (const s of req.suggestions ?? []) {
     items.push({
-      text: `Always allow ${s.access.kind} access to ${cleanText(s.access.path)} for this project`,
+      text:
+        s.access.kind === "bash"
+          ? "Always allow Bash in this project"
+          : `Always allow ${s.access.kind} access to ${cleanText(s.access.path)} for this project`,
       value: s,
     })
   }
@@ -37,7 +40,13 @@ export async function allow(req: PermissionRequest, app: App): Promise<boolean> 
           ? ctx.style.accent(reqPath)
           : ctx.style.mdLink(hyperlink(fileUrl(reqPath), prettyPath(reqPath)))
       ),
-      ...(req.desc ? [text(cleanText(req.desc), { style: "muted" })] : [])
+      ...(req.desc || req.access.kind === "bash"
+        ? [
+            text(cleanText(req.desc ?? req.reason), {
+              style: "muted",
+            }),
+          ]
+        : [])
     )
 
   const ret = await withPermissionBlocked(app, title, () =>

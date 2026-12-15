@@ -154,9 +154,23 @@ export class Model<T extends AnyProvider = string> {
     const triedAccounts = new Set<string>()
     let dropReasoning = false
     for (let attempt = 0; ; attempt++) {
+      const progress = { emitted: false }
+      const streamOpts: ModelStreamOptions = {
+        ...opts,
+        onEvent: (event) => {
+          if (
+            event.type === "tool-call" ||
+            ((event.type === "text-delta" || event.type === "reasoning-delta") &&
+              event.delta !== "")
+          ) {
+            progress.emitted = true
+          }
+          return opts.onEvent?.(event)
+        },
+      }
       try {
         // oxlint-disable-next-line no-await-in-loop
-        const ret = await collect(this.#stream(ctx, opts, { dropReasoning }), opts)
+        const ret = await collect(this.#stream(ctx, streamOpts, { dropReasoning }), streamOpts)
         const meta = {
           ...ret.message.meta, // just in case so that we capture future provider-level meta
           finishReason: ret.finishReason,
@@ -170,6 +184,7 @@ export class Model<T extends AnyProvider = string> {
       } catch (error) {
         if (
           !(error instanceof QuotaLimitError) ||
+          progress.emitted ||
           !this.#auth ||
           attempt >= 3 ||
           opts.signal?.aborted === true

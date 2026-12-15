@@ -6,6 +6,7 @@ import type { SwitchCodexViaCcswapOptions, SwitchCodexViaCcswapResult } from "./
 import type { OAuthCallbacks, OAuthLogin, OAuthOptions, OAuthToken } from "./oauth/types.ts"
 
 import { loadJsonFile } from "@zaly/shared/json"
+import { stat } from "node:fs/promises"
 import { switchCodexViaCcswap } from "./codex-ccswap.ts"
 
 type StoredApiKey = Omit<ApiKey, "source">
@@ -80,7 +81,9 @@ export type AuthManagerOpts = {
 const REFRESH_LEEWAY_MS = 60_000
 const DEFAULT_QUOTA_COOLDOWN_MS = 15 * 60_000
 
-function deriveAccountId(secret: Pick<OAuthSecret, "activeAccountId" | "headers" | "token">): string {
+function deriveAccountId(
+  secret: Pick<OAuthSecret, "activeAccountId" | "headers" | "token">
+): string {
   if (secret.activeAccountId) return secret.activeAccountId
   if (secret.token.chatgpt?.subject) return secret.token.chatgpt.subject
   const headerAccount = secret.headers?.["chatgpt-account-id"]
@@ -88,11 +91,7 @@ function deriveAccountId(secret: Pick<OAuthSecret, "activeAccountId" | "headers"
   return "default"
 }
 
-function deriveAccountLabel(account: {
-  id: string
-  label?: string
-  token: OAuthToken
-}): string {
+function deriveAccountLabel(account: { id: string; label?: string; token: OAuthToken }): string {
   if (account.label) return account.label
   if (account.token.chatgpt?.email) return account.token.chatgpt.email
   if (account.id.length > 20) return `${account.id.slice(0, 8)}…${account.id.slice(-4)}`
@@ -120,10 +119,7 @@ function normalizeOAuthAccounts(secret: OAuthSecret): {
   return { accounts: [single], activeId }
 }
 
-function composeOAuthSecret(
-  accounts: StoredOAuthAccount[],
-  activeId: string
-): OAuthSecret {
+function composeOAuthSecret(accounts: StoredOAuthAccount[], activeId: string): OAuthSecret {
   const active = accounts.find((a) => a.id === activeId) ?? accounts[0]!
   return {
     accounts,
@@ -160,6 +156,8 @@ export class AuthManager {
   #opts: AuthManagerOpts
   #json?: JsonFile<AuthSecrets, AuthSecrets>
   #bashCache = new Map<string, string>()
+  #lastUsedAccountId = new Map<string, string>()
+  #lastFileSig?: string
   #serialized: Record<string, Promise<unknown>> = {}
   static #basic?: AuthManager
 
@@ -175,7 +173,29 @@ export class AuthManager {
 
   static async load(path: string, opts: AuthManagerOpts = {}): Promise<AuthManager> {
     const json = await loadJsonFile<AuthSecrets, AuthSecrets>(path, { default: {}, mode: 0o600 })
-    return new AuthManager(json, opts)
+    const manager = new AuthManager(json, opts)
+    await manager.#recordFileSig()
+    return manager
+  }
+
+  async #fileSig(): Promise<string | undefined> {
+    if (!this.#json) return undefined
+    const s = await stat(this.#json.path).catch(() => undefined)
+    if (!s?.isFile()) return undefined
+    return `${s.ino}:${s.mtimeMs}:${s.size}`
+  }
+
+  async #recordFileSig(): Promise<void> {
+    this.#lastFileSig = await this.#fileSig()
+  }
+
+  /** Reload `auth.json` when another Zaly process has replaced it on disk. */
+  async #syncStoreIfChanged(): Promise<void> {
+    if (!this.#json) return
+    const sig = await this.#fileSig()
+    if (sig === this.#lastFileSig) return
+    await this.#json.refresh()
+    this.#lastFileSig = (await this.#fileSig()) ?? sig
   }
 
   /** Check if a provider requires authentication (via OAuth, API key, or env vars). */
@@ -197,6 +217,8 @@ export class AuthManager {
       if (ret) return ret
     }
 
+    await this.#syncStoreIfChanged()
+
     // 2. api-key from the store
     const secret = this.get(provider.id)
     if (secret?.type === "api-key") {
@@ -207,7 +229,13 @@ export class AuthManager {
     // 3. oauth from the store
     if (secret?.type === "oauth") {
       const ret = await this.#fromOauth(secret, provider, { refresh: opts.verify })
-      if (ret) return ret
+      if (ret) {
+        const current = this.get(provider.id)
+        if (current?.type === "oauth") {
+          this.#lastUsedAccountId.set(provider.id, deriveAccountId(current))
+        }
+        return ret
+      }
     }
 
     // 4. apiKey from the model provider (typically with env vars)
@@ -256,6 +284,7 @@ export class AuthManager {
     const oauth = await this.#oauthOpts(provider)
 
     if (provider.id === "openai-chatgpt" && oauth) {
+      await this.#syncStoreIfChanged()
       const path = this.#json.path
       const old = this.get(provider.id)
       const saveChatGPTAccount = async (token: OAuthToken, apiKey: ApiKey) => {
@@ -263,8 +292,7 @@ export class AuthManager {
         const accountLabel = token.chatgpt?.email
         await this.#json!.update((prev) => {
           const existing = prev?.[provider.id]
-          const base =
-            existing?.type === "oauth" ? normalizeOAuthAccounts(existing).accounts : []
+          const base = existing?.type === "oauth" ? normalizeOAuthAccounts(existing).accounts : []
           const nextEntry: StoredOAuthAccount = {
             id: accountId,
             key: apiKey.key,
@@ -279,6 +307,8 @@ export class AuthManager {
             [provider.id]: composeOAuthSecret(base, accountId),
           }
         })
+        this.#lastUsedAccountId.delete(provider.id)
+        await this.#recordFileSig()
       }
 
       if (old?.type !== "oauth") {
@@ -494,6 +524,7 @@ export class AuthManager {
       }
       return { ...secrets, [id]: result }
     })
+    await this.#recordFileSig()
     if (result?.type === "api-key")
       return this.#resolve({ ...result, source: "store" }, provider.name)
     if (result) return { headers: result.headers, key: result.key, source: "oauth" }
@@ -539,19 +570,21 @@ export class AuthManager {
   /** Switch the active stored OAuth account for `providerId`. */
   async switchAccount(providerId: string, accountId: string): Promise<boolean> {
     if (!this.#json) return false
-    let switched = false
+    const state = { switched: false }
     await this.#json.update((prev) => {
       const secret = prev?.[providerId]
       if (secret?.type !== "oauth") return
       const { accounts } = normalizeOAuthAccounts(secret)
       if (!accounts.some((a) => a.id === accountId)) return
-      switched = true
+      state.switched = true
       return {
         ...prev,
         [providerId]: composeOAuthSecret(accounts, accountId),
       }
     })
-    return switched
+    if (state.switched) this.#lastUsedAccountId.delete(providerId)
+    await this.#recordFileSig()
+    return state.switched
   }
 
   /** Synchronous fast check: true when a locally stored alternate account exists. */
@@ -584,20 +617,47 @@ export class AuthManager {
         ? opts.resetsAt
         : now + (opts.cooldownMs ?? DEFAULT_QUOTA_COOLDOWN_MS)
 
+    const localSecret = this.get(provider.id)
+    const localActiveId = localSecret?.type === "oauth" ? deriveAccountId(localSecret) : undefined
+    const failedId = this.#lastUsedAccountId.get(provider.id) ?? localActiveId
+
     let rotated: QuotaRotateResult = { switched: false }
 
     await this.#json.update((prev) => {
       const secret = prev?.[provider.id]
       if (secret?.type !== "oauth") return
       const { accounts, activeId } = normalizeOAuthAccounts(secret)
-      tried.add(activeId)
+      const targetFailedId =
+        failedId && accounts.some((a) => a.id === failedId) ? failedId : activeId
+      tried.add(targetFailedId)
+
       const updated: StoredOAuthAccount[] = []
       for (const a of accounts) {
-        updated.push(a.id === activeId ? { ...a, exhaustedUntil } : a)
+        if (a.id !== targetFailedId) {
+          updated.push(a)
+          continue
+        }
+        const nextUntil =
+          a.exhaustedUntil && a.exhaustedUntil > exhaustedUntil ? a.exhaustedUntil : exhaustedUntil
+        updated.push({ ...a, exhaustedUntil: nextUntil })
       }
-      const candidate = updated.find(
-        (a) => a.id !== activeId && !tried.has(a.id) && (!a.exhaustedUntil || a.exhaustedUntil <= now)
-      )
+
+      // Another Zaly process may already have switched `auth.json` away from
+      // `targetFailedId`. Adopt the newer healthy account without wrongly
+      // marking it exhausted.
+      const diskActive =
+        activeId !== targetFailedId ? updated.find((a) => a.id === activeId) : undefined
+      const candidate =
+        diskActive &&
+        !tried.has(diskActive.id) &&
+        (!diskActive.exhaustedUntil || diskActive.exhaustedUntil <= now)
+          ? diskActive
+          : updated.find(
+              (a) =>
+                a.id !== targetFailedId &&
+                !tried.has(a.id) &&
+                (!a.exhaustedUntil || a.exhaustedUntil <= now)
+            )
       if (!candidate) {
         return {
           ...prev,
@@ -615,6 +675,8 @@ export class AuthManager {
         [provider.id]: composeOAuthSecret(updated, candidate.id),
       }
     })
+    if (rotated.switched) this.#lastUsedAccountId.delete(provider.id)
+    await this.#recordFileSig()
 
     if (rotated.switched) return rotated
 
@@ -638,6 +700,8 @@ export class AuthManager {
   async set(name: string, secret: AuthSecret): Promise<void> {
     if (!this.#json) throw new Error("AuthManager is not configured with a JSON store")
     await this.#json.update((prev) => ({ ...prev, [name]: secret }))
+    this.#lastUsedAccountId.delete(name)
+    await this.#recordFileSig()
   }
 
   async delete(name: string): Promise<void> {
@@ -647,6 +711,8 @@ export class AuthManager {
       delete next[name]
       return next
     })
+    this.#lastUsedAccountId.delete(name)
+    await this.#recordFileSig()
   }
 
   /** Resolve an ApiKey object, replacing env vars and executing bash commands if configured. */

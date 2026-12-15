@@ -5,7 +5,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, expect, test, vi } from "vitest"
-import { pickNextCodexSlot, readCodexCliAuth, switchCodexViaCcswap } from "../../src/auth/codex-ccswap.ts"
+import {
+  pickNextCodexSlot,
+  readCodexCliAuth,
+  switchCodexViaCcswap,
+} from "../../src/auth/codex-ccswap.ts"
 import { AuthManager } from "../../src/auth/manager.ts"
 import { QuotaLimitError } from "../../src/error.ts"
 import { loadModel, modelCollection } from "../../src/model.ts"
@@ -433,4 +437,268 @@ test("openai-codex rotates via on-demand ccswap codex switch and reloads ~/.code
   expect(seenHeaders.at(-1)).toEqual({ account: "acct-new", auth: `Bearer ${jwt2}` })
   expect(ccswapCalls).toContainEqual(["codex", "switch", "2"])
   expect(readCodexCliAuth(codexAuthPath)?.headers?.["chatgpt-account-id"]).toBe("acct-new")
+})
+
+test("Model.stream rotates openai-chatgpt account on SSE Subscription Sharing usage limit error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-chatgpt-sse-rotate-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+  const auth = await AuthManager.load(join(dir, "auth.json"))
+  const future = Date.now() + 3_600_000
+  await auth.set("openai-chatgpt", {
+    accounts: [
+      {
+        id: "sub-1",
+        key: "tok-1",
+        label: "a@example.com",
+        token: { access: "tok-1", expires: future },
+      },
+      {
+        id: "sub-2",
+        key: "tok-2",
+        label: "b@example.com",
+        token: { access: "tok-2", expires: future },
+      },
+    ],
+    activeAccountId: "sub-1",
+    key: "tok-1",
+    token: { access: "tok-1", expires: future },
+    type: "oauth",
+  })
+
+  const seenAuth: (string | null)[] = []
+  const fakeFetch: FetchLike = async (_url, init) => {
+    seenAuth.push(new Headers(init?.headers).get("authorization"))
+    if (seenAuth.length === 1) {
+      return sseResponse([
+        {
+          error: {
+            message:
+              "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.",
+          },
+          type: "error",
+        },
+      ])
+    }
+    return sseResponse([
+      { delta: "Recovered from SSE error", type: "response.output_text.delta" },
+      {
+        response: { status: "completed", usage: { input_tokens: 12, output_tokens: 4 } },
+        type: "response.completed",
+      },
+    ])
+  }
+
+  const spec = makeChatGPTSpec(fakeFetch)
+  const model = await loadModel(spec.id, spec, { auth })
+  const res = await model.stream({ messages: [{ content: "hi", role: "user" }], prompt: [] })
+
+  expect(seenAuth).toEqual(["Bearer tok-1", "Bearer tok-2"])
+  expect(res.content).toEqual([{ text: "Recovered from SSE error", type: "text" }])
+  expect(auth.get("openai-chatgpt")?.key).toBe("tok-2")
+  const accounts = auth.listAccounts("openai-chatgpt")
+  expect(accounts.find((a) => a.id === "sub-1")?.exhaustedUntil).toBeGreaterThan(Date.now())
+  expect(accounts.find((a) => a.id === "sub-2")?.active).toBe(true)
+})
+
+test("Model.stream rotates openai-chatgpt account on SSE response.failed quota error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-chatgpt-failed-rotate-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+  const auth = await AuthManager.load(join(dir, "auth.json"))
+  const future = Date.now() + 3_600_000
+  const resetsAtSec = Math.floor((Date.now() + 5_400_000) / 1000)
+  await auth.set("openai-chatgpt", {
+    accounts: [
+      {
+        id: "sub-1",
+        key: "tok-1",
+        label: "a@example.com",
+        token: { access: "tok-1", expires: future },
+      },
+      {
+        id: "sub-2",
+        key: "tok-2",
+        label: "b@example.com",
+        token: { access: "tok-2", expires: future },
+      },
+    ],
+    activeAccountId: "sub-1",
+    key: "tok-1",
+    token: { access: "tok-1", expires: future },
+    type: "oauth",
+  })
+
+  const seenAuth: (string | null)[] = []
+  const fakeFetch: FetchLike = async (_url, init) => {
+    seenAuth.push(new Headers(init?.headers).get("authorization"))
+    if (seenAuth.length === 1) {
+      return sseResponse([
+        {
+          response: {
+            error: {
+              code: "usage_limit_reached",
+              message: "Usage limit reached",
+              resets_at: resetsAtSec,
+            },
+            status: "failed",
+          },
+          type: "response.failed",
+        },
+      ])
+    }
+    return sseResponse([
+      { delta: "Recovered from response.failed", type: "response.output_text.delta" },
+      {
+        response: { status: "completed", usage: { input_tokens: 8, output_tokens: 4 } },
+        type: "response.completed",
+      },
+    ])
+  }
+
+  const spec = makeChatGPTSpec(fakeFetch)
+  const model = await loadModel(spec.id, spec, { auth })
+  const res = await model.stream({ messages: [{ content: "hi", role: "user" }], prompt: [] })
+
+  expect(seenAuth).toEqual(["Bearer tok-1", "Bearer tok-2"])
+  expect(res.content).toEqual([{ text: "Recovered from response.failed", type: "text" }])
+  expect(auth.listAccounts("openai-chatgpt").find((a) => a.id === "sub-1")?.exhaustedUntil).toBe(
+    resetsAtSec * 1000
+  )
+})
+
+test("Model.stream does not rotate on non-quota SSE errors or after partial text output", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-chatgpt-no-rotate-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+  const auth = await AuthManager.load(join(dir, "auth.json"))
+  const future = Date.now() + 3_600_000
+  await auth.set("openai-chatgpt", {
+    accounts: [
+      { id: "sub-1", key: "tok-1", token: { access: "tok-1", expires: future } },
+      { id: "sub-2", key: "tok-2", token: { access: "tok-2", expires: future } },
+    ],
+    activeAccountId: "sub-1",
+    key: "tok-1",
+    token: { access: "tok-1", expires: future },
+    type: "oauth",
+  })
+
+  // 1) Non-quota SSE error must not switch accounts
+  let nonQuotaCalls = 0
+  const nonQuotaSpec = makeChatGPTSpec(async () => {
+    nonQuotaCalls += 1
+    return sseResponse([
+      {
+        code: "context_length_exceeded",
+        message: "Your context length limit was exceeded",
+        type: "error",
+      },
+    ])
+  })
+  const nonQuotaModel = await loadModel(nonQuotaSpec.id, nonQuotaSpec, { auth })
+  await expect(
+    nonQuotaModel.stream({ messages: [{ content: "hi", role: "user" }], prompt: [] })
+  ).rejects.toThrow("context length limit")
+  expect(nonQuotaCalls).toBe(1)
+  expect(auth.get("openai-chatgpt")?.key).toBe("tok-1")
+
+  // 2) Quota error arriving after partial text output must not retry and duplicate text
+  let partialCalls = 0
+  const partialSpec = makeChatGPTSpec(async () => {
+    partialCalls += 1
+    return sseResponse([
+      { delta: "Partial answer", type: "response.output_text.delta" },
+      {
+        message: "The ChatGPT user has reached their Subscription Sharing usage limit.",
+        type: "error",
+      },
+    ])
+  })
+  const partialModel = await loadModel(partialSpec.id, partialSpec, { auth })
+  await expect(
+    partialModel.stream({ messages: [{ content: "hi", role: "user" }], prompt: [] })
+  ).rejects.toBeInstanceOf(QuotaLimitError)
+  expect(partialCalls).toBe(1)
+  expect(auth.get("openai-chatgpt")?.key).toBe("tok-1")
+})
+
+test("multi-process AuthManagers sync switched accounts and do not exhaust the newly active slot", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-chatgpt-multiproc-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+  const authFile = join(dir, "auth.json")
+  const future = Date.now() + 3_600_000
+
+  const authA = await AuthManager.load(authFile)
+  await authA.set("openai-chatgpt", {
+    accounts: [
+      {
+        id: "sub-1",
+        key: "tok-1",
+        label: "a@example.com",
+        token: { access: "tok-1", expires: future },
+      },
+      {
+        id: "sub-2",
+        key: "tok-2",
+        label: "b@example.com",
+        token: { access: "tok-2", expires: future },
+      },
+    ],
+    activeAccountId: "sub-1",
+    key: "tok-1",
+    token: { access: "tok-1", expires: future },
+    type: "oauth",
+  })
+
+  // Process B and C both loaded auth.json before Process A rotated away from sub-1.
+  const authB = await AuthManager.load(authFile)
+  const authC = await AuthManager.load(authFile)
+
+  let bCalls = 0
+  const specB = makeChatGPTSpec(async (_url, init) => {
+    bCalls += 1
+    const token = new Headers(init?.headers).get("authorization")
+    if (token === "Bearer tok-1") {
+      // Simulate Process A rotating on disk while Process B's sub-1 request is in flight.
+      await authA.rotateAccountOnQuota(specB.provider)
+      return sseResponse([
+        {
+          message: "The ChatGPT user has reached their Subscription Sharing usage limit.",
+          type: "error",
+        },
+      ])
+    }
+    return sseResponse([
+      { delta: "Process B adopted sub-2", type: "response.output_text.delta" },
+      {
+        response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3 } },
+        type: "response.completed",
+      },
+    ])
+  })
+
+  const modelB = await loadModel(specB.id, specB, { auth: authB })
+  const resB = await modelB.stream({ messages: [{ content: "hi", role: "user" }], prompt: [] })
+
+  expect(bCalls).toBe(2)
+  expect(resB.content).toEqual([{ text: "Process B adopted sub-2", type: "text" }])
+  const accountsAfterB = authB.listAccounts("openai-chatgpt")
+  expect(accountsAfterB.find((a) => a.id === "sub-1")?.exhaustedUntil).toBeGreaterThan(Date.now())
+  expect(accountsAfterB.find((a) => a.id === "sub-2")?.exhaustedUntil).toBeUndefined()
+  expect(accountsAfterB.find((a) => a.id === "sub-2")?.active).toBe(true)
+
+  // Process C picks up the updated auth.json immediately on its next request without failing on sub-1.
+  const seenC: (string | null)[] = []
+  const specC = makeChatGPTSpec(async (_url, init) => {
+    seenC.push(new Headers(init?.headers).get("authorization"))
+    return sseResponse([
+      { delta: "Process C synced directly", type: "response.output_text.delta" },
+      {
+        response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3 } },
+        type: "response.completed",
+      },
+    ])
+  })
+  const modelC = await loadModel(specC.id, specC, { auth: authC })
+  const resC = await modelC.stream({ messages: [{ content: "hi", role: "user" }], prompt: [] })
+  expect(seenC).toEqual(["Bearer tok-2"])
+  expect(resC.content).toEqual([{ text: "Process C synced directly", type: "text" }])
 })

@@ -21,7 +21,6 @@ import type {
 
 import { safeStringify } from "@zaly/shared"
 import { resolveApiKey } from "../auth/manager.ts"
-import { QuotaLimitError } from "../error.ts"
 import {
   attachmentToMeta,
   compressImages,
@@ -33,6 +32,7 @@ import {
 } from "../content/compose.ts"
 import { stringifyContent } from "../content/format.ts"
 import { ContentTransform } from "../content/transform.ts"
+import { QuotaLimitError } from "../error.ts"
 import { resolveReasoning } from "../models/reasoning.ts"
 import { requestHeaders } from "../utils/headers.ts"
 
@@ -710,8 +710,27 @@ function* handleEvent(
       return
     }
     case "response.failed": {
-      const response = evt.response as { error?: { message?: string; code?: string } } | undefined
-      const msg = response?.error?.message ?? response?.error?.code ?? "Responses API failed"
+      const response = evt.response as
+        | {
+            error?: {
+              code?: unknown
+              message?: unknown
+              resets_at?: unknown
+              type?: unknown
+            }
+          }
+        | undefined
+      const err = response?.error
+      const code = pickStr(err?.code) ?? pickStr(err?.type)
+      const message = pickStr(err?.message)
+      const resetsAt = parseResetsAt(err?.resets_at)
+      const msg = message ?? code ?? "Responses API failed"
+      if (isQuotaLimit({ code, message })) {
+        throw new QuotaLimitError(msg, {
+          ...(code ? { code } : {}),
+          ...(resetsAt !== undefined ? { resetsAt } : {}),
+        })
+      }
       throw new Error(msg)
     }
     case "error": {
@@ -722,16 +741,24 @@ function* handleEvent(
       const e = evt as {
         message?: unknown
         code?: unknown
-        error?: { message?: unknown; code?: unknown; type?: unknown }
+        resets_at?: unknown
+        error?: { message?: unknown; code?: unknown; type?: unknown; resets_at?: unknown }
       }
-      const message =
-        pickStr(e.message) ??
-        pickStr(e.error?.message) ??
-        pickStr(e.code) ??
-        pickStr(e.error?.code) ??
-        pickStr(e.error?.type)
-      if (message !== undefined) throw new Error(`Responses stream error: ${message}`)
-      throw new Error(`Responses stream error: ${JSON.stringify(evt)}`)
+      const code = pickStr(e.code) ?? pickStr(e.error?.code) ?? pickStr(e.error?.type)
+      const message = pickStr(e.message) ?? pickStr(e.error?.message)
+      const resetsAt = parseResetsAt(e.resets_at ?? e.error?.resets_at)
+      const detail = message ?? code
+      const formatted =
+        detail !== undefined
+          ? `Responses stream error: ${detail}`
+          : `Responses stream error: ${JSON.stringify(evt)}`
+      if (isQuotaLimit({ code, message })) {
+        throw new QuotaLimitError(formatted, {
+          ...(code ? { code } : {}),
+          ...(resetsAt !== undefined ? { resetsAt } : {}),
+        })
+      }
+      throw new Error(formatted)
     }
     default: {
       return
@@ -779,6 +806,24 @@ function mapStatus(
 
 // ── Errors ───────────────────────────────────────────────────────────────
 
+const QUOTA_ERROR_CODE_RE =
+  /usage_limit_reached|usage_not_included|insufficient_quota|rate_limit_exceeded|subscription_sharing_usage_limit/i
+
+const QUOTA_ERROR_MESSAGE_RE =
+  /subscription sharing usage limit|reached (?:their|your) .*usage limit|hit your usage limit|usage limit reached|exceeded your current quota|insufficient quota|rate limit (?:reached|exceeded)/i
+
+function parseResetsAt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined
+  return value > 1e12 ? value : value * 1000
+}
+
+function isQuotaLimit(opts: { code?: string; message?: string; status?: number }): boolean {
+  if (opts.status === 429) return true
+  if (opts.code && QUOTA_ERROR_CODE_RE.test(opts.code)) return true
+  if (opts.message && QUOTA_ERROR_MESSAGE_RE.test(opts.message)) return true
+  return false
+}
+
 async function formatError(response: Response, friendly: Quirks["friendlyErrors"]): Promise<Error> {
   const text = await response.text().catch(() => "")
   const generic = `OpenAI Responses ${response.status}: ${text || response.statusText}`
@@ -800,14 +845,13 @@ async function formatError(response: Response, friendly: Quirks["friendlyErrors"
   }
 
   const code = parsedErr?.code ?? parsedErr?.type ?? ""
-  const resetsAt =
-    typeof parsedErr?.resets_at === "number" ? parsedErr.resets_at * 1000 : undefined
-  const isQuotaLimit =
-    /usage_limit_reached|usage_not_included|insufficient_quota|rate_limit_exceeded/i.test(code) ||
-    response.status === 429
+  const message =
+    parsedErr?.message ?? (response.status >= 400 && response.status < 500 ? text : undefined)
+  const resetsAt = parseResetsAt(parsedErr?.resets_at)
+  const quota = isQuotaLimit({ code, message, status: response.status })
 
   if (friendly !== "codex") {
-    if (isQuotaLimit) {
+    if (quota) {
       return new QuotaLimitError(generic, {
         ...(code ? { code } : {}),
         ...(resetsAt !== undefined ? { resetsAt } : {}),
@@ -821,7 +865,7 @@ async function formatError(response: Response, friendly: Quirks["friendlyErrors"
   // with usage-limit specifics worth surfacing. Falls back to the
   // generic message when parsing fails.
   if (parsedErr !== undefined) {
-    if (isQuotaLimit) {
+    if (quota) {
       const plan =
         parsedErr.plan_type !== undefined ? ` (${parsedErr.plan_type.toLowerCase()} plan)` : ""
       const mins =
@@ -838,7 +882,7 @@ async function formatError(response: Response, friendly: Quirks["friendlyErrors"
     if (parsedErr.message !== undefined && parsedErr.message !== "")
       return new Error(parsedErr.message)
   }
-  if (response.status === 429) {
+  if (quota) {
     return new QuotaLimitError(generic, { status: response.status })
   }
   return new Error(generic)

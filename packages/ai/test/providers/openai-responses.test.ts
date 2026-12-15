@@ -1,6 +1,7 @@
 import type { Content } from "../../src/types.ts"
 
 import { expect, test } from "vitest"
+import { QuotaLimitError } from "../../src/error.ts"
 import { builtinOverrides } from "../../src/models/overrides.ts"
 import { collect } from "../../src/provider.ts"
 import { createOpenAIResponses } from "../../src/providers/openai-responses.ts"
@@ -313,4 +314,25 @@ test("Responses attachment-bearing errors keep their error label", async () => {
       ],
     },
   ])
+})
+
+test("Responses classifies HTTP and SSE Subscription Sharing usage limits as QuotaLimitError", async () => {
+  const msg =
+    "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead."
+
+  const httpProvider = createOpenAIResponses({
+    apiKey: "test",
+    fetch: async () => Response.json({ error: { message: msg } }, { status: 403 }),
+  })
+  await expect(
+    collect(httpProvider.stream(streamReq({ messages: [], model: "test" })))
+  ).rejects.toBeInstanceOf(QuotaLimitError)
+
+  const sseProvider = createOpenAIResponses({
+    apiKey: "test",
+    fetch: async () => sseResponse([{ message: msg, type: "error" }]),
+  })
+  await expect(
+    collect(sseProvider.stream(streamReq({ messages: [], model: "test" })))
+  ).rejects.toBeInstanceOf(QuotaLimitError)
 })

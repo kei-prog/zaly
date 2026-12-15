@@ -3,7 +3,7 @@ import type { Player } from "asciinema-player"
 
 import { onBeforeUnmount, onMounted, ref } from "vue"
 
-const props = withDefaults(defineProps<{ src?: string; label?: string }>(), {
+const props = withDefaults(defineProps<{ src?: string; label?: string; title?: string; lazy?: boolean }>(), {
   src: "/demos/quickstart.cast",
   label: "zaly quickstart: fix a calculation bug and run its tests",
 })
@@ -12,8 +12,9 @@ const container = ref<HTMLElement>()
 const failed = ref(false)
 let player: Player | undefined
 let disposed = false
+let observer: IntersectionObserver | undefined
 
-onMounted(async () => {
+async function load() {
   const reducedMotion = globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches
   try {
     const [{ create }, response] = await Promise.all([
@@ -47,17 +48,38 @@ onMounted(async () => {
     player = undefined
     if (!disposed) failed.value = true
   }
+}
+
+onMounted(() => {
+  if (!props.lazy || !container.value || !globalThis.IntersectionObserver) {
+    void load()
+    return
+  }
+  observer = new IntersectionObserver((entries) => {
+    if (disposed || !observer || !entries.some((entry) => entry.isIntersecting)) return
+    observer.disconnect()
+    observer = undefined
+    void load()
+  })
+  observer.observe(container.value)
 })
 
 onBeforeUnmount(() => {
   disposed = true
+  observer?.disconnect()
   player?.dispose()
 })
 </script>
 
 <template>
-  <figure class="home-demo" :aria-label="props.label">
-    <p v-if="failed" class="home-demo-error" role="status">Terminal demo unavailable.</p>
-    <div v-else ref="container" class="home-demo-player" />
+  <figure class="home-terminal" :aria-label="props.label">
+    <figcaption v-if="props.title" class="home-terminal-title">
+      <span v-for="dot in 3" :key="dot" class="home-terminal-dot" aria-hidden="true" />
+      <span class="home-terminal-caption" aria-hidden="true">zaly / {{ props.title }}</span>
+    </figcaption>
+    <div class="home-demo">
+      <p v-if="failed" class="home-demo-error" role="status">Terminal demo unavailable.</p>
+      <div v-else ref="container" class="home-demo-player" />
+    </div>
   </figure>
 </template>

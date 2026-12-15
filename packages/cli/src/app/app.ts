@@ -378,6 +378,7 @@ export class App {
       transparent: this.$.ui.transparent,
     })
     this.#ctx.renderer = this.#renderer
+    this.#renderer.debug = !!this.#ctx.flags.debug
 
     themes.on("active", ({ active }) => (this.#renderer.theme = active))
     this.#renderer.on("system-theme", ({ theme }) => {

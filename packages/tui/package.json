@@ -52,10 +52,6 @@
       "bun": "./src/input/clipboard.ts",
       "default": "./dist/clipboard.mjs"
     },
-    "./image": {
-      "bun": "./src/image/index.ts",
-      "default": "./dist/image.mjs"
-    },
     "./markdown": {
       "bun": "./src/markdown/index.ts",
       "default": "./dist/markdown.mjs"
@@ -209,7 +205,6 @@
       ".": "./dist/index.mjs",
       "./ansi": "./dist/ansi.mjs",
       "./clipboard": "./dist/clipboard.mjs",
-      "./image": "./dist/image.mjs",
       "./markdown": "./dist/markdown.mjs",
       "./services/dialog": "./dist/services/dialog.mjs",
       "./services/logger": "./dist/services/logger.mjs",
@@ -253,10 +248,6 @@
     "build:themes-1-shiki": "bun scripts/themes-shiki.ts",
     "build:themes-3-tokyonight": "bun scripts/themes-tokyonight.ts",
     "build:themes-4-builtin": "bun scripts/themes-builtin.ts && oxfmt src/themes/builtin.ts",
-    "docs:api": "typedoc",
-    "docs:build": "bun run docs:api && vitepress build docs",
-    "docs:dev": "bun run docs:api && vitepress dev docs",
-    "docs:preview": "vitepress preview docs",
     "lint": "z lint",
     "test": "z test"
   },
@@ -280,7 +271,7 @@
     "sharp": "^0.35.6"
   },
   "engines": {
-    "bun": ">=1.2",
+    "bun": ">=1.4.5",
     "node": ">=22.18.0"
   }
 }

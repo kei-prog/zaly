@@ -1,6 +1,8 @@
 import { stripAnsi } from "@zaly/shared/ansi"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test, vi } from "vitest"
+import { Node } from "../../src/core/node.ts"
 import { createAsync, memo, signal } from "../../src/core/reactive.ts"
+import { loadKittyGraphics, resetKittyGraphics } from "../../src/image/kitty.ts"
 import { Renderer } from "../../src/renderer/renderer.ts"
 import { box } from "../../src/widgets/box.ts"
 import { text } from "../../src/widgets/text.ts"
@@ -10,11 +12,12 @@ const terminals: Renderer["terminal"][] = []
 afterEach(() => {
   for (const terminal of terminals) terminal.stop()
   terminals.length = 0
+  resetKittyGraphics()
 })
 
-function mount(cols = 20, rows = 10) {
+function mount(cols = 20, rows = 10, altScreen = false) {
   const stdout = new MockWriter(cols, rows)
-  const renderer = new Renderer({ hookSignals: false, stdin: new MockReader(), stdout })
+  const renderer = new Renderer({ altScreen, hookSignals: false, stdin: new MockReader(), stdout })
   const { stream, terminal } = renderer
   terminals.push(terminal)
   terminal.start()
@@ -42,6 +45,105 @@ async function drain() {
   // tick, which is exactly the point.
   for (let i = 0; i < 18; i++) await Promise.resolve()
 }
+
+async function detectGraphics(renderer: Renderer, name: string) {
+  const probe = vi.spyOn(renderer.queries, "xtVersion").mockResolvedValue({
+    kind: "dcs",
+    name,
+    payload: `>|${name}`,
+    sequence: `\x1bP>|${name}\x1b\\`,
+    type: "term-response",
+  })
+  try {
+    return await loadKittyGraphics(renderer.queries)
+  } finally {
+    probe.mockRestore()
+  }
+}
+
+test("reuses non-inline placements across stream repaints", async () => {
+  const { renderer, stdout, stream } = mount(20, 5, true)
+  await detectGraphics(renderer, "wezterm")
+  const place = "\x1b_Ga=p,i=42,p=7,C=1,c=4,q=2,r=1\x1b\\"
+  class ImageRow extends Node {
+    protected _render() {
+      return [`  ${place}    `]
+    }
+  }
+  stream.append(() => new ImageRow({}))
+  await stream.render()
+  expect(stdout.all).toContain(`\x1b[5;3H${place}`)
+  expect(stream.rows).toEqual(["      "])
+
+  stdout.clear()
+  stream.invalidate()
+  await stream.render()
+  expect(stdout.all).not.toContain("\x1b_G")
+
+  stdout.clear()
+  stream.append(() => text("new row"))
+  await stream.render()
+  expect(stdout.all).toContain(`\x1b[4;3H${place}`)
+  expect(stdout.all).not.toContain("\x1b_Ga=d")
+})
+
+test("uses native scroll for fully visible images and crops at either edge", async () => {
+  const { renderer, stdout, stream } = mount(20, 5, true)
+  const kitty = await detectGraphics(renderer, "zellij")
+  // PNG passthrough uses the supplied dimensions; this test only records commands.
+  const { imageId } = (await kitty.transmitOnce({
+    data: new Uint8Array([42]),
+    format: "png",
+    height: 100,
+    type: "image",
+    width: 100,
+  }))!
+  const place = `\x1b_Ga=p,i=${imageId},p=7,C=1,c=4,q=2,r=2\x1b\\`
+  class ImageRows extends Node {
+    protected _render() {
+      return [`${place}    `, "    "]
+    }
+  }
+  stream.append(() => text("a\nb\nc\nd"))
+  stream.append(() => new ImageRows({}))
+  stream.append(() => text("e\nf\ng\nh"))
+  await stream.render()
+
+  await stream.scrollUp(2)
+  await stream.render()
+  stdout.clear()
+  await stream.scrollUp(1)
+  await stream.render()
+  expect(stdout.all).toContain("\x1b[1T")
+  expect(stdout.all).not.toContain("\x1b_G")
+
+  stdout.clear()
+  await stream.scrollDown(1)
+  await stream.render()
+  expect(stdout.all).toContain("\x1b[1S")
+  expect(stdout.all).not.toContain("\x1b_G")
+
+  stdout.clear()
+  await stream.scrollTop()
+  await stream.render()
+  // Only the first image row fits above the bottom edge.
+  expect(stdout.log.findLast((line) => line.includes("r=1,y=0,h=50"))).toContain(
+    `\x1b[5;1H${place.replace("r=2", "r=1,y=0,h=50")}`
+  )
+
+  stdout.clear()
+  await stream.scrollDown(1)
+  await stream.render()
+  const restored = `\x1b[4;1H${place}`
+  expect(stdout.all).toContain(restored)
+  const deletion = `\x1b_Ga=d,d=i,i=${imageId},p=7,q=2\x1b\\`
+  expect(stdout.all.slice(0, stdout.all.indexOf(restored))).toContain(deletion)
+
+  stdout.clear()
+  await stream.scrollBottom()
+  await stream.render()
+  expect(stdout.all).toContain(`\x1b[1;1H${place.replace("r=2", "r=1,y=50,h=50")}`)
+})
 
 describe("Stream selection coordinates", () => {
   test("maps visible short stream rows between screen and stream coordinates", async () => {
@@ -420,16 +522,18 @@ describe("Stream.getSpans & getVisibleWindow — node row ranges", () => {
     const [body, setBody] = signal("line-1\nline-2\nline-3")
 
     // Highlight-padded node (leading & trailing ANSI-styled blank rows)
-    stream.append(() =>
-      box(
+    stream.append(() => {
+      const node = box(
         { padding: [1, 0, 0, 0] },
         box({ padding: [1, 0, 1, 0], style: "highlight" }, text("U1"))
-      ).id("copy-1")
-    )
+      )
+      node.state.spanId = "copy-1"
+      return node
+    })
     // Growing multi-line node that straddles the commit boundary
     stream.append(() => {
       const node = box({ padding: [1, 0, 0, 0] }, text(body))
-      node.id("copy-2")
+      node.state.spanId = "copy-2"
       return node
     })
     await stream.render()
@@ -469,7 +573,11 @@ describe("Stream.getSpans & getVisibleWindow — node row ranges", () => {
 
   test("updates visible window accurately while scrolled up and for short history", async () => {
     const { stream } = mount(30, 6)
-    stream.append(() => text("only-1\nonly-2").id("copy-short"))
+    stream.append(() => {
+      const node = text("only-1\nonly-2")
+      node.state.spanId = "copy-short"
+      return node
+    })
     await stream.render()
 
     const shortWin = stream.getVisibleWindow()
@@ -481,7 +589,11 @@ describe("Stream.getSpans & getVisibleWindow — node row ranges", () => {
     })
 
     // Append enough rows to scroll
-    stream.append(() => text("r3\nr4\nr5\nr6\nr7\nr8\nr9\nr10").id("copy-rest"))
+    stream.append(() => {
+      const node = text("r3\nr4\nr5\nr6\nr7\nr8\nr9\nr10")
+      node.state.spanId = "copy-rest"
+      return node
+    })
     await stream.render()
     await stream.scrollTo(2)
     await stream.render()

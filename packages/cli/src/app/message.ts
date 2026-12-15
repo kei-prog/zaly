@@ -151,7 +151,7 @@ export function messageWidgets(
             })
             if (copy) {
               copyHistory?.attach(copy, () => justText(message().content))
-              node.id(copy.id)
+              node.state.spanId = copy.id
             }
             return node
           },
@@ -185,7 +185,7 @@ export function messageWidgets(
               const node = assistantMessage({ content: part.text, cwd, pending })
               if (copy) {
                 copyHistory?.attach(copy, () => part.text)
-                node.id(copy.id)
+                node.state.spanId = copy.id
               }
               return node
             })
@@ -219,7 +219,7 @@ export function messageWidgets(
               const node = assistantMessage({ content: part.text, cwd, pending })
               if (copy) {
                 copyHistory?.attach(copy, () => part.text)
-                node.id(copy.id)
+                node.state.spanId = copy.id
               }
               return node
             }
@@ -310,7 +310,7 @@ function customWidget<P extends Props>(opts: {
       widget<P>(factory)(props)
     )
     if (opts.mark) ret.state.mark = opts.mark
-    if (opts.id) ret.id(opts.id)
+    if (opts.id) ret.state.spanId = opts.id
     opts.onCreate?.()
     return ret
   }

@@ -221,7 +221,7 @@ class AgentStream {
           const node = assistantMessage({ content, cwd: this.#cwd(), pending })
           if (copy) {
             copyHistory?.attach(copy, content)
-            node.id(copy.id)
+            node.state.spanId = copy.id
           }
           return node
         }

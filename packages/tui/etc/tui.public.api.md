@@ -10,6 +10,7 @@ import { BundledLanguage } from 'shiki/types';
 import { BundledTheme } from 'shiki/types';
 import { Emitter } from '@zaly/shared';
 import { Logger } from '@zaly/shared/logger';
+import { LogMeta } from '@zaly/shared/logger';
 import { MaybePromise } from '@zaly/shared';
 import { Simplify } from '@zaly/shared';
 import { TryResult } from '@zaly/shared/logger';
@@ -405,8 +406,6 @@ export function memo<T>(fn: () => T): Accessor<T>;
 // @public
 export interface MountCtx {
     readonly actions: Actions;
-    readonly findNode: (match: string | ((n: Node) => boolean)) => Node[];
-    readonly getNode: (id: string) => Node | undefined;
     readonly input: {
         readonly terminalFocus: boolean;
         readonly events: Emitter<InputRouterEvents>;
@@ -447,9 +446,7 @@ export abstract class Node<T extends object = object, E extends {} = {}> extends
     getLayout(ctx: RenderCtx): Promise<Layout | undefined>;
     // (undocumented)
     hide(): this;
-    id(): string | undefined;
-    // (undocumented)
-    id(value: string): this;
+    get id(): number;
     // (undocumented)
     invalidate(): this;
     // (undocumented)
@@ -460,10 +457,8 @@ export abstract class Node<T extends object = object, E extends {} = {}> extends
     // (undocumented)
     get layoutNodes(): readonly Node[];
     // (undocumented)
-    protected get logger(): Logger<    {
-    name: string;
-    } & Partial<{}> & {
-    id: string | undefined;
+    protected get logger(): Logger<Omit<LogMeta, "id" | "name" | "node"> & {
+    id: number;
     name: string;
     node: string;
     }> | undefined;
@@ -524,9 +519,6 @@ export type NodeAction<T extends Node = Node> = ActionFn<ArgsOpts, T> | (ActionD
 export type NodeActionMap<T extends Node = Node> = Record<string, NodeAction<T>>;
 
 // @public
-export type NodeVisitor = (node: Node) => void | "stop";
-
-// @public
 export function onCleanup(fn: () => void): void;
 
 // @public
@@ -547,7 +539,6 @@ export class OverlaySurface extends Surface<OverlaySurfaceEvents> {
     get dirty(): boolean;
     // (undocumented)
     protected mountAll(ctx: MountCtx): void;
-    get nodes(): readonly Node[];
     // (undocumented)
     open<T extends Overlay = Overlay>(overlay: () => T): T;
     // (undocumented)
@@ -623,10 +614,8 @@ export class Renderer extends Emitter<RenderEvents> {
     // (undocumented)
     get debug(): boolean;
     set debug(debug: boolean);
-    findNode(match: string | ((node: Node) => boolean)): Node[];
     // (undocumented)
     readonly frame: Frame;
-    getNode(id: string): Node | undefined;
     globalActions: {
         "global.quit": {
             fn: () => void;
@@ -667,7 +656,6 @@ export class Renderer extends Emitter<RenderEvents> {
     get transparent(): boolean;
     // (undocumented)
     readonly ui: UI;
-    walk(visit: NodeVisitor): void;
     withTerminal<T>(fn: () => Promise<T>): Promise<T>;
 }
 
@@ -878,7 +866,6 @@ export class Stream extends Surface<StreamEvents> {
     get liveHeight(): number;
     // (undocumented)
     protected mountAll(ctx: MountCtx): void;
-    get nodes(): readonly Node[];
     onResize(): void;
     // (undocumented)
     get pending(): boolean;
@@ -955,6 +942,9 @@ export type SuspenseBoundary = {
 export const SuspenseContext: Context<SuspenseBoundary | undefined>;
 
 // @public (undocumented)
+export function terminalHealth(logger: Logger, queries?: TerminalQueries): Promise<void>;
+
+// @public (undocumented)
 export type TerminalPaletteSnapshot = {
     appearance?: Theme["appearance"];
     ansi: (HexColor | undefined)[];
@@ -972,6 +962,8 @@ export class TerminalQueries {
     // (undocumented)
     colorScheme(opts?: TerminalQueryOpts): Promise<"dark" | "light" | undefined>;
     // (undocumented)
+    get isTmux(): boolean;
+    // (undocumented)
     keyboardFlags(opts?: TerminalQueryOpts): Promise<number | undefined>;
     // (undocumented)
     palette(opts?: TerminalQueryOpts): Promise<TerminalPaletteSnapshot>;
@@ -985,6 +977,9 @@ export class TerminalQueries {
     secondaryDeviceAttributes(opts?: TerminalQueryOpts): Promise<(TerminalResponseEvent & {
         attrs: number[];
     }) | undefined>;
+    // (undocumented)
+    static withTTY<T>(fn: (queries?: TerminalQueries) => Promise<T>): Promise<T>;
+    wrap: (seq: string) => string;
     // (undocumented)
     xtVersion(opts?: TerminalQueryOpts): Promise<(TerminalResponseEvent & {
         name: string;
@@ -1002,7 +997,7 @@ export type TerminalQuery<T = TerminalResponseEvent> = TerminalQueryOpts & {
 export type TerminalQueryOpts = {
     signal?: AbortSignal;
     timeout?: number;
-    wrap?: (seq: string) => string;
+    wrap?: boolean;
 };
 
 // @public
@@ -1106,7 +1101,6 @@ export class UI extends Surface {
     get height(): number;
     // (undocumented)
     protected mountAll(ctx: MountCtx): void;
-    get nodes(): readonly Node[];
     onResize(): void;
     _render(frame: RenderFrame): Promise<void>;
     get root(): Box;

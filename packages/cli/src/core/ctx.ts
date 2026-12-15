@@ -75,7 +75,7 @@ export class CliContext extends BaseLogger {
     this.#logger.attach("cli", (entry) => {
       if (this.#logger.sinks.has("tui")) return
       this.#startupLogs.push(entry)
-      void this.#reporter().then((c) => c.$log(entry))
+      void this.reporter().then((c) => c.$log(entry))
     })
   }
 
@@ -268,7 +268,7 @@ export class CliContext extends BaseLogger {
     })
   }
 
-  #reporter() {
+  reporter() {
     return this.#cache.need("console", async () => {
       const { CliReporter } = await import("./reporter.ts")
       const c = new CliReporter(this)
@@ -462,7 +462,13 @@ export class CliContext extends BaseLogger {
   prompts() {
     return this.#cache.need("prompts", async () => {
       const { promptCollection } = await import("@zaly/agent")
-      return promptCollection()
+      const ret = await promptCollection()
+      ret.register({
+        default: true,
+        name: "config",
+        text: async () => await this.config.prompt(),
+      })
+      return ret
     })
   }
 

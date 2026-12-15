@@ -234,6 +234,7 @@ export function mainCommand(cli = new Cli()) {
     // command name appears on the cli. The factory pattern lets us hand
     // each subcommand the shared `cli` so it can read `cli.config`.
     subCommands: {
+      doctor: () => import("./commands/doctor.ts").then((m) => m.doctorCommand(cli)),
       mcp: () => import("./commands/mcp.ts").then((m) => m.mcpCommand(cli)),
       models: () => import("./commands/models.ts").then((m) => m.modelsCommand(cli)),
       reopen: () => import("./commands/reopen.ts").then((m) => m.reopenCommand(cli)),

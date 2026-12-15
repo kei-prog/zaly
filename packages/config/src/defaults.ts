@@ -57,7 +57,6 @@ export const defaultSettings = {
     expr: true,
   },
   system: {
-    bash: ["bash"],
     git: ["git"],
     npm: process.versions.bun ? ["bun"] : ["npm"],
   },

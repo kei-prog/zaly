@@ -147,7 +147,7 @@ export class Actions extends Emitter<ActionEvents> {
    *  starting node (focused by default) so dispatch can walk up. */
   #getTarget: () => Node | undefined = () => undefined
   #logger: Logger
-  #keymap = new Map<KeyPattern, string[]>()
+  #keymap: ReadonlyMap<string, string[]> = new Map()
 
   constructor(logger?: Logger) {
     super()
@@ -290,7 +290,7 @@ export class Actions extends Emitter<ActionEvents> {
   }
 
   dispatchKey(routed: RoutedKey, opts: { node?: boolean; global?: boolean } = {}): boolean {
-    const actions = (this.#keymap.get(canonical(routed.pattern)) ?? [])
+    const actions = (this.#keymap.get(routed.pattern) ?? [])
       .map((id) => this.get(id))
       .filter((a) => filterAction(a))
       .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0))

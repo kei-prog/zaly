@@ -17,6 +17,7 @@ import type { MaybePromise } from "@zaly/shared"
 import type { ImageInfo } from "@zaly/shared/image"
 import type { TerminalQueries, TerminalQuery } from "../input/queries.ts"
 
+import { stringWidth } from "@zaly/shared/ansi"
 import { isSSH } from "@zaly/shared/env"
 
 export type KittyPlacement = {
@@ -31,7 +32,15 @@ export type KittyPlacement = {
   data: string[]
 }
 
-export type ImageSupport = {
+export type DirectKittySupport = {
+  inline?: false
+  nativeScroll?: boolean
+  needsPlacementDelete?: boolean
+}
+
+export type KittySupport = { inline: true } | DirectKittySupport
+
+type Support = {
   terminal?: { name: string; version?: string }
   remote?: boolean
   wrap?: (seq: string) => string
@@ -42,13 +51,14 @@ export type ImageSupport = {
       error: string
       terminal?: { name: string; version?: string }
     }
-  | {
+  | ({
       ok: true
       error?: never
       terminal: { name: string; version?: string }
-      inline?: boolean
-    }
+    } & KittySupport)
 )
+
+export type ImageSupport<T extends boolean = boolean> = Extract<Support, { ok: T }>
 
 export type KittyResponse =
   | {
@@ -82,17 +92,19 @@ export const DIACRITICS = [ 0x0305, 0x030d, 0x030e, 0x0310, 0x0312, 0x033d, 0x03
 export const PLACEHOLDER = String.fromCodePoint(0x10_ee_ee)
 const CHUNK_SIZE = 4096
 const transmitCache = new Map<string, CacheEntry>()
+const imageHeights = new Map<number, number>()
 
-const known: Record<string, { inline?: boolean } | false | undefined> = {
+const known: Record<string, KittySupport | false | undefined> = {
   ghostty: { inline: true },
   kitty: { inline: true },
-  rio: { inline: false },
+  konsole: { inline: false },
+  rio: { inline: true },
   wezterm: { inline: false },
+  zellij: { inline: false, nativeScroll: true, needsPlacementDelete: true },
 }
 
 let prom: Promise<Kitty> | undefined = undefined
 let kitty: Kitty | undefined = undefined
-const wrapTmux = (seq: string): string => `\x1bPtmux;${seq.replaceAll("\x1b", "\x1b\x1b")}\x1b\\`
 
 /** Allocate a fresh 24-bit image id (1..0xFFFFFFFE). */
 export function allocateImageId(): number {
@@ -111,6 +123,10 @@ export class Kitty {
   constructor(support: ImageSupport) {
     this.#support = support
     this.#wrap = support.wrap ?? ((s) => s)
+  }
+
+  get support(): ImageSupport<true> | undefined {
+    return this.#support.ok ? this.#support : undefined
   }
 
   get supported(): boolean {
@@ -257,6 +273,7 @@ export class Kitty {
             : this.transmitFile(id, png.path),
       }
       transmitCache.set(key, entry)
+      imageHeights.set(id, "height" in png ? png.height : info.height)
     }
     if (entry.sent) {
       entry.seq = "" // Clear the transmit memory
@@ -303,6 +320,7 @@ export class Kitty {
 /** Drop the per-src transmit cache. Mostly for tests. */
 export function resetTransmitCache(): void {
   transmitCache.clear()
+  imageHeights.clear()
 }
 
 export function resetKittyGraphics(): void {
@@ -345,55 +363,76 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
-export function bumpPlacements(
-  rows: string[]
-): undefined | { delete: () => string; rows: string[] } {
-  // We only need to bump placements when:
-  // - kitty graphics are loaded (when not loaded, there can't be any placements yet)
-  // - we're not using inline placements (when using inline, the placement is part of the row and doesn't need to be bumped)
-  if (!kitty || kitty.inline) return
+export type EntryPlacement = {
+  height: number
+  nativeScroll: boolean
+  col: number
+  offset: number
+  image: string
+  id: string
+  seq: string
+}
 
-  const placements: { i: number; p: number }[] = []
-  const ret = rows.map((row) =>
-    row.replace(/\x1b_Ga=p,i=(\d+),p=(\d+)/g, (_, i) => {
-      const imageId = parseInt(i, 10)
-      const placementId = allocatePlacementId()
-      placements.push({ i: imageId, p: placementId })
-      return `\x1b_Ga=p,i=${imageId},p=${placementId}`
-    })
+const directPlacement =
+  /(?:\x1bPtmux;\x1b\x1b_Ga=p,i=\d+,p=\d+[^\x1b]*\x1b\x1b\\\x1b\\|\x1b_Ga=p,i=\d+,p=\d+[^\x1b]*\x1b\\)/g
+
+export function parsePlacementRows(source: string[]) {
+  const placements: EntryPlacement[] = []
+  const rows = source.map((row, offset) =>
+    row.includes("\x1b_Ga=p,i=")
+      ? row.replace(directPlacement, (seq, start: number) => {
+          const [, image, id] = /a=p,i=(\d+),p=(\d+)/.exec(seq)!
+          placements.push({
+            col: stringWidth(row.slice(0, start)) + 1,
+            height: Number(/,r=(\d+)/.exec(seq)?.[1] ?? 0),
+            id,
+            image,
+            nativeScroll: !seq.startsWith("\x1bPtmux;"),
+            offset,
+            seq,
+          })
+          return ""
+        })
+      : row
   )
-  if (!placements.length) return
-  const k = kitty
-  return {
-    delete: () => placements.map((p) => k.deletePlacement(p.i, p.p)).join(""),
-    rows: ret,
-  }
+  return { placements, rows, source }
+}
+
+export function deleteDirectPlacement(p: EntryPlacement, id: string): string {
+  const remove = `\x1b_Ga=d,d=i,i=${p.image},p=${id},q=2\x1b\\`
+  const seq = p.seq.startsWith("\x1bPtmux;")
+    ? `\x1bPtmux;${remove.replaceAll("\x1b", "\x1b\x1b")}\x1b\\`
+    : remove
+  return seq
+}
+
+export function encodeDirectPlacement(p: EntryPlacement, id: string): string {
+  return p.seq.replace(`,p=${p.id},`, `,p=${id},`)
+}
+
+/** Crop in source pixels and display only the corresponding cell rows. */
+export function cropDirectPlacement(
+  p: EntryPlacement,
+  skip: number,
+  rows: number
+): EntryPlacement | undefined {
+  const pixels = imageHeights.get(Number(p.image))
+  if (!pixels) return
+  const y = Math.floor((skip * pixels) / p.height)
+  const end = Math.floor(((skip + rows) * pixels) / p.height)
+  if (end <= y) return
+  const seq = p.seq.replace(/,r=\d+/, `,r=${rows},y=${y},h=${end - y}`)
+  return { ...p, height: rows, nativeScroll: false, seq }
 }
 
 async function detect(tq: TerminalQueries): Promise<ImageSupport> {
   const support: Omit<ImageSupport, "ok" | "error"> = {
     remote: isSSH,
-    tmux: !!process.env.TMUX,
-    // Escape sequences must be wrapped in a special way for tmux to pass them
-    // through to the underlying terminal.
-    wrap: process.env.TMUX ? wrapTmux : undefined,
+    tmux: tq.isTmux,
+    wrap: tq.wrap,
   }
-  if (support.tmux) {
-    try {
-      const { spawnCmd } = await import("@zaly/shared/process")
-      // TMUX needs to have allow-passthrough set to all images to work properly
-      await spawnCmd("tmux", "set", "-p", "allow-passthrough", "on")
-      support.wrap = wrapTmux
-    } catch (error) {
-      return {
-        ...support,
-        error: `Failed to set allow-passthrough in tmux: ${error instanceof Error ? error.message : String(error)}`,
-        ok: false,
-      }
-    }
-  }
-
-  const v = await tq.xtVersion({ wrap: support.wrap })
+  const v = await tq.xtVersion({ wrap: true }).catch((error: unknown) => ({ error: String(error) }))
+  if (v && "error" in v) return { ...support, error: v.error, ok: false }
   if (!v) return { error: "Failed to query terminal name & version", ok: false, ...support }
 
   support.terminal = { name: v.name, version: v.version }
@@ -422,10 +461,14 @@ async function detect(tq: TerminalQueries): Promise<ImageSupport> {
 
   return {
     ...support,
-    inline: kgp?.inline,
+    ...kgp,
     ok: true,
     terminal: { name: v.name, version: v.version },
   }
+}
+
+export function getKitty(): Kitty | undefined {
+  return kitty
 }
 
 export function loadKittyGraphics(tq: TerminalQueries): MaybePromise<Kitty> {

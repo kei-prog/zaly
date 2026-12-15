@@ -17,6 +17,8 @@ interface BaseState extends FlexState, LayoutState {
   sticky?: boolean
   /** Optional scroll anchor tag for jumping to this node in `Stream` (e.g. `"user"`). */
   mark?: string
+  /** Optional external span identifier exposed via `Stream.getSpans()` (e.g. `"copy-1"`). */
+  spanId?: string
 }
 
 export type State<T extends object = object> = T & BaseState

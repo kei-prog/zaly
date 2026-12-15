@@ -27,6 +27,9 @@ export type AcpAgentConfig = {
     label?: string;
 };
 
+// @public
+export function compareVersions(a: string, b: string): Promise<number>;
+
 // @public (undocumented)
 export type Config = Simplify<DeepPartial<ResolvedConfig>>;
 
@@ -80,6 +83,8 @@ export class ConfigManager extends Emitter<ConfigEvents> {
     get paths(): ProjectPaths;
     // (undocumented)
     get project(): ConfigFile<"project">;
+    // (undocumented)
+    prompt(): Promise<string>;
     // (undocumented)
     refresh(): Promise<this>;
     // (undocumented)
@@ -161,7 +166,6 @@ export const defaultSettings: {
         expr: true;
     };
     system: {
-        bash: string[];
         git: string[];
         npm: string[];
     };
@@ -274,7 +278,7 @@ export type ResolvedConfig = {
         env?: Record<string, string>;
     };
     system: {
-        bash: string[];
+        bash?: string[];
         git: string[];
         npm: string[];
     };

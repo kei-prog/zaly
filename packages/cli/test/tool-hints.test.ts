@@ -381,7 +381,7 @@ describe("real Renderer E2E for tool hints", () => {
       })
       await renderer.render()
       expect(renderer.overlay.active).toHaveLength(0)
-      expect(renderer.overlay.nodes).toHaveLength(0)
+      expect(renderer.overlay.state).toHaveLength(0)
       expect(focusComposer).toHaveBeenCalledTimes(1)
 
       // 2) Press Ctrl+C via real InputRouter
@@ -395,7 +395,7 @@ describe("real Renderer E2E for tool hints", () => {
       })
       await renderer.render()
       expect(renderer.overlay.active).toHaveLength(0)
-      expect(renderer.overlay.nodes).toHaveLength(0)
+      expect(renderer.overlay.state).toHaveLength(0)
       expect(focusComposer).toHaveBeenCalledTimes(2)
 
       // 3) Blur (e.g. another overlay/permission modal steals focus) cleans up orphaned badges

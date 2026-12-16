@@ -51,6 +51,7 @@ import { SessionNodesOpts } from '@zaly/agent/session';
 import { Simplify } from '@zaly/shared';
 import { Static } from 'typebox/type';
 import { TaskInfo } from '@zaly/agent';
+import { TextContent } from '@zaly/tui/widgets/text';
 import { Theme } from '@zaly/tui';
 import { TObject } from 'typebox/type';
 import { TokenUsage } from '@zaly/agent';
@@ -95,12 +96,53 @@ export class AgentApi {
 }
 
 // @public (undocumented)
+export type AgentState = {
+    agentMode?: string;
+    agentName?: string;
+    agentTools?: readonly string[];
+    cwd: string;
+    busy: boolean;
+    model?: Model;
+    status: AgentStatus | "error" | "loading" | "ready";
+    tasks?: readonly TaskInfo[];
+    usage?: TokenUsage;
+    reasoning?: ReasoningEffort;
+};
+
+// @public (undocumented)
 export type ApiEvent<T extends ApiEventType = ApiEventType> = T extends ApiEventType ? {
     readonly type: T;
 } & EventPayload<T> & (T extends AbortableEventType ? AbortEvent : {}) : never;
 
 // @public (undocumented)
 export type ApiEventType = keyof PluginEvents;
+
+// @public (undocumented)
+export type AppStartup = {
+    ready: {
+        ui?: number;
+        plugins?: number;
+        session?: number;
+        agent?: number;
+        replay?: number;
+    };
+    plugins?: {
+        count: number;
+        ms: number;
+    };
+};
+
+// @public (undocumented)
+export type AppState = AgentState & {
+    gitBranch?: string;
+    working: boolean;
+    scroll: {
+        offset: number;
+        total: number;
+        below: number;
+    };
+    startup: AppStartup;
+};
 
 // @public (undocumented)
 export type BubbleProp<P extends Props> = BubbleStyle | ((props: P) => BubbleStyle | undefined);
@@ -124,7 +166,7 @@ export type CustomWidget<T extends CustomWidgetType = CustomWidgetType> = Extrac
 }>;
 
 // @public (undocumented)
-export type CustomWidgets = MessageWidget | SessionNodeWidget<"custom"> | SessionNodeWidget<"state"> | ToolWidget | FooterWidget | UiWidget;
+export type CustomWidgets = MessageWidget | SessionNodeWidget<"custom"> | SessionNodeWidget<"state"> | ToolWidget | FooterWidget | HeaderWidget | UiWidget;
 
 // @public (undocumented)
 export type CustomWidgetType = CustomWidgets["type"];
@@ -140,33 +182,18 @@ export class EventsApi {
 }
 
 // @public (undocumented)
-export type FooterProps = {
-    agentMode?: string;
-    agentName?: string;
-    agentTools?: readonly string[];
-    cwd: string;
-    gitBranch?: string;
-    busy: boolean;
-    loading: boolean;
-    model?: Model;
-    status: AgentStatus | "error" | "loading" | "ready";
-    tasks?: readonly TaskInfo[];
-    usage?: TokenUsage;
-    reasoning?: ReasoningEffort;
-    scroll: {
-        offset: number;
-        total: number;
-        below: number;
-    };
-};
+export type FooterWidget = LayoutWidget<"footer">;
 
 // @public (undocumented)
-export type FooterWidget = {
-    type: "footer";
+export type HeaderWidget = LayoutWidget<"header">;
+
+// @public (undocumented)
+export type LayoutWidget<T extends string = string> = {
+    type: T;
     kind: string;
     priority?: number;
     desc?: string;
-} & WidgetFactory<FooterProps>;
+} & WidgetFactory<AppState>;
 
 // @public (undocumented)
 export type Listener<T extends ApiEventType> = (event: ApiEvent<T>, ctx: PluginApi) => void | Promise<void>;
@@ -373,7 +400,7 @@ export class UiApi {
     confirm(opts: string | ConfirmProps): Promise<boolean | undefined>;
     input(opts: string | InputProps): Promise<string | undefined>;
     get interactive(): boolean;
-    notify(msg: string, opts?: NotifProps): Overlay | void;
+    notify(msg: TextContent, opts?: NotifProps): Overlay | void;
     overlay<T extends WidgetFactory>(w: T, opts?: Partial<OverlayState>): Overlay<[NodeOf<T>]> | undefined;
     pick<T extends Option = Option>(opts: PickOpts<T>): Promise<T | undefined>;
     registerAction<T extends ArgsOpts = ArgsOpts>(action: Action<T>): () => void;
@@ -382,6 +409,8 @@ export class UiApi {
     registerWidget<Data extends object>(widget: SessionNodeWidget<"custom", Data> | SessionNodeWidget<"state", Data>): () => void;
     // (undocumented)
     registerWidget(widget: CustomWidgets): () => void;
+    // (undocumented)
+    get state(): Readonly<AppState>;
     get terminal(): TerminalApi;
     get theme(): Theme;
     set theme(theme: Theme);

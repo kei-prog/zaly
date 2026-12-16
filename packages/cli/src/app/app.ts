@@ -1,17 +1,19 @@
 import type { Agent } from "@zaly/agent"
 import type { ConfigManager } from "@zaly/config"
+import type { AppStartup } from "@zaly/plugin"
 import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
 import type { InputValue } from "@zaly/tui/widgets/input"
 import type { AcpBackend, acpAgentState } from "../acp/backend.ts"
 import type { CliContext } from "../core/ctx.ts"
-import type { AppState } from "../types.ts"
+import type { Span } from "../core/timings.ts"
+import type { AppState as InternalAppState } from "../types.ts"
 import type { attachAcpCommands } from "./acp-commands.ts"
 import type { Composer } from "./composer.ts"
 import type { BlockedStatus, Osc7501BlockedKind } from "./program-status.ts"
 import type { attachStream } from "./stream.ts"
 
 import { Spawn, TextStream } from "@zaly/shared/process"
-import { createRenderer, createStore, effect, memo, signal, toAccessor } from "@zaly/tui"
+import { createRenderer, createStore, effect, memo, signal, toAccessor, untrack } from "@zaly/tui"
 import { Dialog } from "@zaly/tui/services/dialog"
 import { Notifier } from "@zaly/tui/services/notifier"
 import { Picker } from "@zaly/tui/services/picker"
@@ -26,6 +28,8 @@ import { createReasoningVisibility } from "./widgets/reasoning.ts"
 import { ThreadSummaryController } from "./widgets/thread-summary.ts"
 import { createAutoCollapseTools } from "./widgets/tool-group.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
+
+export type { AppState as InternalAppState } from "../types.ts"
 
 type AcpPreloadResult =
   | {
@@ -58,7 +62,7 @@ export class App {
   // Logs added during the loading phase are sticky until the agent is ready,
   // so that the user can see them (will be at the bottom of the stream)
   #stickyLogs: Node[] = []
-  #state: SignalStore<AppState>
+  #state: SignalStore<InternalAppState>
   #copyHistory = new CopyHistory()
   #toolHistory = new ToolHistory()
   #working = signal(0)
@@ -82,22 +86,23 @@ export class App {
       this.#acpCleanup?.()
       this.#acpCleanup = undefined
     })
-    this.#state = createStore<AppState>(
+    this.#state = createStore<InternalAppState>(
       {
         ...(ctx.isAcp && ctx.effectiveAgent ? { agentName: ctx.effectiveAgent } : {}),
         busy: true,
         cwd: ctx.config.paths.cwd,
         footer: structuredClone(ctx.config.$.ui.footer),
-        loading: true,
+        header: structuredClone(ctx.config.$.ui.header),
         scroll: { below: 0, offset: 0, total: 0 },
         ...(ctx.btwPayload ? { btwPanel: { forked: false } } : {}),
+        startup: { ready: {} },
         status: "loading",
+        working: true,
       },
       { equals: { usage: false } }
     )
     this.#reasoningVisibility = createReasoningVisibility(this.ctx.config)
     this.#autoCollapseTools = createAutoCollapseTools(this.ctx.config)
-    this.ctx.config.on("refresh", () => (this.#state.footer = structuredClone(ctx.$.ui.footer)))
   }
 
   notify: Notifier["notify"] = (msg, opts) => this.#notifier.notify(msg, opts)
@@ -131,7 +136,7 @@ export class App {
     return this.#ctx.acp
   }
 
-  get state(): AppState {
+  get state(): InternalAppState {
     return this.#state
   }
 
@@ -183,12 +188,22 @@ export class App {
     this.#autoCollapseTools.set(enabled)
   }
 
+  track(k: Partial<AppStartup> | keyof AppStartup["ready"]): void {
+    const patch = typeof k === "string" ? { ready: { [k]: performance.now() } } : k
+    this.#state.startup = {
+      ...this.#state.startup,
+      ...patch,
+      ready: { ...this.#state.startup.ready, ...patch.ready },
+    }
+  }
+
   /** True if bootstrapping is complete and the app is interactive. */
   get ready(): boolean {
+    if (this.switching || this.#loading) return false
+    if (this.#ctx.acp !== undefined) return true
     return (
-      !this.switching &&
-      !this.#loading &&
-      (this.#ctx.$agent !== undefined || this.#ctx.acp !== undefined)
+      this.#ctx.$agent !== undefined &&
+      untrack(() => !!this.#state.startup.ready.replay && !!this.#state.startup.ready.agent)
     )
   }
 
@@ -254,7 +269,7 @@ export class App {
     }
     const acpPreload = ctx.isAcp ? app.#preloadAcp() : undefined
     try {
-      await app.#initRenderer()
+      await ctx.timings.span("renderer", () => app.#initRenderer())
     } catch (error) {
       cleanupBtwPid?.()
       if (acpPreload) {
@@ -369,8 +384,9 @@ export class App {
       reporter: {
         stacktrace: this.#ctx.flags.debug,
         wrap: (node) => {
-          const n = box({ padding: [1, 0, 0, 0], sticky: this.#loading }, node)
-          if (this.#loading) this.#stickyLogs.push(n)
+          const starting = untrack(() => !this.#state.startup.ready.replay)
+          const n = box({ padding: [1, 0, 0, 0], sticky: starting }, node)
+          if (starting) this.#stickyLogs.push(n)
           return n
         },
       },
@@ -428,9 +444,9 @@ export class App {
     this.#threadSummary = new ThreadSummaryController(this)
 
     effect(() => {
-      this.#state.loading = this.#state.busy || this.#working.get() > 0
+      this.#state.working = this.#state.busy || this.#working.get() > 0
     })
-    effect(() => this.#renderer.terminal.setProgress(this.#state.loading ? "loading" : undefined))
+    effect(() => this.#renderer.terminal.setProgress(this.#state.working ? "loading" : undefined))
 
     this.#renderer.start()
     this.#programStatus = attachProgramStatus({
@@ -458,6 +474,7 @@ export class App {
     }
 
     await this.#renderer.render()
+    this.track("ui")
   }
 
   async initActions(): Promise<void> {
@@ -532,6 +549,8 @@ export class App {
       await this.ctx.timings.span("startup", (t) => t.span("acp", () => this.initAcp(acpPreload)))
       if (this.isExiting()) return
       if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
+      this.track("agent")
+      this.track("replay")
       this.#loading = false
       this.#state.busy = false
       this.#state.status = "ready"
@@ -544,38 +563,63 @@ export class App {
     }
 
     await this.ctx.timings.span("startup", async (t) => {
-      if (!this.ctx.timings.parallel) {
-        const session = await t.span("session", () => this.ctx.session())
-        if (this.isExiting()) return
-        await t.span("plugins", (tt) => this.ctx.plugins.load(tt))
-        if (this.isExiting()) return
-        await t.span("agent", () => this.initAgent())
-        if (this.isExiting()) return
-        await t.span("replay", () =>
-          import("./replay.ts").then(({ replay }) => replay(session, this))
+      let serial = Promise.resolve<void>(undefined)
+
+      const run = <T>(name: keyof AppStartup["ready"], fn: (span: Span) => Promise<T>) => {
+        const start = async () => {
+          if (this.isExiting()) return
+          const result = await t.span(name, fn)
+          this.track(name)
+          return result
+        }
+
+        if (this.ctx.timings.parallel) return start()
+
+        const result = serial.then(start)
+        serial = result.then(
+          () => undefined,
+          () => undefined
         )
-        return
+        return result
       }
 
-      const session = t.span("session", () => this.ctx.session())
-      const plugins = t.span("plugins", (tt) => this.ctx.plugins.load(tt))
+      const session = run("session", () => this.ctx.session())
+      const plugins = run("plugins", (tt) =>
+        this.ctx.plugins
+          .load({ span: tt, state: this.#state })
+          .then((count) => this.track({ plugins: { count, ms: tt.duration } }))
+      )
 
-      const agent = session.then(() => {
-        if (!this.isExiting()) return t.span("agent", () => this.initAgent())
-      })
-      const history = Promise.all([session, plugins]).then(([s]) => {
-        if (!this.isExiting())
-          return t.span("replay", () => import("./replay.ts").then(({ replay }) => replay(s, this)))
-      })
+      // Let both startup tasks finish before propagating either failure.
+      await Promise.allSettled([session, plugins])
+      const [s] = await Promise.all([session, plugins])
 
-      // A failed replay must not let shutdown miss an agent still being created.
-      for (const result of await Promise.allSettled([agent, history])) {
-        if (result.status === "rejected") throw result.reason
-      }
+      const tail = Promise.withResolvers()
+      const history = run("replay", () =>
+        import("./replay.ts").then(({ replay }) =>
+          replay({
+            app: this,
+            header: true,
+            onTail: () => tail.resolve(),
+            session: s,
+          })
+        )
+      )
+
+      const agent = Promise.race([history, tail.promise]).then(() =>
+        run("agent", () => this.initAgent())
+      )
+
+      // Dependent phases can fail while independent startup work is still running.
+      await Promise.allSettled([agent, history])
+      await Promise.all([agent, history])
     })
 
     if (this.isExiting()) return
-    if (this.ctx.flags.debug) console.debug(this.ctx.timings.format())
+    if (this.ctx.flags.debug) {
+      console.info(`\`\`\`\n${this.ctx.timings.format()}\n\`\`\``)
+      console.info(this.#state.startup)
+    }
 
     // Hand control to the status signal
     this.#loading = false
@@ -586,6 +630,10 @@ export class App {
     this.#stickyLogs = []
     await this.#submitInitialPrompt()
     await this.#flushStartupQueue()
+
+    void this.postStartup().catch((error) => {
+      if (!this.isExiting()) this.#handleInitError(error)
+    })
   }
 
   #applyBtwPanelState(): void {
@@ -661,8 +709,6 @@ export class App {
       },
     })
     if (this.isExiting()) return
-    await this.loadResources()
-    if (this.isExiting()) return
     if (this.ctx.flags.mcp !== false && this.ctx.mcp.configuredNames().length > 0) {
       const summaries = await this.ctx.mcp.connectAll()
       for (const s of summaries) {
@@ -701,11 +747,17 @@ export class App {
       this.#toolHistory.clear()
       this.#state.plan = undefined
       this.renderer.stream.reset()
-      await replay(session, this)
+      await replay({ app: this, header: true, session })
     })
 
     if (this.#agentStream) this.#agentStream.attach()
     else this.#agentStream = attachStream(this)
+  }
+
+  async postStartup(): Promise<void> {
+    if (this.isExiting()) return
+    await import("./skills.ts").then(({ attachSkills }) => attachSkills(this))
+    await this.loadResources()
   }
 
   #resetAgentView(): void {
@@ -741,7 +793,7 @@ export class App {
     if (!prev) return
     try {
       await this.ctx.startLocalSession()
-      await this.ctx.plugins.load()
+      await this.ctx.plugins.load({ state: this.#state })
       await this.#prepareLocal()
     } catch (error) {
       await this.#releaseLocal()
@@ -751,6 +803,9 @@ export class App {
     this.#resetAgentView()
     this.#ctx.acp = undefined
     await this.#attachLocal()
+    void this.postStartup().catch((error) => {
+      if (!this.isExiting()) this.#handleInitError(error)
+    })
     await prev.dispose().catch((error) => this.ctx.logger.error(error))
   }
 
@@ -1015,7 +1070,7 @@ export class App {
 
   async reload(): Promise<void> {
     await this.#ctx.config.refresh()
-    await this.#ctx.plugins.load()
+    await this.#ctx.plugins.load({ state: this.#state })
     await this.loadResources()
     this.notify("Plugins & resources **reloaded**.")
   }
@@ -1028,7 +1083,6 @@ export class App {
     if (!installed) void pluginUpdates(this)
     if (this.isExiting()) return
     await Promise.all([
-      import("./skills.ts").then(({ loadSkills }) => loadSkills(this)),
       import("./commands.ts").then(({ loadCommands }) => loadCommands(this)),
       import("./resources.ts").then(({ notifyProjectResources }) => notifyProjectResources(this)),
     ])

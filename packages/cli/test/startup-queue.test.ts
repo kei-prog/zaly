@@ -4,6 +4,7 @@ import type { AppState } from "../src/types.ts"
 
 import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
+import { Emitter } from "@zaly/shared"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx, createRoot, createStore, signal } from "@zaly/tui"
 import { execFile } from "node:child_process"
@@ -50,14 +51,19 @@ function createStubApp(opts: {
     busy: !opts.ready,
     cwd: process.cwd(),
     footer: structuredClone(defaultSettings.ui.footer),
-    loading: !opts.ready,
+    header: structuredClone(defaultSettings.ui.header),
     scroll: { below: 0, offset: 0, total: 0 },
+    startup: { ready: {} },
     status: opts.ready ? "ready" : "loading",
+    working: !opts.ready,
   })
 
   let ready = opts.ready
   let canQueue = opts.canQueueStartupSubmit
   let switching = opts.switching ?? false
+
+  const widgets = new WidgetCollection()
+  const configEvents = new Emitter<{ refresh: { config: typeof defaultSettings } }>()
 
   const app = {
     $: structuredClone(defaultSettings),
@@ -79,9 +85,12 @@ function createStubApp(opts: {
       },
     },
     ctx: {
+      $: structuredClone(defaultSettings),
       $agent: undefined,
+      config: configEvents,
       exit: vi.fn(),
       isAcp: true,
+      widgets,
     },
     enqueueStartupSubmit: (item: InputValue) => {
       queue.set([...queue.get(), item])
@@ -117,6 +126,7 @@ function createStubApp(opts: {
       if (next.switching !== undefined) switching = next.switching
     },
     state,
+    widgets,
   }
 }
 
@@ -217,9 +227,8 @@ test("app.stop cancels startup queue before touching an unloaded agent", () => {
 })
 
 test("appUi renders a compact queued indicator above the composer only while startup submits are queued", async () => {
-  const { app, queue } = createStubApp({ canQueueStartupSubmit: true, ready: false })
+  const { app, queue, widgets } = createStubApp({ canQueueStartupSubmit: true, ready: false })
   const composer = createComposer(app)
-  const widgets = new WidgetCollection()
   const { dispose, root } = createRoot((d) => ({
     dispose: d,
     root: appUi({ app, composer, widgets }),

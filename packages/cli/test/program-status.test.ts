@@ -37,9 +37,11 @@ function makeState(overrides: Partial<AppState> = {}) {
     busy: true,
     cwd: "/tmp/project",
     footer: { left: [], right: [] },
-    loading: true,
+    header: [],
     scroll: { below: 0, offset: 0, total: 0 },
+    startup: { ready: {} },
     status: "loading",
+    working: true,
     ...overrides,
   })
 }
@@ -110,7 +112,7 @@ describe("attachProgramStatus", () => {
     expect(parseOsc7501(writes[0]!)).toEqual({ app: "zaly", state: "idle" })
 
     // Finishing startup without user work stays idle (deduplicated).
-    state.loading = false
+    state.working = false
     state.busy = false
     state.status = "ready"
     expect(writes).toHaveLength(1)
@@ -119,7 +121,7 @@ describe("attachProgramStatus", () => {
     state.sessionTitle = "Omarex Zaly Integration"
     state.status = "streaming"
     state.busy = true
-    state.loading = true
+    state.working = true
     expect(writes).toHaveLength(3)
     expect(writes[1]).toBe("\x1b]2;Omarex Zaly Integration\x1b\\")
     const working = parseOsc7501(writes[2]!)
@@ -143,7 +145,7 @@ describe("attachProgramStatus", () => {
     // Turn finishes -> done with first line of reply.
     state.lastReplyText = "完了しました！\n詳細は以下です。"
     state.busy = false
-    state.loading = false
+    state.working = false
     state.status = "ready"
     expect(writes).toHaveLength(6)
     const done = parseOsc7501(writes[5]!)
@@ -178,7 +180,7 @@ describe("attachProgramStatus", () => {
 
     let currentLabel = "Window 4fd5b7bb"
     const calls: string[][] = []
-    const state = makeState({ busy: false, loading: false, status: "ready" })
+    const state = makeState({ busy: false, status: "ready", working: false })
 
     const handle = attachProgramStatus({
       env: { REX_BLOCK: "block:test" },
@@ -222,7 +224,7 @@ describe("attachProgramStatus", () => {
   test("renames rex-rune default Shell window automatically", async () => {
     let currentLabel = "Shell"
     const renames: string[] = []
-    const state = makeState({ busy: false, loading: false, status: "ready" })
+    const state = makeState({ busy: false, status: "ready", working: false })
 
     const handle = attachProgramStatus({
       env: { REX_BLOCK: "block:rune" },
@@ -249,7 +251,7 @@ describe("attachProgramStatus", () => {
   })
 
   test("does not emit anything when ZALY_OSC7501=off", () => {
-    const state = makeState({ busy: false, loading: false, status: "ready" })
+    const state = makeState({ busy: false, status: "ready", working: false })
     const writes: string[] = []
     const handle = attachProgramStatus({
       env: { ZALY_OSC7501: "off" },
@@ -259,7 +261,7 @@ describe("attachProgramStatus", () => {
     })
     state.status = "streaming"
     state.busy = true
-    state.loading = true
+    state.working = true
     handle.dispose()
     expect(writes).toHaveLength(0)
   })

@@ -22,9 +22,11 @@ function makeState(overrides: Partial<AppState> = {}) {
     busy: false,
     cwd: "/tmp/project",
     footer: { left: [], right: [] },
-    loading: false,
+    header: [],
     scroll: { below: 0, offset: 0, total: 0 },
+    startup: { ready: {} },
     status: "ready",
+    working: false,
     ...overrides,
   })
 }

@@ -6,6 +6,7 @@ import type { AppState } from "../src/types.ts"
 
 import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
+import { Emitter } from "@zaly/shared"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx, createStore } from "@zaly/tui"
 import { parseArgs } from "citty"
@@ -366,16 +367,19 @@ rl.on("line", (line) => {
       busy: false,
       cwd: dir,
       footer: structuredClone(defaultSettings.ui.footer),
-      loading: false,
+      header: structuredClone(defaultSettings.ui.header),
       scroll: { below: 0, offset: 0, total: 0 },
+      startup: { ready: {} },
       status: "ready",
+      working: false,
     },
     { equals: { usage: false } }
   )
   acpAgentState(backend, state)
 
   const widgets = new WidgetCollection()
-  const line = footer(state, widgets)
+  const config = new Emitter<{ refresh: { config: typeof defaultSettings } }>()
+  const line = footer({ ctx: { $: defaultSettings, config, widgets }, state } as unknown as App)
   line.mount(mockMountCtx("ui"))
   cleanups.push(() => {
     line.unmount()
@@ -874,9 +878,11 @@ rl.on("line", (line) => {
       busy: false,
       cwd: dir,
       footer: structuredClone(defaultSettings.ui.footer),
-      loading: false,
+      header: structuredClone(defaultSettings.ui.header),
       scroll: { below: 0, offset: 0, total: 0 },
+      startup: { ready: {} },
       status: "ready",
+      working: false,
     },
     { equals: { usage: false } }
   )
@@ -886,7 +892,8 @@ rl.on("line", (line) => {
   backend.on("stream-event", (e) => streamEvents.push(e))
 
   const widgets = new WidgetCollection()
-  const line = footer(state, widgets)
+  const config = new Emitter<{ refresh: { config: typeof defaultSettings } }>()
+  const line = footer({ ctx: { $: defaultSettings, config, widgets }, state } as unknown as App)
   line.mount(mockMountCtx("ui"))
   cleanups.push(() => {
     line.unmount()

@@ -84,19 +84,29 @@ export type MessageWidget<T extends Role = Role> = {
   bubble?: BubbleProp<MessageProps<T>>
 } & WidgetFactory<MessageProps<T>>
 
-export type FooterProps = {
+export type AppStartup = {
+  /** ms since process start, set when each milestone is reached */
+  ready: {
+    ui?: number // UI rendered and ready for input
+    plugins?: number // all plugins loaded
+    session?: number // session loaded
+    agent?: number // agent loaded
+    replay?: number // replayed session messages and nodes
+  }
+  plugins?: { count: number; ms: number } // time spent loading plugins (a duration)
+}
+
+export type AgentState = {
   /** Active external ACP mode (e.g. default, accept-edits, auto, plan). */
   agentMode?: string
   /** Active external ACP agent label (undefined when running local zaly agent). */
   agentName?: string
   /** Zaly tools currently bridged to the active ACP agent (empty/undefined in pure standard mode). */
   agentTools?: readonly string[]
+  /** The current working directory of the agent. */
   cwd: string
-  gitBranch?: string
   /** Whether the agent is currently processing a request. */
   busy: boolean
-  /** True if the agent is busy, or the app is doing something like OAuth login. */
-  loading: boolean
   /** The currently active model. */
   model?: Model
   /** The current status of the agent and app */
@@ -107,15 +117,28 @@ export type FooterProps = {
   usage?: TokenUsage
   /** The current reasoning effort. */
   reasoning?: ReasoningEffort
+}
+
+export type AppState = AgentState & {
+  /** The current git branch, if any. */
+  gitBranch?: string
+  /** True if the agent is busy, or the app is doing something like OAuth login. */
+  working: boolean
   /** The current scroll position of the render stream */
   scroll: { offset: number; total: number; below: number }
+  /** Startup milestones and timestamps for each milestone. */
+  startup: AppStartup
 }
-export type FooterWidget = {
-  type: "footer"
+
+export type LayoutWidget<T extends string = string> = {
+  type: T
   kind: string
   priority?: number
   desc?: string
-} & WidgetFactory<FooterProps>
+} & WidgetFactory<AppState>
+
+export type FooterWidget = LayoutWidget<"footer">
+export type HeaderWidget = LayoutWidget<"header">
 
 export type UiSlot = "ui:above" | "ui:below" | "footer:above" | "footer:below"
 export type UiWidget = {
@@ -131,6 +154,7 @@ export type CustomWidgets =
   | SessionNodeWidget<"state">
   | ToolWidget
   | FooterWidget
+  | HeaderWidget
   | UiWidget
 
 export type CustomWidgetType = CustomWidgets["type"]

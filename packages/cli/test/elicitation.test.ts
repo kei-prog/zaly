@@ -1,4 +1,5 @@
-import type { KeyEvent, Node, RenderCtx } from "@zaly/tui"
+import type { Node, RenderCtx } from "@zaly/tui"
+import type { KeyEvent } from "@zaly/tui/keys"
 import type { InputRouter } from "../../tui/src/input/router.ts"
 import type { AcpCreateElicitationParams, AcpCreateElicitationResult } from "../src/acp/types.ts"
 import type { App } from "../src/app/app.ts"

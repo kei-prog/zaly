@@ -6,6 +6,7 @@ import type { AppState } from "../src/types.ts"
 
 import { defaultSettings } from "@zaly/config"
 import { WidgetCollection } from "@zaly/plugin/widgets"
+import { Emitter } from "@zaly/shared"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx, createRenderer, createStore, signal } from "@zaly/tui"
 import { Picker } from "@zaly/tui/services/picker"
@@ -362,9 +363,11 @@ async function createTestAppHarness(opts?: {
     busy: false,
     cwd: "/tmp/repo",
     footer: structuredClone(defaultSettings.ui.footer),
-    loading: false,
+    header: structuredClone(defaultSettings.ui.header),
     scroll: { below: 0, offset: 0, total: 0 },
+    startup: { ready: {} },
     status: "ready",
+    working: false,
   })
 
   const composerInput = input({ placeholder: "main" })
@@ -815,12 +818,15 @@ describe("BtwBranch and BtwController overlay UX", () => {
       busy: false,
       cwd: "/tmp/repo",
       footer: structuredClone(defaultSettings.ui.footer),
-      loading: false,
+      header: structuredClone(defaultSettings.ui.header),
       scroll: { below: 0, offset: 0, total: 0 },
+      startup: { ready: {} },
       status: "ready",
+      working: false,
     })
     const widgets = new WidgetCollection()
-    const node = footer(state, widgets)
+    const config = new Emitter<{ refresh: { config: typeof defaultSettings } }>()
+    const node = footer({ ctx: { $: defaultSettings, config, widgets }, state } as unknown as App)
     node.mount(mockMountCtx("ui"))
     cleanups.push(() => {
       node.unmount()

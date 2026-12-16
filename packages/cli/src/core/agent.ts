@@ -1,6 +1,6 @@
 import type { Agent, AgentOptions } from "@zaly/agent"
 import type { CliContext } from "../core/ctx.ts"
-import type { AgentState } from "./types.ts"
+import type { AgentState } from "../types.ts"
 
 const BTW_MUTATING_TOOLS = new Set(["edit", "patch", "write"])
 
@@ -12,7 +12,7 @@ const BTW_MUTATING_TOOLS = new Set(["edit", "patch", "write"])
  * because the session has to be loaded async first.
  */
 export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{ agent: Agent }> {
-  const { createAgent } = await import("@zaly/agent")
+  const { createAgent, Skills } = await import("@zaly/agent")
   const session = await ctx.session(opts?.session)
   const settings = ctx.config.$
   const ss = session.settings
@@ -116,6 +116,13 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
   })
 
   ctx.config.on("refresh", () => agent.ctx.invalidate("permissions"), optsForAgent)
+
+  const updateSkills = async () => {
+    const paths = ctx.$.skills.enabled ? await ctx.config.resources.skills() : []
+    agent.ctx.skills = await Skills.load({ paths })
+  }
+  ctx.config.on("refresh", updateSkills, optsForAgent)
+  await updateSkills()
 
   await ctx.loadModel()
 

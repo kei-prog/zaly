@@ -224,7 +224,7 @@ export function attachProgramStatus(opts: ProgramStatusOptions): { dispose: () =
 
     const blocked = opts.getBlocked()
     const status = opts.state.status
-    const loading = opts.state.loading
+    const working = opts.state.working
     const sessionTitle = opts.state.sessionTitle
     const btwPanel = opts.state.btwPanel
     const lastReplyText = opts.state.lastReplyText
@@ -254,7 +254,7 @@ export function attachProgramStatus(opts: ProgramStatusOptions): { dispose: () =
       return
     }
 
-    if (loading) {
+    if (working) {
       hadWork = true
       emit({
         app: appName,

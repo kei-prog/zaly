@@ -1,7 +1,6 @@
 import type { Readable } from "node:stream"
 import type { CliContext } from "../core/ctx.ts"
 
-import { Skills } from "@zaly/agent"
 import { justText } from "@zaly/ai"
 import { hasColors } from "@zaly/shared/env"
 import { loadAgent } from "../core/agent.ts"
@@ -59,9 +58,7 @@ export async function run(ctx: CliContext): Promise<void> {
     await ctx.mcp.connectAll()
   }
 
-  const paths = ctx.$.skills.enabled ? await ctx.config.resources.skills() : []
-  const skills = await Skills.load({ paths })
-  const { agent } = await loadAgent(ctx, { heartbeatMs: undefined, session: {}, skills })
+  const { agent } = await loadAgent(ctx, { heartbeatMs: undefined, session: {} })
 
   if (!agent.model) throw new Error("No model loaded. Pass --model <provider/model>.")
 

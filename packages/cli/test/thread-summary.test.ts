@@ -151,9 +151,11 @@ describe("parseAcpPlanEntries & acpAgentState plan sync", () => {
       busy: false,
       cwd: "/tmp/repo",
       footer: structuredClone(defaultSettings.ui.footer),
-      loading: false,
+      header: structuredClone(defaultSettings.ui.header),
       scroll: { below: 0, offset: 0, total: 0 },
+      startup: { ready: {} },
       status: "ready",
+      working: false,
     })
 
     const detach = acpAgentState(backend, state)
@@ -555,9 +557,11 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
       busy: false,
       cwd: "/tmp/zaly-fork",
       footer: structuredClone(defaultSettings.ui.footer),
-      loading: false,
+      header: structuredClone(defaultSettings.ui.header),
       scroll: { below: 0, offset: 0, total: 0 },
+      startup: { ready: {} },
       status: "ready",
+      working: false,
     })
     const blocked = signal<App["blocked"]>(undefined)
     const yanked: { label?: string; text: string }[] = []

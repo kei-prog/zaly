@@ -8,7 +8,7 @@ import type {
   ToolResult,
 } from "@zaly/ai"
 import type { Logger } from "@zaly/shared/logger"
-import type { AgentState, PlanEntry, PlanEntryStatus } from "../core/types.ts"
+import type { AgentState, PlanEntry, PlanEntryStatus } from "../types.ts"
 import type { AcpBrokerConnectOptions } from "./broker.ts"
 import type { AcpElicitationHandler, AcpPermissionHandler } from "./client.ts"
 import type { TrackedToolCall } from "./mapper.ts"

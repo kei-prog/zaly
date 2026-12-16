@@ -6,10 +6,18 @@ import type { NotifProps } from "@zaly/tui/services/notifier"
 import type { PickOpts } from "@zaly/tui/services/picker"
 import type { Overlay, OverlayState } from "@zaly/tui/widgets/overlay"
 import type { Option } from "@zaly/tui/widgets/select"
+import type { TextContent } from "@zaly/tui/widgets/text"
 import type { NodeOf, WidgetFactory } from "@zaly/tui/widgets/widget"
 import type { Plugin } from "../host/plugin.ts"
-import type { CustomWidgets, SessionNodeWidget, StreamWidget, ToolWidget } from "../types.ts"
+import type {
+  AppState,
+  CustomWidgets,
+  SessionNodeWidget,
+  StreamWidget,
+  ToolWidget,
+} from "../types.ts"
 
+import { readonly } from "@zaly/shared"
 import { TerminalApi } from "./terminal.ts"
 import { ThemesApi } from "./themes.ts"
 
@@ -57,6 +65,25 @@ export class UiApi {
   set theme(theme: Theme) {
     this.#plugin.assertActive()
     this.#plugin.host.themes.active = theme
+  }
+
+  get state(): Readonly<AppState> {
+    this.#plugin.assertLoaded()
+    let state = this.#plugin.host.state
+    if (!state) {
+      // Non-interactive, so fall back to a non-reactive partial state
+      const status = this.#plugin.host.agent?.status ?? "loading"
+      const busy = status !== "idle" && status !== "paused"
+      state = {
+        busy,
+        cwd: this.#plugin.api.agent.cwd,
+        scroll: { below: 0, offset: 0, total: 0 },
+        startup: { ready: {} },
+        status,
+        working: busy,
+      }
+    }
+    return readonly(state)
   }
 
   /** Open a picker and return the selected option, or `undefined` if dismissed. */
@@ -109,7 +136,7 @@ export class UiApi {
    * Send a notification titled `Plugin <name>` unless a title is supplied.
    * Returns an overlay when displayed in the UI, or nothing when logged instead.
    */
-  notify(msg: string, opts?: NotifProps): Overlay | void {
+  notify(msg: TextContent, opts?: NotifProps): Overlay | void {
     return this.#host.notify(msg, { title: `Plugin ${this.#plugin.name}`, ...opts })
   }
 

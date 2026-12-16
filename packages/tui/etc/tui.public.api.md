@@ -64,7 +64,7 @@ export type ActionFilter = {
     hidden?: boolean;
     source?: string;
     filter?: (info: Action) => boolean;
-};
+} | ((info: Action) => boolean);
 
 // @public (undocumented)
 export type ActionFn<T extends ArgsOpts = ArgsOpts, N = void> = (ctx: ActionCtx<T, N>) => MaybePromise<unknown>;
@@ -97,8 +97,9 @@ export class Actions extends Emitter<ActionEvents> {
     }): () => void;
     setTargetResolver(fn: () => Node | undefined): void;
     // (undocumented)
-    whichKey(node: Node, opts?: {
+    whichKey(opts?: {
         filter?: ActionFilter;
+        node?: Node;
     }): (Action & {
         keys: string[];
     })[];
@@ -158,9 +159,6 @@ export type BaseEvents = {
 
 // @public
 export type BrightAnsiColorName = `bright${Capitalize<AnsiColorName>}`;
-
-// @public
-export function canonical(patternOrEvent: string | KeyEvent): KeyPattern;
 
 // @public (undocumented)
 export function codeToAnsi(code: string, lang: string, opts?: ShikiOpts): Promise<string>;
@@ -334,9 +332,6 @@ export interface InspectOpts {
     undefined?: boolean;
 }
 
-// @public (undocumented)
-export function isKeyPattern(s: string): s is KeyPattern;
-
 // @public
 export function isMarkdown(s: string): boolean;
 
@@ -347,41 +342,11 @@ export type KeyBinding = Omit<ActionDef, "fn" | "keys"> & {
     keys: string | readonly string[];
 };
 
-// @public
-export interface KeyEvent {
-    // (undocumented)
-    alt: boolean;
-    // (undocumented)
-    ctrl: boolean;
-    // (undocumented)
-    meta: boolean;
-    name: string;
-    // (undocumented)
-    shift: boolean;
-    text?: string;
-}
-
 // @public (undocumented)
 export type KeyHandler = (ev: KeyEvent) => boolean | void;
 
 // @public
 export type KeymapEntry = string | KeyHandler;
-
-// @public
-export function keyMatches(ev: KeyEvent, pattern: string | readonly string[]): boolean;
-
-// @public
-export type KeyModifier = "ctrl" | "alt" | "shift" | "meta";
-
-// @public
-export type KeyPattern = string & {
-    readonly [KeyPatternBrand]: true;
-};
-
-// @public (undocumented)
-export class KeyPatternError extends Error {
-    constructor(pattern: string, reason: string);
-}
 
 // @public (undocumented)
 export type KeyPatterns = KeyPattern | readonly KeyPattern[];
@@ -836,9 +801,6 @@ export type SignalStore<T extends object> = T & {
 export type SignalStoreOpts<T extends object> = {
     equals?: Partial<{ [K in keyof T]: SignalEquals<T[K]>; }>;
 };
-
-// @public
-export type SpecialKeyName = (typeof specialKeys)[number];
 
 // @public (undocumented)
 export type State<T extends object = object> = T & BaseState;

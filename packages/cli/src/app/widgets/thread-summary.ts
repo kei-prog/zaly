@@ -390,7 +390,7 @@ export class ThreadSummaryController {
     const cwd = state.cwd
     const lastError = state.lastError
     const lastReplyText = state.lastReplyText
-    const loading = state.loading
+    const loading = state.working
     const plan = state.plan
     const sessionTitle = state.sessionTitle
     const status = state.status

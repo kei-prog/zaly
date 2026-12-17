@@ -591,6 +591,80 @@ rl.on("line", (line) => {
   }
 })
 
+test("AcpBackend marks quotaStuck when an agy turn ends normally on its quota warning line", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-agy-warning-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const fakeServer = join(dir, "agy-warning-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+const chunk = (text) => send({
+  jsonrpc: "2.0",
+  method: "session/update",
+  params: { sessionId: "sess-agy-warn-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
+})
+let prompts = 0
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-agy-warn-1" } })
+  } else if (msg.method === "session/prompt") {
+    prompts += 1
+    if (prompts === 1) {
+      chunk("Checking the repository first.")
+      chunk("⚠ Individual quota reached. Please upgrade your subscription ")
+      chunk("to increase your limits. Resets in 1h29m52s.")
+    } else {
+      chunk("The line ⚠ Individual quota reached. means the account hit its limit.\\nAll good now.")
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } })
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  for (const agentId of ["agy", "claude"] as const) {
+    const statePath = join(dir, `${agentId}.json`)
+    const backend = new AcpBackend({
+      agent: { command: [process.execPath, fakeServer], id: agentId, label: agentId },
+      broker: false,
+      cwd: dir,
+      env: { ...process.env, REX_BLOCK: "block:test-agy-warning" },
+      stateFile: statePath,
+      triggerQuotaResume: false,
+    })
+    cleanups.push(() => backend.dispose())
+
+    await backend.start()
+    backend.send({ content: "do the work", role: "user" })
+    await backend.waitIdle()
+
+    const expectStuck = agentId === "agy"
+    expect(backend.quotaStuck).toBe(expectStuck)
+    const stuck = JSON.parse(readFileSync(statePath, "utf8"))
+    expect(stuck.status).toBe("idle")
+    expect(stuck.quotaStuck).toBe(expectStuck)
+    if (expectStuck) {
+      expect(stuck.quotaError).toBe(
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h29m52s."
+      )
+    }
+
+    backend.send({ content: "what did that warning mean?", role: "user" })
+    await backend.waitIdle()
+    expect(backend.quotaStuck).toBe(false)
+    expect(JSON.parse(readFileSync(statePath, "utf8")).quotaStuck).toBe(false)
+  }
+})
+
 test("AcpBackend marks quotaStuck on claude structured rate_limit RPC error and preserves error.data", async () => {
   const dir = mkdtempSync(join(tmpdir(), "zaly-acp-claude-quota-"))
   cleanups.push(() => rmSync(dir, { force: true, recursive: true }))

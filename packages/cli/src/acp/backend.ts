@@ -43,6 +43,7 @@ import {
 import { AcpMcpServer, buildAgySystemPromptAppend, resolveAcpBridgeTools } from "./mcp-server.ts"
 import {
   AcpStateFile,
+  agyQuotaWarning,
   defaultAcpStatePath,
   defaultRexRestoreDir,
   isQuotaRpcError,
@@ -1484,6 +1485,13 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
   }
 
+  /** `agy` ends a quota-limited turn normally with its warning line as the last reply text. */
+  #markAgyQuotaWarning(): void {
+    if (this.agent.id !== "agy") return
+    const warning = agyQuotaWarning(this.#lastReplyText)
+    if (warning) this.#markQuotaStuck(warning)
+  }
+
   #applySessionState(state?: AcpSessionState): void {
     if (!state) return
     if (state.configOptions) this.#configOptions = state.configOptions
@@ -1615,6 +1623,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         this.#usage.addPromptUsage(res.usage)
         const kind: AgentStopKind = res.stopReason === "cancelled" ? "aborted" : "natural"
         this.#lastStop = { kind, reason: res.stopReason }
+        if (kind === "natural") this.#markAgyQuotaWarning()
         this.#inFlight.delete(id)
 
         if (this.#inFlight.size === 0) {
@@ -1684,6 +1693,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         void this.emit("state", {})
         lastKind = res.stopReason === "cancelled" ? "aborted" : "natural"
         this.#lastStop = { kind: lastKind, reason: res.stopReason }
+        if (lastKind === "natural") this.#markAgyQuotaWarning()
       } catch (error) {
         const err = toError(error)
         this.#discardQueue()

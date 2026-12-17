@@ -58,6 +58,20 @@ export function isQuotaRpcError(error: unknown): boolean {
   return isQuotaErrorText(message)
 }
 
+const AGY_QUOTA_WARNING_RE = /⚠\s*(?:Individual quota reached|[^\n]*usage limit reached)[^\n]*$/i
+
+/**
+ * `agy acp` reports an account quota stop as a normal reply that ends with its
+ * own warning line (`⚠ Individual quota reached. … Resets in 1h29m.`) and a
+ * regular `end_turn`, never as a JSON-RPC error. Returns that final warning
+ * line, or `undefined` when the reply does not end with it, so a reply that
+ * merely talks about quota errors is not treated as a quota stop.
+ */
+export function agyQuotaWarning(replyText?: string): string | undefined {
+  if (typeof replyText !== "string") return undefined
+  return AGY_QUOTA_WARNING_RE.exec(replyText.trimEnd())?.[0].trim()
+}
+
 export function supportsQuotaResumeAgent(agentId: string): boolean {
   return QUOTA_RESUME_AGENTS.has(agentId)
 }

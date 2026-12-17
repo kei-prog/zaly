@@ -5,14 +5,15 @@ The renderer owns three independent surfaces, each with its own paint strategy. 
 ## Stream
 
 ```ts
-renderer.stream.append(markdown("**hello**"))
+renderer.stream.append(() => markdown("**hello**"))
 ```
 
-The scroll region. Grows downward — new content rides into the viewport via `\n` at `scrollBottom`, and older content slides into the terminal's own scrollback. Real scrollback: the user can scroll up, search, and copy-paste it as text.
+`stream.append(create, opts?)` adds one entry and returns nothing. The factory can return one node or an array of nodes; `[]` adds no rows. Use a signal to update a widget you’ve appended.
 
-- **Append-only from the outside.** The API is `stream.append(node)`; you don't place content anywhere, you emit it.
-- **Live tail.** The last `maxLive` nodes (default `3`) remain reactive — mutating `state.content` on a live node re-renders in place. Older nodes freeze: their bytes remain on screen but their cache is never regenerated.
-- **Best for:** agent responses, chat transcripts, log output, anything that's durable history.
+- `scrollback` defaults to `true`. In normal-screen mode, eligible rows eventually enter native terminal scrollback and cannot be changed there. Fullscreen never writes to native scrollback.
+- All factories run on demand. The stream paints the viewport first, then prepares remaining native history in batches between frames. Keep any state that receives live updates outside the factory.
+- `scrollback: false` creates a virtual-only entry. Its factory runs when the viewport needs it, in either terminal mode. Jumping from the bottom to the top doesn’t load the entries in between. Scroll totals are estimates until all entries have been measured.
+- `revive: true` lets the stream recreate a finalized widget when it comes back into view. This updates only the virtual view; it never reorders the entry or writes it to native scrollback again.
 
 ## UI
 

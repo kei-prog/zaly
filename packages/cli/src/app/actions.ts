@@ -11,7 +11,6 @@ import { defineAction } from "@zaly/tui"
 import { getCopyHistory } from "./copy-history.ts"
 import { bubble } from "./widgets/bubble.ts"
 import { shouldShowReasoning } from "./widgets/reasoning.ts"
-import { shouldAutoCollapseTools } from "./widgets/tool-group.ts"
 
 export type AppAction = keyof ReturnType<typeof appActions>
 
@@ -769,50 +768,11 @@ export function appActions({ app }: { app: App }) {
         )
       },
     }),
-    "app.tool-collapse": defineAction({
-      args: {
-        mode: {
-          desc: "toggle, on, or off",
-          positional: true,
-          type: "string",
-        },
-        save: {
-          desc: "Also save as default in user config.json",
-          short: "s",
-          type: "boolean",
-        },
-      },
-      cmd: "tool-collapse",
-      desc: "Auto-collapse each turn's tool calls into one summary line once the reply arrives.",
-      fn: async ({ args }) => {
-        const currentlyOn = shouldAutoCollapseTools(app)
-        const rawMode = args?.mode?.trim().toLowerCase()
-        let enable: boolean
-        if (!rawMode || rawMode === "toggle") {
-          enable = !currentlyOn
-        } else if (rawMode === "on" || rawMode === "enable") {
-          enable = true
-        } else if (rawMode === "off" || rawMode === "disable") {
-          enable = false
-        } else {
-          app.notify(
-            `Unknown tool-collapse option \`${rawMode}\`. Use \`toggle\`, \`on\`, or \`off\`.`,
-            { level: "warn" }
-          )
-          return
-        }
-        app.setAutoCollapseTools(enable)
-        const saveDefault = args?.save === true
-        if (saveDefault) {
-          await app.ctx.config.update({ ui: { autoCollapseTools: enable } }, "user")
-        }
-        const suffix = saveDefault ? " (saved as default)" : " (this session)"
-        app.notify(
-          enable ? `Auto-collapse tools **ON**${suffix}.` : `Auto-collapse tools **OFF**${suffix}.`,
-          { level: "info" }
-        )
-      },
-    }),
+    "app.widget-mode": {
+      desc: "Toggle between compact and preview widget display modes.",
+      fn: () => (app.state.mode = app.state.mode === "preview" ? "compact" : "preview"),
+      keys: ["ctrl-o"],
+    },
     "composer.edit": {
       cmd: "edit",
       desc: "Edit the draft in an external editor.",
@@ -1172,65 +1132,5 @@ export function appActions({ app }: { app: App }) {
         await sessionTree(app, { filter: app.$.ui.sessionTree })
       },
     },
-    "tool.inspect": defineAction({
-      args: {
-        id: {
-          desc: "Tool hint number (e.g. 3 or #3); omit for on-screen hints",
-          positional: true,
-          type: "string",
-        },
-      },
-      cmd: "tool",
-      desc: "Show on-screen hint labels over visible tools (or inspect #N directly) to view full output.",
-      fn: async ({ args }) => {
-        const [{ formatToolEntryDesc, formatToolEntryLabel, parseToolHint }, { openToolViewer }] =
-          await Promise.all([import("./tool-history.ts"), import("./widgets/tool-viewer.ts")])
-        const history = app.toolHistory
-        if (history.size === 0) {
-          app.notify("No tool calls recorded in this session yet.", { level: "info" })
-          return
-        }
-
-        const rawId = args?.id?.trim()
-        if (rawId) {
-          const hint = parseToolHint(rawId)
-          if (hint === undefined) {
-            app.notify(`Invalid tool hint \`${rawId}\`. Use a number like \`/tool 3\`.`, {
-              level: "warn",
-            })
-            return
-          }
-          const entry = history.get(hint)
-          if (!entry) {
-            app.notify(`Tool \`#${hint}\` was not found in this session.`, { level: "warn" })
-            return
-          }
-          openToolViewer(app, entry)
-          return
-        }
-
-        const openPicker = async () => {
-          const entries = history.list()
-          const picked = await app.pick({
-            items: entries.map((entry) => ({
-              desc: formatToolEntryDesc(entry),
-              entry,
-              name: formatToolEntryLabel(entry),
-              text: `${entry.hint} ${entry.view.name} ${formatToolEntryLabel(entry)} ${entry.view.desc}`,
-            })),
-            title: `Inspect tool output (${entries.length})`,
-          })
-          if (picked) openToolViewer(app, picked.entry)
-        }
-
-        const { openToolHints } = await import("./widgets/tool-hints.ts")
-        if (openToolHints(app, { onFallbackList: openPicker })) {
-          return
-        }
-
-        await openPicker()
-      },
-      keys: ["ctrl-o"],
-    }),
   } as const satisfies Record<string, ActionDef>
 }

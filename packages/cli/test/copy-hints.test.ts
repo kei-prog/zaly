@@ -222,6 +222,7 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
       notify,
       pick,
       renderer,
+      state: { mode: "preview" },
       toolHistory,
       yank: yankSpy,
     } as unknown as App

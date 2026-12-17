@@ -142,6 +142,7 @@ export type AppState = AgentState & {
         below: number;
     };
     startup: AppStartup;
+    mode: WidgetMode;
 };
 
 // @public (undocumented)
@@ -201,6 +202,7 @@ export type Listener<T extends ApiEventType> = (event: ApiEvent<T>, ctx: PluginA
 // @public (undocumented)
 export type MessageProps<T extends Role = Role> = {
     readonly message: Message<T>;
+    readonly mode: WidgetMode;
 };
 
 // @public (undocumented)
@@ -301,6 +303,7 @@ export type SessionNodeProps<T extends "state" | "custom", Data extends object =
     readonly node: Omit<SessionNode<T>, "data"> & {
         readonly data: Readonly<Partial<Data>>;
     };
+    readonly mode: WidgetMode;
 };
 
 // @public (undocumented)
@@ -366,6 +369,7 @@ export type ToolProps<T extends Tool = Tool> = {
     readonly pending: boolean;
     readonly result?: ToolResultSnapshot<T>;
     readonly params: Readonly<Partial<ParamsOf<T>>>;
+    readonly mode: WidgetMode;
 };
 
 // @public (undocumented)
@@ -391,6 +395,8 @@ export type ToolWidget<T extends Tool = Tool> = {
     desc?: string;
     call?: WidgetFactory<ToolProps<T>>;
     result?: WidgetFactory<ToolProps<T>>;
+    bubble?: BubbleProp<ToolProps<T>>;
+    showDescription?: boolean;
 };
 
 // @public
@@ -434,6 +440,9 @@ export type WidgetKindProps<T extends CustomWidgetType> = T extends CustomWidget
 } : {
     kind: string;
 } & P : never : never;
+
+// @public (undocumented)
+export type WidgetMode = "preview" | "compact" | "full";
 
 // (No @packageDocumentation comment for this package)
 

@@ -4,10 +4,10 @@ import type { ToolProps } from "@zaly/plugin"
 import type { ShikiLanguage } from "@zaly/tui"
 import type { WrapMode } from "@zaly/tui/text"
 import type { LogState } from "@zaly/tui/widgets/log"
-import type { ToolRenderer, ToolRenderOpts } from "./registry.ts"
+import type { ToolRenderer } from "./registry.ts"
 
 import { stringifyContent } from "@zaly/ai"
-import { prettyPath } from "@zaly/shared"
+import { formatSize, prettyPath } from "@zaly/shared"
 import { memo } from "@zaly/tui"
 import { box } from "@zaly/tui/widgets/box"
 import { code } from "@zaly/tui/widgets/code"
@@ -20,12 +20,28 @@ import { toolPreview } from "../params.ts"
 const PREVIEW_LINE_LIMIT = 10
 
 /// Show the pretty printed file path in the call preview.
-export function fileCall(props: Readonly<ToolProps<FileTool>>) {
+export function fileCall(props: Readonly<ToolProps<FileTool>>): ReturnType<typeof toolPreview>
+export function fileCall(
+  props: Readonly<ToolProps<FileTool>>,
+  opts: { bytes?: boolean }
+): ReturnType<typeof toolPreview> | ReturnType<typeof box>
+export function fileCall(props: Readonly<ToolProps<FileTool>>, opts: { bytes?: boolean } = {}) {
   const path = memo(() => {
     const p = props.result?.meta?.path
     return { path: p ? prettyPath(p) : (props.params.path ?? "") }
   })
-  return toolPreview(props.name, path)
+  const ret = toolPreview(props.name, path)
+  return opts.bytes ? box({ flexDirection: "row", gap: 1 }, ret, toolStreamingBytes(props)) : ret
+}
+
+export function toolStreamingBytes(props: Readonly<ToolProps>) {
+  const bytes = memo(
+    () => `↓ ${formatSize(Buffer.byteLength(JSON.stringify(props.params), "utf8"))}`
+  )
+  return show({
+    children: () => text(bytes, { flexShrink: 0, style: "quiet" }),
+    when: memo(() => props.pending),
+  })
 }
 
 export function genericRenderer<T extends Tool = Tool>(
@@ -43,9 +59,8 @@ export function genericRenderer<T extends Tool = Tool>(
         ctx.name,
         memo(() => ctx.params)
       ),
-    result: (ctx: ToolProps<T>, renderOpts?: ToolRenderOpts) => {
-      const full = renderOpts?.full === true
-      const limit = full ? undefined : (opts.limit ?? PREVIEW_LINE_LIMIT)
+    result: (ctx: ToolProps<T>) => {
+      const limit = opts.limit ?? PREVIEW_LINE_LIMIT
       const wrap = opts.wrap ?? "word"
 
       const header = memo(() => opts.header?.(ctx))
@@ -68,7 +83,7 @@ export function genericRenderer<T extends Tool = Tool>(
       return fragment(
         show({ children: () => log(header()!), when: header }),
         box(
-          { flexDirection: "column", padding: [0, 1], style: "code", width: full ? "fill" : "fit" },
+          { flexDirection: "column", padding: [0, 1], style: "code", width: "fit" },
           show(
             { guard: content },
             {
@@ -87,7 +102,7 @@ export function genericRenderer<T extends Tool = Tool>(
                     }),
                   when: memo(() => lang() === "markdown"),
                 }),
-              fallback: () => text(content, { dim: !full }),
+              fallback: () => text(content, { dim: true }),
               when: lang,
             }
           )

@@ -88,10 +88,6 @@
         "copyOnSelect": {
           "type": "boolean"
         },
-        "autoCollapseTools": {
-          "type": "boolean",
-          "description": "Collapse each turn's tool calls into a single summary line once the reply arrives."
-        },
         "collapsedTools": {
           "type": "array",
           "items": {

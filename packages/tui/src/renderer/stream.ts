@@ -1,14 +1,15 @@
-import type { MountCtx } from "../core/ctx.ts"
-import type { Node } from "../core/node.ts"
+import type { MountCtx, RenderCtx } from "../core/ctx.ts"
 import type { SuspenseBoundary } from "../core/reactive.ts"
 import type { DirectKittySupport, EntryPlacement } from "../image/kitty.ts"
 import type { RenderFrame } from "./frame.ts"
 import type { Renderer } from "./renderer.ts"
+import type { HistoryCursor } from "./stream-history.ts"
 import type { Point } from "./surface.ts"
 import type { Terminal } from "./terminal.ts"
 
 import { stripAnsi } from "@zaly/shared/ansi"
 import { throttle } from "@zaly/shared/throttle"
+import { Node } from "../core/node.ts"
 import {
   createNode,
   createSuspenseBoundary,
@@ -25,6 +26,8 @@ import {
   parsePlacementRows,
 } from "../image/kitty.ts"
 import { formatText } from "../layout/text.ts"
+import { fragment } from "../widgets/show.ts"
+import { entryAt, historyBottom, measureViewport } from "./stream-history.ts"
 import { Surface } from "./surface.ts"
 
 export type StreamEvents = {
@@ -40,7 +43,6 @@ type StreamSnapshot = {
   top: number
   virtual: boolean
   visible: string[]
-  visibleStartRow: number
 }
 
 type StreamRenderPlan = {
@@ -48,44 +50,48 @@ type StreamRenderPlan = {
   frame: RenderFrame
   next: StreamSnapshot
   old: StreamSnapshot
+  rebased: number
 }
 
-type RenderState = {
-  /** Rows from this state that have already entered terminal scrollback.
-   *  Scrollback is immutable, so later renders may only replace rows after
-   *  this committed prefix. */
-  commit: number
-  id: number
-  committedRows: string[]
-  visibleRows: string[]
-  live?: LiveState
-  markCommitted: boolean
-  rows?: string[]
-  spanEnd?: number
-  spanRecord?: StreamSpan
-  spanStart?: number
-  width?: number
-  graphics?: ReturnType<typeof parsePlacementRows>
+type StreamFactory = () => Node | readonly Node[]
+
+export type StreamAppendOptions = {
+  scrollback?: boolean
+  revive?: boolean
 }
 
-type ScreenPlacement = EntryPlacement & { row: number; screenId: string }
-
-type LiveState = {
-  dirty: boolean
-  node: Node
-  /** Per-state Suspense boundary. Installed at `append` time inside
-   *  the appended subtree's Owner scope, so descendant `createAsync`
-   *  calls find it via `useContext(SuspenseContext)`. Passed to
-   *  `createRender` on each render pass — its drain loop awaits
-   *  `whenIdle()` so rows promoted to scrollback reflect resolved
-   *  async values. */
-  boundary: SuspenseBoundary
-  freeze: () => void
+interface StreamEntry {
+  create?: StreamFactory
+  scrollback: boolean
+  revive: boolean
+  state?: RenderState
+  index: number
+  indexedBlocks?: readonly number[]
+  measuredHeight?: number
+}
+type HistoryAnchor = {
+  entry?: StreamEntry
+  offset: number
+  block?: { index: number; offset: number }
+}
+type DeferredScroll = {
+  delta: number
+  immediate?: boolean
+  edge?: "top" | "bottom"
+  target?: { entry: StreamEntry; offset: number }
+  done: PromiseWithResolvers<void>
 }
 
-type StreamMark = {
+type EntryMark = {
   mark: string
-  row: number
+  offset: number
+}
+
+type EntrySpan = {
+  endOffset: number
+  id?: string
+  mark?: string
+  startOffset: number
 }
 
 export type StreamSpan = {
@@ -108,6 +114,40 @@ export type StreamVisibleWindow = {
   startRow: number
   /** 1-based screen row where `startRow` is painted. */
   top: number
+}
+
+type RenderState = {
+  /** Rows from this state that have already entered terminal scrollback.
+   *  Scrollback is immutable, so later renders may only replace rows after
+   *  this committed prefix. */
+  commit: number
+  id: number
+  committedRows: string[]
+  visibleRows: string[]
+  live?: LiveState
+  marks?: EntryMark[]
+  rows?: string[]
+  spans?: EntrySpan[]
+  width?: number
+  empty?: boolean
+  grouped?: boolean
+  blocks?: number[]
+  graphics?: ReturnType<typeof parsePlacementRows>
+}
+
+type ScreenPlacement = EntryPlacement & { row: number; screenId: string }
+
+type LiveState = {
+  dirty: boolean
+  node: Node
+  /** Per-state Suspense boundary. Installed at `append` time inside
+   *  the appended subtree's Owner scope, so descendant `createAsync`
+   *  calls find it via `useContext(SuspenseContext)`. Passed to
+   *  `createRender` on each render pass — its drain loop awaits
+   *  `whenIdle()` so rows promoted to scrollback reflect resolved
+   *  async values. */
+  boundary: SuspenseBoundary
+  freeze: () => void
 }
 
 export type StreamOptions = {
@@ -156,10 +196,26 @@ function findFrozenPrefixEnd(rendered: string[], frozen: string[]): number {
 }
 
 const SCROLL_DURATION = 120
+const FAST_SCROLL_DURATION = 60
+const SCROLLBACK_BATCH = 8
 
 export class Stream extends Surface<StreamEvents> {
   readonly type = "stream"
-  #state: RenderState[] = []
+  #ordered: StreamEntry[] = []
+  #live = new Set<StreamEntry>()
+  #rowEnds: number[] = []
+  #moved = new Map<number, StreamEntry>()
+  #indexDirty = 0
+  #estimatedHeight = 1
+  #measured = 0
+  #measuredRows = 0
+  #gaps = 0
+  #commitIndex = 0
+  #nativeCursor?: { entry: StreamEntry; rows: number }
+  #catchUpIndex?: number
+  #catchUpTimer?: ReturnType<typeof setImmediate>
+  #catchUpReady = false
+  #deferredScroll?: DeferredScroll
   #snapshot: StreamSnapshot = {
     bottom: 0,
     historyLength: 0,
@@ -167,19 +223,17 @@ export class Stream extends Surface<StreamEvents> {
     top: 1,
     virtual: false,
     visible: [],
-    visibleStartRow: 0,
   }
   #opts: StreamOptions
-  #rowEnds: number[] = []
-  #retained = 0
-  #committedMarks: StreamMark[] = []
-  #marks: StreamMark[] = []
-  #committedSpans: StreamSpan[] = []
-  #spans: StreamSpan[] = []
   /** 0 = follow live bottom; otherwise 1-based top row inside history. */
   #scrollTop = 0
   #scrollTarget?: number
+  #scrollTargetEntry?: { entry: StreamEntry; offset: number }
   #scrollAnim?: { cancel: () => void }
+  #scrollSequence = 0
+  #markSearch: Promise<void> = Promise.resolve()
+  #pageScrollDirection = 0
+  #pageScrollTimes: number[] = []
 
   constructor(renderer: Renderer, opts: Partial<StreamOptions> = {}) {
     super(renderer)
@@ -198,26 +252,30 @@ export class Stream extends Surface<StreamEvents> {
     return this.$r.terminal
   }
 
-  /**
-   * Append `node` as the new live tail. The previous tail is frozen —
-   * it stops receiving re-renders even if its state mutates.
-   *
-   * Function form: `append(() => node)` runs the function inside a
-   * fresh Owner scope (so `signal` / `effect` / `onCleanup` /
-   * `provideContext` inside `fn` attach to that scope) and appends the
-   * returned Node. The Owner disposes when the Node unmounts.
-   */
-  append<N extends Node>(node: () => N): N {
-    // Each appended subtree gets its own Suspense boundary so
-    // `createRender` (called per state during render) can drain
-    // pending `createAsync` work before its rows commit to scrollback.
-    // The boundary is provided inside the new Owner scope so
-    // descendants find it via `useContext(SuspenseContext)`.
+  /** Append one entry. The factory runs when the viewport or native scrollback needs it.
+   * Revivable entries can recreate their widgets when revisited; native scrollback is immutable. */
+  append(
+    create: () => Node | readonly Node[],
+    { scrollback = true, revive = false }: StreamAppendOptions = {}
+  ): void {
+    const entry: StreamEntry = { create, index: this.#ordered.length, revive, scrollback }
+    if (scrollback && !this.terminal.altScreen) this.#catchUpIndex ??= entry.index
+    this.#ordered.push(entry)
+    this.invalidate()
+  }
+
+  #createState(create: StreamFactory): RenderState & { live: LiveState } {
+    let grouped = false
+    let empty = false
     const boundary = createSuspenseBoundary()
-    const resolved = withOwner(this.$r.rootOwner, () =>
+    const resolved: Node = withOwner(this.$r.rootOwner, () =>
       createNode(() => {
         provideContext(SuspenseContext, boundary)
-        return node()
+        const nodes = create()
+        if (nodes instanceof Node) return nodes
+        grouped = true
+        empty = nodes.length === 0
+        return fragment(...nodes)
       })
     )
 
@@ -226,7 +284,7 @@ export class Stream extends Surface<StreamEvents> {
       this.invalidate()
     }
 
-    const live: LiveState = {
+    const live = {
       boundary,
       dirty: true,
       freeze: () => {
@@ -235,21 +293,13 @@ export class Stream extends Surface<StreamEvents> {
       },
       node: resolved,
     }
-    this.#state.push({
-      commit: 0,
-      committedRows: [],
-      id: resolved.id,
-      live,
-      markCommitted: false,
-      visibleRows: [],
-    })
-    const ctx = this.mountCtx
-    if (this.running && ctx) resolved.mount(ctx)
-
     resolved.on("invalidate", invalidate)
+    return { commit: 0, committedRows: [], empty, grouped, id: resolved.id, live, visibleRows: [] }
+  }
 
-    this.invalidate()
-    return resolved
+  #mountLive(live: LiveState): void {
+    const ctx = this.mountCtx
+    if (this.running && ctx) live.node.mount(ctx)
   }
 
   /** How many rows the live region may occupy. */
@@ -281,44 +331,43 @@ export class Stream extends Surface<StreamEvents> {
   }
 
   getRow(row: number): string | undefined {
-    return this.#sliceRows(row - 1, 1)[0]
+    if (!Number.isInteger(row) || row < 1) return
+    const result = this.#entries(row - 1, row).next().value
+    if (!result?.state) return
+    return this.#stateRow(result.state, row - 1 - result.base, false)
   }
 
-  #sliceRows(start: number, count: number, managed = false): string[] {
-    if (!Number.isInteger(start) || start < 0 || count <= 0) return []
-    const lo = this.#entryAt(start)
+  #stateRow(state: RenderState, offset: number, managed: boolean): string {
+    if (managed && state.graphics) return state.graphics.rows[offset]
+    if (offset < state.committedRows.length) return state.committedRows[offset]
+    return state.visibleRows[offset - state.committedRows.length]
+  }
+
+  #sliceRows(start: number, count: number, managed: boolean): string[] {
     const rows: string[] = []
-    for (let i = lo; i < this.#rowEnds.length && rows.length < count; i++) {
-      const state = this.#state[i]
-      const base = this.#rowEnds[i - 1] ?? 0
-      for (let row = Math.max(start, base); row < this.#rowEnds[i] && rows.length < count; row++) {
-        const offset = row - base
-        if (managed && state.graphics) rows.push(state.graphics.rows[offset])
-        else if (offset < state.committedRows.length) rows.push(state.committedRows[offset])
-        else rows.push(state.visibleRows[offset - state.committedRows.length])
+    const last = start + count
+    for (const { base, end, state } of this.#entries(start, last)) {
+      for (let row = Math.max(start, base); row < Math.min(end, last); row++) {
+        rows.push(state ? this.#stateRow(state, row - base, managed) : "")
       }
     }
     return rows
   }
 
-  #entryAt(start: number): number {
-    let lo = 0
-    let hi = this.#rowEnds.length
-    while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2)
-      if (this.#rowEnds[mid] <= start) lo = mid + 1
-      else hi = mid
+  *#entries(start: number, last: number) {
+    const ends = this.#rowEnds
+    for (let i = entryAt(ends, start); i < ends.length; i++) {
+      const base = ends[i - 1] ?? 0
+      if (base >= last) return
+      if (ends[i] > base) yield { base, end: ends[i], state: this.#ordered[i].state }
     }
-    return lo
   }
 
   #projectPlacements(start: number, length: number, top: number): Map<string, ScreenPlacement> {
     const placements = new Map<string, ScreenPlacement>()
     const end = start + length
-    for (let i = this.#entryAt(start); i < this.#rowEnds.length; i++) {
-      const base = this.#rowEnds[i - 1] ?? 0
-      if (base >= end) break
-      const state = this.#state[i]
+    for (const { base, state } of this.#entries(start, end)) {
+      if (!state) continue
       for (const p of state.graphics?.placements ?? []) {
         const anchor = base + p.offset
         const first = Math.max(anchor, start)
@@ -360,45 +409,137 @@ export class Stream extends Surface<StreamEvents> {
     setImmediate(() => {
       void this.emit("scroll", {
         below:
-          this.#scrollTop === 0 ? 0 : this.#historyLength - this.#scrollTop - this.liveHeight + 1,
+          this.#scrollTop === 0
+            ? 0
+            : Math.max(0, this.#historyLength - this.#scrollTop - this.liveHeight + 1),
         offset: this.#scrollTop === 0 ? this.#historyLength : this.#scrollTop,
         total: this.#historyLength,
       })
     })
   }
 
-  /** Return 1-based history rows for all nodes tagged with `mark`, oldest first. */
+  /** Return 1-based history rows for all materialized nodes tagged with `mark`, oldest first. */
   getMarks(mark: string): number[] {
     const out: number[] = []
-    for (const entry of this.#marks) {
-      if (entry.mark === mark) out.push(entry.row)
+    const len = Math.min(this.#ordered.length, this.#rowEnds.length)
+    for (let i = 0; i < len; i++) {
+      const marks = this.#ordered[i].state?.marks
+      if (!marks) continue
+      const base = this.#rowEnds[i - 1] ?? 0
+      for (const entry of marks) {
+        if (entry.mark === mark) out.push(base + entry.offset + 1)
+      }
     }
     return out
   }
 
-  /** Return 1-based history row spans for all nodes with an `id` or `mark`, oldest first. */
+  /** Return 1-based history row spans for all materialized nodes with an `id` or `mark`, oldest first. */
   getSpans(mark?: string): StreamSpan[] {
     const out: StreamSpan[] = []
-    for (const span of this.#spans) {
-      if (mark !== undefined && span.mark !== mark) continue
-      out.push({ ...span })
+    const len = Math.min(this.#ordered.length, this.#rowEnds.length)
+    for (let i = 0; i < len; i++) {
+      const spans = this.#ordered[i].state?.spans
+      if (!spans) continue
+      const base = this.#rowEnds[i - 1] ?? 0
+      for (const span of spans) {
+        if (mark !== undefined && span.mark !== mark) continue
+        out.push({
+          endRow: base + span.endOffset + 1,
+          id: span.id,
+          mark: span.mark,
+          startRow: base + span.startOffset + 1,
+        })
+      }
     }
     return out
   }
 
   /** Return the currently visible 1-based history row window and screen bounds, if non-empty. */
   getVisibleWindow(): StreamVisibleWindow | undefined {
-    const { bottom, top, visible, visibleStartRow } = this.#snapshot
-    if (visible.length === 0 || visibleStartRow <= 0) return undefined
+    const { bottom, scrollTop, top, visible } = this.#snapshot
+    if (visible.length === 0 || scrollTop <= 0) return undefined
     return {
       bottom,
-      endRow: visibleStartRow + visible.length - 1,
-      startRow: visibleStartRow,
+      endRow: scrollTop + visible.length - 1,
+      startRow: scrollTop,
       top,
     }
   }
 
-  #animateTo(target: number, current: number): Promise<void> {
+  scroll(lines = 0.5): Promise<void> {
+    this.#scrollTarget = undefined
+    this.#scrollTargetEntry = undefined
+    const sequence = ++this.#scrollSequence
+    const amount = Math.trunc(Math.abs(lines) < 1 ? lines * this.liveHeight : lines)
+    if (this.#ordered.length && Math.abs(lines) < 1 && Math.abs(amount) > 1) {
+      const direction = Math.sign(amount)
+      const now = performance.now()
+      if (direction !== this.#pageScrollDirection) this.#pageScrollTimes = []
+      this.#pageScrollDirection = direction
+      this.#pageScrollTimes.push(now)
+      this.#pageScrollTimes = this.#pageScrollTimes.filter((time) => now - time < 1000).slice(-3)
+      const duration = this.#pageScrollTimes.length === 3 ? FAST_SCROLL_DURATION : SCROLL_DURATION
+      return this.#scrollRows(amount, sequence, duration)
+    }
+    return this.#scroll(amount)
+  }
+
+  async #scrollRows(amount: number, sequence: number, duration: number): Promise<void> {
+    const direction = Math.sign(amount)
+    const count = Math.abs(amount)
+    const start = performance.now()
+    const interval = duration / (count - 1)
+    for (let i = 0; i < count && sequence === this.#scrollSequence; i++) {
+      // Pace the whole gesture; time spent rendering counts toward the next step.
+      const delay = start + i * interval - performance.now()
+      if (delay > 0) {
+        // oxlint-disable-next-line no-await-in-loop
+        await new Promise<void>((resolve) => setTimeout(resolve, delay))
+        if (sequence !== this.#scrollSequence) return
+      }
+      // oxlint-disable-next-line no-await-in-loop
+      await this.#scroll(direction, true)
+      // oxlint-disable-next-line no-await-in-loop
+      await this.$r.waitForPaint()
+    }
+  }
+
+  #scroll(amount: number, immediate = false): Promise<void> {
+    if (amount === 0) return Promise.resolve()
+
+    const maxTop = Math.max(1, this.#historyLength - this.liveHeight + 1)
+    const current = this.#scrollTop === 0 ? maxTop : this.#scrollTop
+    const target = Math.max(1, Math.min(maxTop, current + amount))
+    if (this.#ordered.length > 0) {
+      if (this.#deferredScroll || this.#indexDirty < this.#ordered.length)
+        return this.#scrollDeferred(amount, undefined, immediate)
+      // Only animate through measured rows. Crossing a gap first resolves
+      // the movement in actual rows, not in the gap's estimated height.
+      if (!this.#canAnimate(current, target))
+        return this.#scrollDeferred(amount, undefined, immediate)
+    }
+    if (!immediate) return this.#animateScroll(current, target)
+    this.#scrollAnim?.cancel()
+    if (target !== current) {
+      this.#scrollTop = target >= maxTop ? 0 : target
+      this.emitScroll()
+      this.invalidate()
+    }
+    return Promise.resolve()
+  }
+
+  #canAnimate(from: number, to: number): boolean {
+    const start = Math.min(from, to) - 1
+    const end = Math.max(from, to) - 1 + this.liveHeight
+    for (const { state } of this.#entries(start, end)) {
+      if (!state) return false
+    }
+    return true
+  }
+
+  #animateScroll(current: number, target: number): Promise<void> {
+    if (target === current) return Promise.resolve()
+
     this.#scrollAnim?.cancel()
     this.#scrollTarget = target
 
@@ -412,9 +553,10 @@ export class Stream extends Surface<StreamEvents> {
     const tick = () => {
       const lastTop = Math.max(1, this.#historyLength - this.liveHeight + 1)
       const top = this.#scrollTop === 0 ? lastTop : this.#scrollTop
-      const remaining = Math.abs(target - top)
+      const destination = this.#ordered.length ? Math.min(target, lastTop) : target
+      const remaining = Math.abs(destination - top)
       if (remaining === 0) {
-        this.#scrollTop = target >= lastTop ? 0 : target
+        this.#scrollTop = destination >= lastTop ? 0 : destination
         this.#scrollTarget = undefined
         this.emitScroll()
         ret.resolve()
@@ -423,7 +565,7 @@ export class Stream extends Surface<StreamEvents> {
       }
 
       const step = Math.min(stepAmount, remaining)
-      const next = top + dir * step
+      const next = top + (this.#ordered.length ? Math.sign(destination - top) : dir) * step
       this.#scrollTop = next >= lastTop ? 0 : next
       this.emitScroll()
       this.invalidate()
@@ -444,21 +586,43 @@ export class Stream extends Surface<StreamEvents> {
     return ret.promise
   }
 
-  scroll(lines = 0.5): Promise<void> {
-    const amount = Math.trunc(Math.abs(lines) < 1 ? lines * this.liveHeight : lines)
-    if (amount === 0) return Promise.resolve()
+  #scrollDeferred(delta: number, edge?: DeferredScroll["edge"], immediate = false): Promise<void> {
+    this.#scrollAnim?.cancel()
+    if (edge || this.#deferredScroll?.target) this.#cancelDeferredScroll()
+    const request = this.#deferredScroll ?? { delta: 0, done: Promise.withResolvers<void>(), edge }
+    this.#deferredScroll = request
+    request.delta += delta
+    request.immediate = immediate
+    this.invalidate()
+    return request.done.promise
+  }
 
-    const total = this.#historyLength
-    const maxTop = Math.max(1, total - this.liveHeight + 1)
-    const current = this.#scrollTop === 0 ? maxTop : this.#scrollTop
-    const target = Math.max(1, Math.min(maxTop, current + amount))
-    if (target === current) return Promise.resolve()
+  #scrollDeferredTarget(entry: StreamEntry, offset: number): Promise<void> {
+    this.#scrollAnim?.cancel()
+    this.#cancelDeferredScroll()
+    const request: DeferredScroll = {
+      delta: 0,
+      done: Promise.withResolvers<void>(),
+      immediate: true,
+      target: { entry, offset },
+    }
+    this.#deferredScroll = request
+    this.invalidate()
+    setImmediate(() => {
+      if (this.#deferredScroll === request) this.invalidate()
+    })
+    return request.done.promise
+  }
 
-    return this.#animateTo(target, current)
+  #cancelDeferredScroll(): void {
+    this.#deferredScroll?.done.resolve()
+    this.#deferredScroll = undefined
   }
 
   /** Scroll so that 1-based history `row` is aligned at the top of the viewport. */
   scrollTo(row: number): Promise<void> {
+    this.#scrollSequence++
+    this.#scrollTargetEntry = undefined
     const total = this.#historyLength
     const maxTop = Math.max(1, total - this.liveHeight + 1)
     const current = this.#scrollTop === 0 ? maxTop : this.#scrollTop
@@ -468,49 +632,151 @@ export class Stream extends Surface<StreamEvents> {
       this.#scrollTarget = undefined
       return Promise.resolve()
     }
-    return this.#animateTo(target, current)
+    if (this.#ordered.length > 0) {
+      if (
+        this.#deferredScroll ||
+        this.#indexDirty < this.#ordered.length ||
+        !this.#canAnimate(current, target)
+      ) {
+        this.#scrollTarget = target
+        return this.#scrollDeferred(target - current, undefined, false)
+      }
+    }
+    return this.#animateScroll(current, target)
   }
 
   /**
    * Jump to the previous or next node tagged with `mark`, aligning its start
-   * row to the top of the viewport. When jumping `"next"` past the last
-   * jumpable mark while scrolled up, returns to the live bottom.
+   * row to the top of the viewport. Lazily materializes unloaded entries as
+   * needed. When jumping `"next"` past the last jumpable mark while scrolled
+   * up, returns to the live bottom.
    */
   async scrollMark(mark: string, direction: "prev" | "next"): Promise<boolean> {
-    const total = this.#historyLength
-    const maxTop = Math.max(1, total - this.liveHeight + 1)
-    const base = this.#scrollTarget ?? (this.#scrollTop === 0 ? maxTop : this.#scrollTop)
-    const rows = this.getMarks(mark)
+    const prev = this.#markSearch
+    const gate = Promise.withResolvers<void>()
+    this.#markSearch = gate.promise
+    await prev
 
-    if (direction === "prev") {
-      let target: number | undefined
-      for (let i = rows.length - 1; i >= 0; i--) {
-        if (rows[i] < base) {
-          target = rows[i]
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      gate.resolve()
+    }
+
+    try {
+      const ordered = this.#ordered
+      if (ordered.length === 0) return false
+      const mountCtx = this.mountCtx
+      const current = () => ordered === this.#ordered && mountCtx === this.mountCtx
+
+      const activeTarget =
+        this.#scrollTargetEntry &&
+        ordered[this.#scrollTargetEntry.entry.index] === this.#scrollTargetEntry.entry
+          ? this.#scrollTargetEntry
+          : undefined
+
+      if (direction === "next" && this.#scrollTop === 0 && !this.#deferredScroll && !activeTarget) {
+        return false
+      }
+
+      let baseEntryIdx: number
+      let baseOffset: number
+      if (activeTarget) {
+        baseEntryIdx = activeTarget.entry.index
+        baseOffset = activeTarget.offset
+      } else {
+        const total = this.#rowEnds.at(-1) ?? this.#historyLength
+        const maxTop = Math.max(1, total - this.liveHeight + 1)
+        const baseRow = this.#scrollTarget ?? (this.#scrollTop === 0 ? maxTop : this.#scrollTop)
+        const anchor = this.#historyAnchor(Math.max(0, baseRow - 1))
+        baseEntryIdx = anchor.entry ? anchor.entry.index : ordered.length - 1
+        baseOffset = anchor.entry ? anchor.offset : Number.POSITIVE_INFINITY
+      }
+
+      if (direction === "prev") {
+        let found: { entry: StreamEntry; offset: number } | undefined
+        for (let i = Math.min(baseEntryIdx, ordered.length - 1); i >= 0 && !found; i--) {
+          const entry = ordered[i]
+          if (!entry.state && entry.create) {
+            // oxlint-disable-next-line no-await-in-loop
+            await this.#loadEntry(entry, this.$r.ctx, current)
+            if (!current()) return false
+          }
+          const marks = entry.state?.marks
+          if (!marks) continue
+          for (let j = marks.length - 1; j >= 0; j--) {
+            const m = marks[j]
+            if (m.mark !== mark) continue
+            if (i === baseEntryIdx && m.offset >= baseOffset) continue
+            found = { entry, offset: m.offset }
+            break
+          }
+        }
+        if (!found) return false
+
+        this.#scrollSequence++
+        this.#scrollTarget = undefined
+        this.#scrollTargetEntry = found
+        const scrollPromise = this.#scrollDeferredTarget(found.entry, found.offset)
+        release()
+        await scrollPromise
+        if (this.#scrollTargetEntry === found) this.#scrollTargetEntry = undefined
+        return true
+      }
+
+      let found: { entry: StreamEntry; offset: number } | undefined
+      for (let i = Math.max(0, baseEntryIdx); i < ordered.length && !found; i++) {
+        const entry = ordered[i]
+        if (!entry.state && entry.create) {
+          // oxlint-disable-next-line no-await-in-loop
+          await this.#loadEntry(entry, this.$r.ctx, current)
+          if (!current()) return false
+        }
+        const marks = entry.state?.marks
+        if (!marks) continue
+        for (const m of marks) {
+          if (m.mark !== mark) continue
+          if (i === baseEntryIdx && m.offset <= baseOffset) continue
+          found = { entry, offset: m.offset }
           break
         }
       }
-      if (target === undefined) return false
-      await this.scrollTo(target)
-      return true
-    }
 
-    const next = rows.find((row) => row > base && row <= maxTop)
-    if (next !== undefined) {
-      await this.scrollTo(next)
-      return true
+      if (found) {
+        this.#scrollSequence++
+        this.#scrollTarget = undefined
+        this.#scrollTargetEntry = found
+        const scrollPromise = this.#scrollDeferredTarget(found.entry, found.offset)
+        release()
+        await scrollPromise
+        if (this.#scrollTargetEntry === found) this.#scrollTargetEntry = undefined
+        return true
+      }
+
+      if (this.#scrollTop !== 0 || this.#deferredScroll || activeTarget) {
+        this.#scrollTarget = undefined
+        this.#scrollTargetEntry = undefined
+        const scrollPromise = this.scrollBottom()
+        release()
+        await scrollPromise
+        return true
+      }
+      return false
+    } finally {
+      release()
     }
-    if (
-      this.#scrollTop !== 0 ||
-      (this.#scrollTarget !== undefined && this.#scrollTarget < maxTop)
-    ) {
-      await this.scrollBottom()
-      return true
-    }
-    return false
   }
 
   async scrollBottom(): Promise<void> {
+    this.#scrollSequence++
+    this.#scrollTarget = undefined
+    this.#scrollTargetEntry = undefined
+    if (this.#ordered.length > 0) {
+      if (this.#scrollTop !== 0 || this.#deferredScroll) await this.#scrollDeferred(0, "bottom")
+      return
+    }
+    this.#cancelDeferredScroll()
     if (this.#scrollTop === 0) return
     await this.scroll(Math.max(1, this.#historyLength - this.liveHeight + 1))
     if (this.#scrollTop === 0) return // Already at target
@@ -521,6 +787,10 @@ export class Stream extends Surface<StreamEvents> {
   }
 
   scrollTop(): Promise<void> {
+    this.#scrollSequence++
+    this.#scrollTarget = undefined
+    this.#scrollTargetEntry = undefined
+    if (this.#ordered.length > 0) return this.#scrollDeferred(0, "top")
     return this.scroll(-this.#historyLength + 1)
   }
 
@@ -532,206 +802,564 @@ export class Stream extends Surface<StreamEvents> {
     return this.scroll(lines)
   }
 
-  async #render(): Promise<{
-    commitLimit: number
-    rows: string[]
-    ends: number[]
-    liveMarks: { mark: string; rowOffset: number; state: RenderState }[]
-    liveSpans: {
-      contentOffsets: number[]
-      id?: string
-      mark?: string
-      state: RenderState
-    }[]
-  }> {
-    const ctx = this.$r.ctx
-
-    // Render tracked nodes. Node.render() owns cache invalidation, so clean
-    // nodes return cached rows immediately. Once a node has committed
-    // rows, keep its layout width: offsets into that layout cannot be
-    // applied to a fresh wrap at a different width.
-    await Promise.all(
-      this.#state.slice(this.#retained).map(async (s) => {
-        const live = s.live
-        if (!live) return
-        const prev = s.rows ?? []
-        const width = s.commit === 0 ? ctx.width : (s.width ?? ctx.width)
-        const frozen = prev.slice(0, s.commit)
-        live.dirty = false
-        const rendered = await live.node.render(width === ctx.width ? ctx : { ...ctx, width })
-        const mutableStart = s.commit === 0 ? 0 : findFrozenPrefixEnd(rendered, frozen)
-        s.width = width
-        s.rows = [...frozen, ...rendered.slice(mutableStart)]
-      })
-    )
-
-    // Let promise callbacks scheduled by createAsync during render run before
-    // deciding what can enter scrollback. If a resource resolved immediately,
-    // its setValue() invalidates the node here, keeping this state live for
-    // one more frame instead of committing initial/fallback rows.
-    await Promise.resolve()
-
-    // Push sticky nodes to the end so they paint last and end up at the bottom
-    const states: RenderState[] = []
-    const sticky: RenderState[] = []
-    for (const s of this.#state.slice(this.#retained)) {
-      if (s.live?.node.state.sticky) sticky.push(s)
-      else states.push(s)
-    }
-    this.#state.splice(this.#retained, states.length + sticky.length, ...states, ...sticky)
-
-    const rows: string[] = []
-    const ends: number[] = []
-    const liveMarks: { mark: string; rowOffset: number; state: RenderState }[] = []
-    const liveSpans: {
-      contentOffsets: number[]
-      id?: string
-      mark?: string
-      state: RenderState
-    }[] = []
-    let commitLimit: number | undefined
-    let total = this.#rowEnds[this.#retained - 1] ?? 0
-    const support = getKitty()?.support
-    const directGraphics = support && !support.inline
-    this.#rowEnds.length = this.#retained
-    for (const s of this.#state.slice(this.#retained)) {
-      const live = s.live
+  async #renderState(s: RenderState, ctx: RenderCtx): Promise<void> {
+    const live = s.live
+    if (!live) return
+    // Once rows have committed, keep their original layout width so row
+    // offsets still apply to the uncommitted part of the node.
+    const prev = s.rows ?? []
+    const width = s.commit === 0 ? ctx.width : (s.width ?? ctx.width)
+    const frozen = prev.slice(0, s.commit)
+    live.dirty = false
+    const rendered = await live.node.render(width === ctx.width ? ctx : { ...ctx, width })
+    if (s.grouped) {
+      let end = 0
+      const blocks = live.node.children.map((child) => (end += child.renderHeight ?? 0))
       if (
-        commitLimit === undefined &&
-        live &&
-        (live.boundary.active() || live.dirty || live.node.state.sticky)
-      )
-        commitLimit = rows.length
-      const start = rows.length
-      const narrow = (s.width ?? ctx.width) > ctx.width
-      const mark = live?.node.state.mark
-      const id = live?.node.state.spanId
-      const trackSpan = id !== undefined || mark !== undefined
-      const contentOffsets: number[] = []
-      const stateRows = s.rows ?? []
-      let markSourceIndex = -1
-      if (mark && !s.markCommitted && stateRows.length > 0) {
-        const firstNonBlank = stateRows.findIndex((r) => r.trim().length > 0)
-        markSourceIndex = firstNonBlank === -1 ? 0 : firstNonBlank
+        end === rendered.length &&
+        (blocks.length !== s.blocks?.length || blocks.some((value, i) => value !== s.blocks?.[i]))
+      ) {
+        s.blocks = blocks
       }
-      const uncommitted = stateRows.slice(s.commit)
-      for (let j = 0; j < uncommitted.length; j++) {
-        if (s.commit + j === markSourceIndex) {
-          liveMarks.push({ mark: mark!, rowOffset: rows.length, state: s })
-        }
-        const row = uncommitted[j]
-        if (narrow) {
-          const wrapped = formatText(row.trimEnd(), { width: ctx.width, wrap: "char" })
-          for (const w of wrapped) {
-            const idx = rows.length
-            rows.push(w)
-            if (trackSpan && stripAnsi(w).trim().length > 0) contentOffsets.push(idx)
-          }
-        } else {
-          const idx = rows.length
-          rows.push(row)
-          if (trackSpan && stripAnsi(row).trim().length > 0) contentOffsets.push(idx)
-        }
-        ends.push(rows.length)
-      }
-      if (trackSpan && (contentOffsets.length > 0 || s.spanStart !== undefined)) {
-        liveSpans.push({ contentOffsets, id, mark, state: s })
-      }
-      s.visibleRows = rows.slice(start)
-      if (directGraphics) {
-        const source = [...s.committedRows, ...s.visibleRows]
-        if (
-          !s.graphics ||
-          source.length !== s.graphics.source.length ||
-          source.some((row, i) => row !== s.graphics?.source[i])
-        )
-          s.graphics = parsePlacementRows(source)
-      }
-      total += s.committedRows.length + s.visibleRows.length
-      this.#rowEnds.push(total)
     }
-    return { commitLimit: commitLimit ?? rows.length, ends, liveMarks, liveSpans, rows }
+    const mutableStart = s.commit === 0 ? 0 : findFrozenPrefixEnd(rendered, frozen)
+    s.width = width
+    s.rows = [...frozen, ...rendered.slice(mutableStart)]
+  }
+
+  #sticky(state?: RenderState): boolean {
+    const node = state?.live?.node
+    return (
+      !!node &&
+      (state.grouped ? node.children.some((child) => child.state.sticky) : !!node.state.sticky)
+    )
+  }
+
+  #sortSticky(): void {
+    // The partially committed entry is pinned along with the finalized prefix.
+    const start = this.#commitIndex + (this.#ordered[this.#commitIndex]?.state?.commit ? 1 : 0)
+    const sticky = [...this.#live].filter(
+      (entry) => entry.scrollback && entry.index >= start && this.#sticky(entry.state)
+    )
+    if (!sticky.length) return
+    const tail = this.#ordered.slice(start)
+    const held = new Set(sticky)
+    const ordered = [
+      ...tail.filter((entry) => !held.has(entry)),
+      ...tail.filter((entry) => held.has(entry)),
+    ]
+    for (let i = 0; i < tail.length; i++) {
+      if (tail[i] === ordered[i]) continue
+      if (start + i < this.#rowEnds.length) this.#moved.set(start + i, tail[i])
+      this.#ordered[start + i] = ordered[i]
+      ordered[i].index = start + i
+      this.#indexDirty = Math.min(this.#indexDirty, start + i)
+    }
+  }
+
+  #projectGraphics(state: RenderState): void {
+    const support = getKitty()?.support
+    if (!support || support.inline) return
+    const source = [...state.committedRows, ...state.visibleRows]
+    if (
+      !state.graphics ||
+      source.length !== state.graphics.source.length ||
+      source.some((row, i) => row !== state.graphics?.source[i])
+    )
+      state.graphics = parsePlacementRows(source)
+  }
+
+  #historyAnchor(row: number): HistoryAnchor {
+    const ends = this.#rowEnds
+    const index = entryAt(ends, row)
+    const entry = index < ends.length ? (this.#moved.get(index) ?? this.#ordered[index]) : undefined
+    const offset = row - (ends[index - 1] ?? 0)
+    const blocks = entry?.indexedBlocks
+    const block = blocks ? entryAt(blocks, offset) : 0
+    return {
+      block:
+        blocks && block < blocks.length
+          ? { index: block, offset: offset - (blocks[block - 1] ?? 0) }
+          : undefined,
+      entry,
+      offset,
+    }
+  }
+
+  #historyCoordinate(anchor: HistoryAnchor): number {
+    const ends = this.#rowEnds
+    const index = anchor.entry?.index ?? ends.length
+    const base = ends[index - 1] ?? 0
+    const height = ends[index] - base
+    return (
+      base +
+      (anchor.entry
+        ? Math.min(this.#historyOffset(anchor), Math.max(0, height - 1))
+        : anchor.offset)
+    )
+  }
+
+  #historyOffset(anchor: HistoryAnchor): number {
+    const blocks = anchor.entry?.state?.blocks
+    const block = anchor.block
+    if (!blocks || !block || block.index >= blocks.length) return anchor.offset
+    const start = blocks[block.index - 1] ?? 0
+    return start + Math.min(block.offset, Math.max(0, blocks[block.index] - start - 1))
+  }
+
+  #cacheRows(entry: StreamEntry, ctx: RenderCtx): void {
+    const state = entry.state!
+    const rows = state.rows?.slice(state.commit) ?? []
+    state.visibleRows =
+      (state.width ?? ctx.width) > ctx.width
+        ? rows.flatMap((row) => formatText(row.trimEnd(), { width: ctx.width, wrap: "char" }))
+        : rows
+    const height = this.#height(entry)
+    const previousHeight = entry.measuredHeight
+    entry.measuredHeight = height
+    if (previousHeight === undefined) this.#measured++
+    this.#measuredRows += height - (previousHeight ?? 0)
+    if (height !== previousHeight || state.blocks !== entry.indexedBlocks)
+      this.#indexDirty = Math.min(this.#indexDirty, entry.index)
+    this.#projectGraphics(state)
+    this.#updateMarksAndSpans(state, ctx)
+  }
+
+  #updateMarksAndSpans(state: RenderState, ctx: RenderCtx): void {
+    const live = state.live
+    if (!live) return
+
+    const allRows =
+      state.committedRows.length > 0
+        ? [...state.committedRows, ...state.visibleRows]
+        : state.visibleRows
+
+    const marks: EntryMark[] = []
+    const spans: EntrySpan[] = []
+    const collectRange = (
+      start: number,
+      end: number,
+      mark: string | undefined,
+      id: string | undefined
+    ) => {
+      const clampedStart = Math.max(0, start)
+      const clampedEnd = Math.min(allRows.length, end)
+      if (clampedStart >= clampedEnd) return
+      if (mark) {
+        let firstNonBlank = -1
+        for (let i = clampedStart; i < clampedEnd; i++) {
+          if (allRows[i].trim().length > 0) {
+            firstNonBlank = i
+            break
+          }
+        }
+        marks.push({ mark, offset: firstNonBlank === -1 ? clampedStart : firstNonBlank })
+      }
+      if (id !== undefined || mark !== undefined) {
+        let spanStart = -1
+        let spanEnd = -1
+        for (let i = clampedStart; i < clampedEnd; i++) {
+          if (stripAnsi(allRows[i]).trim().length > 0) {
+            if (spanStart === -1) spanStart = i
+            spanEnd = i
+          }
+        }
+        if (spanStart !== -1) {
+          spans.push({ endOffset: spanEnd, id, mark, startOffset: spanStart })
+        }
+      }
+    }
+
+    if (!state.grouped) {
+      const mark = live.node.state.mark
+      const id = live.node.state.spanId
+      if (mark === undefined && id === undefined) {
+        state.marks = undefined
+        state.spans = undefined
+        return
+      }
+      collectRange(0, allRows.length, mark, id)
+      state.marks = marks.length > 0 ? marks : undefined
+      state.spans = spans.length > 0 ? spans : undefined
+      return
+    }
+
+    const children = live.node.children
+    if (!children.some((c) => c.state.mark !== undefined || c.state.spanId !== undefined)) {
+      state.marks = undefined
+      state.spans = undefined
+      return
+    }
+
+    const blocks = state.blocks
+    if (blocks && blocks.length === children.length) {
+      const narrow = (state.width ?? ctx.width) > ctx.width
+      if (!narrow && state.commit === 0) {
+        for (let k = 0; k < children.length; k++) {
+          const child = children[k]
+          if (child.state.mark === undefined && child.state.spanId === undefined) continue
+          collectRange(blocks[k - 1] ?? 0, blocks[k], child.state.mark, child.state.spanId)
+        }
+      } else {
+        const rawRows = state.rows ?? []
+        const rawToOut: number[] = []
+        const committedCount = state.committedRows.length
+        let outIdx = 0
+        for (let j = 0; j < rawRows.length; j++) {
+          rawToOut.push(outIdx)
+          if (j < state.commit) {
+            outIdx = j === state.commit - 1 ? committedCount : Math.min(committedCount, outIdx + 1)
+          } else {
+            outIdx += narrow
+              ? formatText(rawRows[j].trimEnd(), { width: ctx.width, wrap: "char" }).length
+              : 1
+          }
+        }
+        rawToOut.push(allRows.length)
+        for (let k = 0; k < children.length; k++) {
+          const child = children[k]
+          if (child.state.mark === undefined && child.state.spanId === undefined) continue
+          const rStart = blocks[k - 1] ?? 0
+          const rEnd = blocks[k]
+          collectRange(
+            rawToOut[rStart] ?? 0,
+            rawToOut[rEnd] ?? allRows.length,
+            child.state.mark,
+            child.state.spanId
+          )
+        }
+      }
+    }
+    state.marks = marks.length > 0 ? marks : undefined
+    state.spans = spans.length > 0 ? spans : undefined
+  }
+
+  #height(entry: StreamEntry): number {
+    return (entry.state?.committedRows.length ?? 0) + (entry.state?.visibleRows.length ?? 0)
+  }
+
+  #release(entry: StreamEntry): void {
+    const state = entry.state
+    if (!state?.live) return
+    const live = state.live
+    state.live = undefined
+    state.rows = undefined
+    this.#live.delete(entry)
+    live.freeze()
+    if (!entry.revive || state.empty) entry.create = undefined
+  }
+
+  async #loadEntry(entry: StreamEntry, ctx: RenderCtx, current: () => boolean): Promise<number> {
+    const previous = entry.state
+    if (previous?.live || !entry.create) return this.#height(entry)
+    let state: RenderState & { live: LiveState }
+    try {
+      state = this.#createState(entry.create)
+    } catch (error) {
+      if (!current()) return 0
+      // Keep the failure in the transcript without retrying the factory on every paint.
+      entry.create = undefined
+      entry.state = {
+        commit: 0,
+        committedRows: [],
+        id: previous?.id ?? 0,
+        rows: [ctx.style.error("[Widget creation failed]".slice(0, ctx.width))],
+        visibleRows: [],
+        width: ctx.width,
+      }
+      this.#cacheRows(entry, ctx)
+      this.$r.logger.error("Stream widget creation failed:", error)
+      return this.#height(entry)
+    }
+    try {
+      this.#mountLive(state.live)
+      await this.#renderState(state, ctx)
+    } catch (error) {
+      state.live.freeze()
+      throw error
+    }
+    await Promise.resolve()
+    if (!current()) {
+      state.live.freeze()
+      return 0
+    }
+    entry.state = state
+    this.#live.add(entry)
+    this.#cacheRows(entry, ctx)
+    if (this.$r.debug) this.$r.stats.inc("stream-materialized")
+    return this.#height(entry)
+  }
+
+  async #fillHistory(
+    ctx: RenderCtx,
+    old: StreamSnapshot,
+    current: () => boolean
+  ): Promise<
+    | { anchor?: HistoryAnchor; cursor?: HistoryCursor; inset?: number; request?: DeferredScroll }
+    | undefined
+  > {
+    // Follow the tail by measuring backwards. Other viewports use an
+    // entry+row anchor, so measuring a gap cannot move the visible content.
+    const tailRows = 0
+    const height = this.liveHeight
+
+    while (current()) {
+      const tail = this.#ordered.length
+      const top = this.#scrollTop
+      const request = this.#deferredScroll
+      // Animation can advance the document coordinate before a frame paints.
+      // Rebase that movement from the painted viewport when the layout changes.
+      const reflow =
+        this.#indexDirty < this.#ordered.length &&
+        old.virtual &&
+        top > 0 &&
+        !request?.edge &&
+        !request?.target
+      const baseTop = reflow ? old.scrollTop : top
+      let anchor = baseTop ? this.#historyAnchor(baseTop - 1) : undefined
+      let inset = 0
+      if (
+        anchor?.offset &&
+        !request?.edge &&
+        !request?.target &&
+        old.virtual &&
+        baseTop === old.scrollTop
+      ) {
+        // A partly visible entry may grow after paint (e.g. an attachment).
+        // Keep the next visible entry start at its previous screen row.
+        const ends = this.#rowEnds
+        const start = baseTop - 1
+        const index = entryAt(ends, start)
+        const next = ends[index]
+        if (next > start && next < start + old.visible.length) {
+          anchor = this.#historyAnchor(next)
+          inset = next - start
+        }
+      }
+      const requestedDelta = request?.delta ?? 0
+      const delta = requestedDelta + top - baseTop
+      const stable = () =>
+        current() &&
+        tail === this.#ordered.length &&
+        top === this.#scrollTop &&
+        request === this.#deferredScroll &&
+        requestedDelta === (request?.delta ?? 0)
+      const viewport = {
+        height,
+        load: (index: number) => this.#loadEntry(this.#ordered[index], ctx, current),
+        stable,
+        tail,
+        tailRows,
+      }
+
+      const follow = request?.edge === "bottom" || (!request?.edge && !request?.target && !anchor)
+      let cursor: HistoryCursor
+      if (follow) {
+        if (delta >= 0) {
+          // oxlint-disable-next-line no-await-in-loop
+          await historyBottom(viewport)
+          if (stable()) return { anchor, request }
+          continue
+        }
+        // oxlint-disable-next-line no-await-in-loop
+        cursor = await historyBottom(viewport)
+      } else if (request?.edge === "top") cursor = { index: 0, offset: 0 }
+      else if (request?.target) {
+        const index = request.target.entry.index
+        if (index < tail) {
+          // oxlint-disable-next-line no-await-in-loop
+          await viewport.load(index)
+          if (!stable()) continue
+        }
+        cursor = {
+          index,
+          offset:
+            index < tail
+              ? Math.min(request.target.offset, Math.max(0, this.#height(this.#ordered[index]) - 1))
+              : 0,
+        }
+      } else {
+        const index = anchor?.entry?.index ?? tail
+        // Resolve the anchor against the revived layout, not its cached rows.
+        // An image can add rows above the anchored block during this load.
+        if (index < tail) {
+          // oxlint-disable-next-line no-await-in-loop
+          await viewport.load(index)
+          if (!stable()) continue
+        }
+        cursor = { index, offset: anchor ? this.#historyOffset(anchor) : 0 }
+        if (index < tail)
+          cursor.offset = Math.min(
+            cursor.offset,
+            Math.max(0, this.#height(this.#ordered[index]) - 1)
+          )
+      }
+
+      cursor.offset += delta - inset
+      // oxlint-disable-next-line no-await-in-loop
+      const destination = await measureViewport(viewport, cursor)
+      if (stable()) return { anchor, cursor: destination, inset, request }
+    }
+  }
+
+  #indexHistory(): void {
+    const average = Math.max(1, this.#measuredRows / (this.#measured || 1))
+    const gaps = this.#ordered.length - this.#measured
+    // Estimates affect every gap, but a fully measured prefix need not be rebuilt.
+    if (gaps && (average !== this.#estimatedHeight || gaps !== this.#gaps)) this.#indexDirty = 0
+    this.#estimatedHeight = average
+    this.#gaps = gaps
+    let end = this.#rowEnds[this.#indexDirty - 1] ?? 0
+    for (let i = this.#indexDirty; i < this.#ordered.length; i++) {
+      const entry = this.#ordered[i]
+      entry.indexedBlocks = entry.state?.blocks
+      end += entry.state ? this.#height(entry) : Math.round(average)
+      this.#rowEnds[i] = end
+    }
+    this.#moved.clear()
+    this.#indexDirty = this.#ordered.length
+  }
+
+  async #prepareHistory(ctx: RenderCtx, old: StreamSnapshot, current: () => boolean) {
+    let rebased = 0
+    let request: DeferredScroll | undefined
+    let animation: { from: number; to: number } | undefined
+    if (this.#ordered.length > 0) {
+      const result = await this.#fillHistory(ctx, old, current)
+      if (!result || !current()) return
+      request = result.request
+      if (this.#indexDirty < this.#ordered.length) {
+        const oldTop = this.#historyAnchor(Math.max(0, old.scrollTop - 1))
+        const selection = this.$r.selection.selection
+        const from =
+          selection?.surface === "stream" ? this.#historyAnchor(selection.from.row - 1) : undefined
+        const to = from && selection ? this.#historyAnchor(selection.to.row - 1) : undefined
+        this.#scrollAnim?.cancel()
+        this.#indexHistory()
+        rebased = this.#historyCoordinate(oldTop) + 1 - old.scrollTop
+        if (selection && from && to)
+          this.$r.selection.selection = {
+            ...selection,
+            from: { ...selection.from, row: this.#historyCoordinate(from) + 1 },
+            to: { ...selection.to, row: this.#historyCoordinate(to) + 1 },
+          }
+      }
+      const { anchor, cursor, inset = 0 } = result
+      const ends = this.#rowEnds
+      const max = Math.max(1, (ends.at(-1) ?? 0) - this.liveHeight + 1)
+      const to = cursor ? (ends[cursor.index - 1] ?? 0) + cursor.offset + 1 : max
+      const from = anchor
+        ? Math.max(1, Math.min(max, this.#historyCoordinate(anchor) + 1 - inset))
+        : max
+      if (
+        request &&
+        !request.edge &&
+        !request.immediate &&
+        from !== to &&
+        this.#canAnimate(from, to)
+      ) {
+        animation = { from, to }
+        this.#scrollTop = from
+      } else this.#scrollTop = to
+      if (this.#scrollTop >= max) this.#scrollTop = 0
+    }
+
+    return { animation, rebased, request }
+  }
+
+  #commitRows(): string[] {
+    const commit: string[] = []
+    const fullscreen = this.terminal.altScreen
+    const threshold = Math.max(1, this.terminal.rows - this.#opts.fixedFooterHeight)
+    let available =
+      (this.#rowEnds.at(-1) ?? 0) -
+      (this.#rowEnds[this.#commitIndex - 1] ?? 0) -
+      threshold -
+      (this.#ordered[this.#commitIndex]?.state?.committedRows.length ?? 0)
+    // Native capacity excludes virtual-only entries, including unmeasured gaps.
+    if (!fullscreen) {
+      available = -threshold
+      for (let i = this.#commitIndex; i < this.#ordered.length; i++) {
+        const entry = this.#ordered[i]
+        if (entry.scrollback) available += entry.state?.visibleRows.length ?? 0
+      }
+    }
+    while (this.#commitIndex < this.#ordered.length) {
+      const entry = this.#ordered[this.#commitIndex]
+      const state = entry.state
+      const live = state?.live
+      if (
+        live &&
+        (live.boundary.active() || live.dirty || (entry.scrollback && this.#sticky(state)))
+      )
+        break
+      if (!fullscreen && entry.scrollback) {
+        if (!state) break
+        const narrow = (state.width ?? this.$r.ctx.width) > this.$r.ctx.width
+        let projected = 0
+        let count = 0
+        for (const row of state.rows?.slice(state.commit) ?? []) {
+          const height = narrow
+            ? formatText(row.trimEnd(), { width: this.$r.ctx.width, wrap: "char" }).length
+            : 1
+          if (projected + height > available) break
+          projected += height
+          count++
+        }
+        if (projected) {
+          const rows = state.visibleRows.splice(0, projected)
+          commit.push(...rows)
+          state.committedRows.push(...rows)
+          state.commit += count
+          this.#nativeCursor = { entry, rows: state.committedRows.length }
+          available -= projected
+        }
+        if (state.visibleRows.length) break
+      } else if (fullscreen && entry.scrollback) {
+        // Unloaded entries have no native rows to write or live work to wait for.
+        const height =
+          this.#rowEnds[this.#commitIndex] - (this.#rowEnds[this.#commitIndex - 1] ?? 0)
+        if (height > available) break
+        available -= height
+      }
+      this.#commitIndex++
+      if (!entry.revive || state?.empty) this.#release(entry)
+    }
+    return commit
   }
 
   async _render(frame: RenderFrame): Promise<void> {
-    const { commitLimit, ends, liveMarks, liveSpans, rows: allRows } = await this.#render()
+    const ctx = this.$r.ctx
+    const ordered = this.#ordered
+    const mountCtx = this.mountCtx
+    const current = () => ordered === this.#ordered && mountCtx === this.mountCtx
     const old = this.#snapshot
-    const liveHeight = this.liveHeight
-
-    // Commit threshold = the *full terminal minus the baseline footer
-    // height*. Steady state (footer == fixedFooterHeight) keeps
-    // scrollback exactly contiguous with the visible region — no
-    // hidden rows. Footer growth above baseline (autocomplete) still
-    // hides rows temporarily but they're recoverable when the footer
-    // shrinks back. `fixedFooterHeight = 0` reduces to "commit at the
-    // full terminal" (old behavior).
-    const commitThreshold = Math.max(1, this.terminal.rows - this.#opts.fixedFooterHeight)
-    const target = Math.min(commitLimit, allRows.length - commitThreshold)
-    // Never commit only half of a source row after projecting it to a narrower screen.
-    const firstUncommitted = ends.findIndex((end) => end > target)
-    const count = firstUncommitted === -1 ? ends.length : firstUncommitted
-    const liveStart = count > 0 ? ends[count - 1] : 0
-    const commit = allRows.slice(0, liveStart)
+    const catchUp = this.#catchUpReady
+    this.#catchUpReady = false
+    const live = [...this.#live]
+    await Promise.all(
+      live.map(async (entry) => {
+        await this.#renderState(entry.state!, ctx)
+        if (current()) this.#cacheRows(entry, ctx)
+      })
+    )
+    if (!current()) return
+    await Promise.resolve()
+    if (!current()) return
+    this.#sortSticky()
+    const viewport = await this.#prepareHistory(ctx, old, current)
+    if (!viewport || !current()) return
+    const { animation, rebased, request } = viewport
     const historyLength = this.#rowEnds.at(-1) ?? 0
-    const prevScrollbackLen = historyLength - allRows.length
-    const uncommittedMarks: StreamMark[] = []
-    for (const m of liveMarks) {
-      const row = prevScrollbackLen + m.rowOffset + 1
-      if (m.rowOffset < liveStart) {
-        m.state.markCommitted = true
-        this.#committedMarks.push({ mark: m.mark, row })
-      } else {
-        uncommittedMarks.push({ mark: m.mark, row })
-      }
+    if (this.$r.debug) {
+      const stats = this.$r.stats
+      stats.set("stream-deferred", ordered.length - this.#measured)
+      stats.set("stream-loaded", this.#measured)
+      stats.set("stream-rows", historyLength)
     }
-    this.#marks = [...this.#committedMarks, ...uncommittedMarks]
-    const uncommittedSpans: StreamSpan[] = []
-    for (const sp of liveSpans) {
-      let committedFirst = sp.state.spanStart
-      let committedLast = sp.state.spanEnd
-      let liveFirst: number | undefined
-      let liveLast: number | undefined
 
-      for (const off of sp.contentOffsets) {
-        const row = prevScrollbackLen + off + 1
-        if (off < liveStart) {
-          committedFirst ??= row
-          committedLast = row
-        } else {
-          liveFirst ??= row
-          liveLast = row
-        }
-      }
-
-      if (committedFirst !== undefined && committedLast !== undefined) {
-        sp.state.spanStart = committedFirst
-        sp.state.spanEnd = committedLast
-        const endRow = liveLast ?? committedLast
-        if (sp.state.spanRecord) {
-          sp.state.spanRecord.endRow = endRow
-          sp.state.spanRecord.id = sp.id
-          sp.state.spanRecord.mark = sp.mark
-        } else {
-          const rec: StreamSpan = {
-            endRow,
-            id: sp.id,
-            mark: sp.mark,
-            startRow: committedFirst,
-          }
-          sp.state.spanRecord = rec
-          this.#committedSpans.push(rec)
-        }
-      } else if (liveFirst !== undefined && liveLast !== undefined) {
-        uncommittedSpans.push({
-          endRow: liveLast,
-          id: sp.id,
-          mark: sp.mark,
-          startRow: liveFirst,
-        })
-      }
-    }
-    this.#spans = [...this.#committedSpans, ...uncommittedSpans]
-    const liveRows = allRows.slice(liveStart)
+    const liveHeight = this.liveHeight
+    const commit = this.#commitRows()
     const maxTop = Math.max(1, historyLength - liveHeight + 1)
     if (this.#scrollTop > maxTop) this.#scrollTop = 0
 
@@ -740,29 +1368,27 @@ export class Stream extends Surface<StreamEvents> {
     const support = getKitty()?.support
     const direct = support?.inline ? undefined : support
     const start = (this.#scrollTop || maxTop) - 1
-    if (this.#scrollTop > 0 && historyChanged) this.emitScroll()
-    const newVisible = managed
-      ? this.#sliceRows(start, liveHeight, !!direct)
-      : liveRows.slice(-liveHeight)
+    if (request || (historyChanged && (this.#scrollTop > 0 || this.#ordered.length > 0)))
+      this.emitScroll()
+    const native = this.#nativeCursor
+    const nativeStart = native
+      ? (this.#rowEnds[native.entry.index - 1] ?? 0) +
+        Math.min(native.rows, this.#height(native.entry))
+      : 0
+    const visibleStart = managed ? start : Math.max(start, nativeStart)
+    const newVisible = this.#sliceRows(visibleStart, liveHeight, managed && !!direct)
     const top = liveHeight - newVisible.length + 1
     const placements =
       managed && direct ? this.#projectPlacements(start, newVisible.length, top) : undefined
-
-    let visibleStartRow = 0
-    if (newVisible.length > 0) {
-      visibleStartRow =
-        this.#scrollTop > 0 ? this.#scrollTop : Math.max(1, historyLength - newVisible.length + 1)
-    }
 
     const next: StreamSnapshot = {
       bottom: liveHeight,
       historyLength,
       placements,
-      scrollTop: this.#scrollTop === 0 ? maxTop : this.#scrollTop,
+      scrollTop: visibleStart + 1,
       top,
       virtual: this.#scrollTop > 0,
       visible: newVisible,
-      visibleStartRow,
     }
 
     const plan: StreamRenderPlan = {
@@ -770,15 +1396,65 @@ export class Stream extends Surface<StreamEvents> {
       frame,
       next,
       old,
+      rebased,
     }
 
     this.#paint(plan, direct)
 
     this.#snapshot = next
-    this.#advanceCommits(count, ends)
-    this.#releaseCommittedNodes()
+    const first = entryAt(this.#rowEnds, Math.max(0, start - 2))
+    const last = entryAt(this.#rowEnds, start + liveHeight + 1)
+    for (const entry of this.#live) {
+      if (entry.index >= this.#commitIndex) continue
+      if (entry.index < first || entry.index > last || entry.state?.empty) this.#release(entry)
+    }
+    if (this.$r.debug) this.$r.stats.set("stream-mounted", this.#live.size)
 
+    if (request && request === this.#deferredScroll) {
+      this.#deferredScroll = undefined
+      if (animation)
+        void this.#animateScroll(animation.from, animation.to).then(request.done.resolve)
+      else request.done.resolve()
+    }
     if (!this.pending) void this.emit("idle")
+
+    if (catchUp && current()) await this.#prepareScrollbackBatch(ctx, current)
+    if (current()) this.#scheduleScrollback()
+  }
+
+  #scheduleScrollback(): void {
+    if (this.#catchUpIndex === undefined || this.#catchUpTimer || !this.running) return
+    // Don't keep the current render drain (and the first replay paint) open for catch-up.
+    this.#catchUpTimer = setImmediate(() => {
+      this.#catchUpTimer = undefined
+      if (!this.running) return
+      this.#catchUpReady = true
+      this.invalidate()
+    })
+  }
+
+  async #prepareScrollbackBatch(ctx: RenderCtx, current: () => boolean): Promise<void> {
+    let index = Math.max(this.#catchUpIndex ?? this.#ordered.length, this.#commitIndex)
+    const end = Math.min(index + SCROLLBACK_BATCH, this.#ordered.length)
+    let loaded = false
+    // Capture the batch before awaiting: sticky output may reorder the unfinished suffix
+    // on a later frame, but cannot move an as-yet unmounted entry ahead of this batch.
+    for (; index < end && current(); index++) {
+      const entry = this.#ordered[index]
+      if (!entry.scrollback || entry.state) continue
+      // oxlint-disable-next-line no-await-in-loop
+      await this.#loadEntry(entry, ctx, current)
+      loaded = true
+    }
+    if (!current()) return
+    this.#catchUpIndex = index < this.#ordered.length ? index : undefined
+    if (loaded) this.invalidate()
+  }
+
+  #cancelScrollback(): void {
+    if (this.#catchUpTimer) clearImmediate(this.#catchUpTimer)
+    this.#catchUpTimer = undefined
+    this.#catchUpReady = false
   }
 
   #paint(plan: StreamRenderPlan, support?: DirectKittySupport): void {
@@ -792,8 +1468,8 @@ export class Stream extends Surface<StreamEvents> {
     }
 
     // In normal screen mode, committed rows are promoted to the terminal's
-    // native scrollback. In alt-screen mode, zaly's internal #scrollback is
-    // the only history, so there is nothing useful to promote.
+    // native scrollback. In alt-screen mode the stream retains its own
+    // history, so there is nothing to promote.
     if (!this.terminal.altScreen) this.#commitToScrollback(plan)
 
     this.#clearAboveVisible(plan)
@@ -861,7 +1537,7 @@ export class Stream extends Surface<StreamEvents> {
     if (plan.old.visible.length !== plan.next.visible.length) return 0
     if (plan.next.visible.length === 0) return 0
 
-    const delta = plan.next.scrollTop - plan.old.scrollTop
+    const delta = plan.next.scrollTop - plan.old.scrollTop - plan.rebased
     const lines = Math.abs(delta)
     if (lines === 0 || lines >= plan.next.visible.length) return 0
 
@@ -887,38 +1563,13 @@ export class Stream extends Surface<StreamEvents> {
     }
   }
 
-  #advanceCommits(count: number, ends: number[]): void {
-    let committed = 0
-    for (const s of this.#state.slice(this.#retained)) {
-      if (committed >= count) break
-      const n = Math.min(count - committed, Math.max(0, (s.rows?.length ?? 0) - s.commit))
-      if (n === 0) continue
-      const projected = ends[committed + n - 1] - (ends[committed - 1] ?? 0)
-      s.committedRows.push(...s.visibleRows.splice(0, projected))
-      s.commit += n
-      committed += n
-    }
-  }
-
-  #releaseCommittedNodes(): void {
-    while (this.#retained < this.#state.length) {
-      const state = this.#state[this.#retained]
-      const live = state.live
-      if (live && (live.boundary.active() || live.dirty || live.node.state.sticky)) break
-      if (state.commit < (state.rows?.length ?? 0)) break
-      live?.freeze()
-      state.live = undefined
-      state.rows = undefined
-      this.#retained++
-    }
-  }
-
   get pending() {
     return this.active
   }
 
   get active() {
-    return this.#state.slice(this.#retained).some((s) => s.live?.boundary.active())
+    for (const entry of this.#live) if (entry.state?.live?.boundary.active()) return true
+    return false
   }
 
   /**
@@ -936,6 +1587,7 @@ export class Stream extends Surface<StreamEvents> {
   }
 
   resetPaint(): void {
+    this.#scrollSequence++
     this.#snapshot = {
       ...this.#snapshot,
       bottom: this.terminal.scrollBottom,
@@ -943,45 +1595,61 @@ export class Stream extends Surface<StreamEvents> {
       top: 1,
       virtual: false,
       visible: [],
-      visibleStartRow: 0,
     }
     this.#scrollAnim?.cancel()
+    this.#cancelDeferredScroll()
+    this.#scrollTarget = undefined
+    this.#scrollTargetEntry = undefined
     this.invalidate()
   }
 
   reset(opts: { keepNodes?: boolean } = {}): void {
     this.resetPaint()
+    const live = this.#live
+    this.#ordered = opts.keepNodes ? this.#ordered.slice(this.#commitIndex) : []
+    this.#live = new Set()
     this.#rowEnds = []
-    this.#state = this.#state.slice(this.#retained)
-    this.#retained = 0
-    this.#committedMarks = []
-    this.#marks = []
-    this.#committedSpans = []
-    this.#spans = []
+    this.#moved.clear()
+    this.#indexDirty = 0
+    this.#commitIndex = 0
+    this.#nativeCursor = undefined
+    this.#cancelScrollback()
+    const nextLazy = this.#ordered.findIndex((entry) => entry.scrollback && !entry.state)
+    this.#catchUpIndex = nextLazy !== -1 && !this.terminal.altScreen ? nextLazy : undefined
+    this.#measured = 0
+    this.#measuredRows = 0
     this.#snapshot.historyLength = 0
     this.#scrollTop = 0
-    this.#scrollTarget = undefined
-    for (const s of this.#state) {
-      s.commit = 0
-      s.committedRows = []
-      s.markCommitted = false
-      s.spanEnd = undefined
-      s.spanRecord = undefined
-      s.spanStart = undefined
+    for (const [index, entry] of this.#ordered.entries()) {
+      entry.index = index
+      if (!entry.state) continue
+      entry.state.commit = 0
+      entry.state.committedRows = []
+      this.#measured++
+      entry.measuredHeight = this.#height(entry)
+      this.#measuredRows += entry.measuredHeight
+      if (live.delete(entry)) this.#live.add(entry)
     }
-    if (!opts.keepNodes) {
-      for (const s of this.#state) s.live?.freeze()
-      this.#state = []
-    }
+    for (const entry of live) this.#release(entry)
   }
 
   protected mountAll(ctx: MountCtx): void {
-    for (const s of this.#state) if (s.live && !s.live.node.mounted) s.live.node.mount(ctx)
+    for (const { state } of this.#live) {
+      const node = state?.live?.node
+      if (node && !node.mounted) node.mount(ctx)
+    }
   }
 
   protected unmountAll(): void {
-    // Tracked state (`#state`) is preserved so a subsequent `onStart()`
-    // finds the same tree and remounts it.
-    for (const s of this.#state) if (s.live?.node.mounted) s.live.node.unmount()
+    this.#cancelScrollback()
+    this.#scrollSequence++
+    this.#scrollAnim?.cancel()
+    this.#cancelDeferredScroll()
+    this.#scrollTarget = undefined
+    this.#scrollTargetEntry = undefined
+    for (const { state } of this.#live) {
+      const node = state?.live?.node
+      if (node?.mounted) node.unmount()
+    }
   }
 }

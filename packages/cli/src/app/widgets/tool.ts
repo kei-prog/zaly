@@ -1,9 +1,9 @@
 import type { TaskInfo, Tasks } from "@zaly/agent"
 import type { ParamsOf, Tool, ToolCallPart } from "@zaly/ai"
-import type { ToolProps, ToolResultSnapshot } from "@zaly/plugin"
+import type { ToolProps, ToolResultSnapshot, WidgetMode } from "@zaly/plugin"
 import type { WidgetCollection } from "@zaly/plugin/widgets"
 import type { Accessor, Reactive, SignalStore } from "@zaly/tui"
-import type { BubbleType } from "./bubble.ts"
+import type { BubbleProps } from "./bubble.ts"
 
 import { parseJson, safeParseToolParams } from "@zaly/ai"
 import { throttle } from "@zaly/shared/throttle"
@@ -19,12 +19,16 @@ import { toolRenderer } from "./tools/registry.ts"
 export type ToolViewOpts<T extends Tool = Tool> = {
   call: ToolCallPart<T["name"], ParamsOf<T> | string>
   cwd: string
-  hint?: number
   result?: ToolResultSnapshot<T>
+  params?: ToolViewParams<T>
+  liveResult?: ToolResultSnapshot<T>
   tasks?: Tasks
   /** Keeps the widget live/sticky; replay can hold already-completed calls. */
   pending?: Accessor<boolean>
-  collapsed?: Reactive<boolean>
+  /** How the tool view is displayed in the transcript. Collapsed views do not show results. */
+  mode?: Reactive<WidgetMode>
+  /** When true in compact mode, the bubble won't add extra padding */
+  join?: boolean
 }
 
 export type ToolViewParams<T extends Tool = Tool> = { description?: string } & Partial<ParamsOf<T>>
@@ -53,12 +57,14 @@ export class ToolView<T extends Tool = Tool> {
 
     this.#state = createStore({
       call: opts.call,
-      params: initialParams && !Array.isArray(initialParams) ? initialParams : {},
+      liveResult: opts.liveResult,
+      params: opts.params ?? (initialParams && !Array.isArray(initialParams) ? initialParams : {}),
       result: opts.result,
     })
     this.#args = memo(() => {
-      const { description: desc, ...params } = this.#state.params
-      return { desc: typeof desc === "string" ? desc : "", params: params as Partial<ParamsOf<T>> }
+      const params = { ...this.#state.params }
+      const desc = typeof params.description === "string" ? params.description : ""
+      return { desc, params: params as Partial<ParamsOf<T>> }
     })
   }
 
@@ -74,10 +80,6 @@ export class ToolView<T extends Tool = Tool> {
     return this.#opts.cwd
   }
 
-  get hint() {
-    return this.#opts.hint
-  }
-
   /** A live task is optional; persisted task ids do not imply reattachment. */
   get task(): TaskInfo | undefined {
     return this.#state.task
@@ -91,12 +93,16 @@ export class ToolView<T extends Tool = Tool> {
     return this.#args().desc
   }
 
-  get collapsed() {
-    return unwrap(this.#opts.collapsed) ?? false
+  get mode() {
+    return unwrap(this.#opts.mode) ?? "preview"
   }
 
   get pending() {
     return !this.#closed && (unwrap(this.#opts.pending) ?? false)
+  }
+
+  get join() {
+    return unwrap(this.#opts.join) ?? false
   }
 
   get call() {
@@ -134,7 +140,25 @@ export class ToolView<T extends Tool = Tool> {
 
   /** Finalize call/response state and ignore argument repairs; live task observation continues. */
   close(): void {
+    if (this.#closed) return
+    // Lazy entries can finish before their widget has attached.
+    this.#updateParams(this.call.params)
     this.#state.closed = true
+  }
+
+  snapshot(): Pick<ToolViewOpts<T>, "call" | "result" | "params" | "liveResult"> {
+    this.close()
+    return {
+      call: this.call,
+      liveResult: this.#state.liveResult,
+      params: this.params,
+      result: this.toolResult,
+    }
+  }
+
+  #updateParams(args: unknown): void {
+    const parsed = safeParseToolParams<Tool<ToolViewParams<T>>>(args)
+    if (parsed && !Array.isArray(parsed)) this.#state.params = parsed
   }
 
   #attachTask(id: string, tasks: Tasks) {
@@ -198,10 +222,7 @@ export class ToolView<T extends Tool = Tool> {
       const args = this.call.params
       if (typeof args === "string") {
         untrack(repair)
-      } else {
-        const parsed = safeParseToolParams<Tool<ToolViewParams<T>>>(args)
-        if (parsed && !Array.isArray(parsed)) this.#state.params = parsed
-      }
+      } else this.#updateParams(args)
     })
     return this.#props()
   }
@@ -215,6 +236,9 @@ export class ToolView<T extends Tool = Tool> {
       },
       get desc() {
         return view.desc
+      },
+      get mode() {
+        return view.mode
       },
       get name() {
         return view.name
@@ -236,39 +260,34 @@ export const toolCall = widget((view: Readonly<ToolView>, widgets: WidgetCollect
   const props = view.attach()
   const base = toolRenderer(view.name)
   const custom = widgets.get("tool", { kind: view.name })
-  const call = custom?.call ?? base.call
-  const result = custom?.result ?? base.result
+  const r = { ...base, ...custom }
 
   const backgrounded = memo(() => view.toolResult?.partial === true && view.task?.status !== "done")
-  const status = memo((): BubbleType => {
+  const status = memo((): BubbleProps["style"] => {
     if (view.result?.isError) return "error"
+    const s = typeof r.bubble === "function" ? r.bubble(props) : r.bubble
+    if (s) return s
     if (backgrounded()) return "warn"
     if (view.result === undefined) return "info"
     if (view.result.partial) return "info"
     return "success"
   })
   const isError = memo(() => view.result?.isError ?? false)
-  const showResult = memo(() => !view.collapsed && view.result !== undefined && !isError())
-
-  const callNode = widget(call)(props)
-  const header =
-    view.hint !== undefined
-      ? box(
-          { flexDirection: "row", gap: 1 },
-          callNode,
-          text(({ style }) => style.muted(`#${view.hint}`))
-        )
-      : callNode
+  const showResult = memo(() => view.mode !== "compact" && view.result !== undefined && !isError())
 
   return bubble(
-    { pending: memo(() => view.pending), style: status },
+    {
+      compact: memo(() => view.join && view.mode === "compact"),
+      pending: memo(() => view.pending),
+      style: status,
+    },
     box(
       { flexDirection: "column" },
-      header,
+      widget(r.call)(props),
       show(
         {
           children: () => text(({ style }) => style.dim(view.desc)),
-          when: memo(() => view.desc),
+          when: memo(() => view.desc && r.showDescription !== false),
         },
         {
           children: () =>
@@ -279,7 +298,7 @@ export const toolCall = widget((view: Readonly<ToolView>, widgets: WidgetCollect
             }),
           when: isError,
         },
-        { children: () => widget(result)(props), when: showResult },
+        { children: () => widget(r.result)(props), when: showResult },
         {
           children: () =>
             log({

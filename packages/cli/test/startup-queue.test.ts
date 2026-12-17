@@ -52,6 +52,7 @@ function createStubApp(opts: {
     cwd: process.cwd(),
     footer: structuredClone(defaultSettings.ui.footer),
     header: structuredClone(defaultSettings.ui.header),
+    mode: "preview",
     scroll: { below: 0, offset: 0, total: 0 },
     startup: { ready: {} },
     status: opts.ready ? "ready" : "loading",

@@ -26,7 +26,6 @@ import { ToolHistory } from "./tool-history.ts"
 import { BtwController } from "./widgets/btw.ts"
 import { createReasoningVisibility } from "./widgets/reasoning.ts"
 import { ThreadSummaryController } from "./widgets/thread-summary.ts"
-import { createAutoCollapseTools } from "./widgets/tool-group.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
 export type { AppState as InternalAppState } from "../types.ts"
@@ -71,7 +70,6 @@ export class App {
   #startupQueue: InputValue[] = []
   #startupQueueSignal = signal<readonly InputValue[]>([])
   #reasoningVisibility: ReturnType<typeof createReasoningVisibility>
-  #autoCollapseTools: ReturnType<typeof createAutoCollapseTools>
   #programStatus?: { dispose: () => void }
   #localSessionTitle?: { dispose: () => void }
   #btw?: BtwController
@@ -93,6 +91,7 @@ export class App {
         cwd: ctx.config.paths.cwd,
         footer: structuredClone(ctx.config.$.ui.footer),
         header: structuredClone(ctx.config.$.ui.header),
+        mode: "preview",
         scroll: { below: 0, offset: 0, total: 0 },
         ...(ctx.btwPayload ? { btwPanel: { forked: false } } : {}),
         startup: { ready: {} },
@@ -102,7 +101,6 @@ export class App {
       { equals: { usage: false } }
     )
     this.#reasoningVisibility = createReasoningVisibility(this.ctx.config)
-    this.#autoCollapseTools = createAutoCollapseTools(this.ctx.config)
   }
 
   notify: Notifier["notify"] = (msg, opts) => this.#notifier.notify(msg, opts)
@@ -178,14 +176,6 @@ export class App {
 
   setShowReasoning(visible: boolean): void {
     this.#reasoningVisibility.set(visible)
-  }
-
-  get autoCollapseTools(): boolean {
-    return this.#autoCollapseTools.get()
-  }
-
-  setAutoCollapseTools(enabled: boolean): void {
-    this.#autoCollapseTools.set(enabled)
   }
 
   track(k: Partial<AppStartup> | keyof AppStartup["ready"]): void {
@@ -594,25 +584,11 @@ export class App {
       await Promise.allSettled([session, plugins])
       const [s] = await Promise.all([session, plugins])
 
-      const tail = Promise.withResolvers()
-      const history = run("replay", () =>
-        import("./replay.ts").then(({ replay }) =>
-          replay({
-            app: this,
-            header: true,
-            onTail: () => tail.resolve(),
-            session: s,
-          })
-        )
-      )
-
-      const agent = Promise.race([history, tail.promise]).then(() =>
-        run("agent", () => this.initAgent())
-      )
-
-      // Dependent phases can fail while independent startup work is still running.
-      await Promise.allSettled([agent, history])
-      await Promise.all([agent, history])
+      await run("replay", async () => {
+        const { replay } = await import("./replay.ts")
+        await replay({ app: this, header: true, session: s })
+      })
+      await run("agent", () => this.initAgent())
     })
 
     if (this.isExiting()) return

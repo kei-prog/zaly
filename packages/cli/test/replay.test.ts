@@ -154,17 +154,15 @@ test.each([18, 19, 20])("replay preserves edit results with %i later messages", 
   const nodes: Node[] = []
   const app = {
     $: { ui: { reasoning: false, collapsedTools: [] } },
+    state: { mode: "preview" },
     ctx: { widgets: new WidgetCollection() },
     config: { paths: { cwd: process.cwd() } },
     renderer: {
       running: true,
+      terminal: { altScreen: false },
       render: async () => {},
       stream: {
-        append: (create: () => Node) => {
-          const node = create()
-          nodes.push(node)
-          return node
-        },
+        append: (create: () => Node[]) => nodes.push(...create()),
         waitIdle: async () => {},
       },
     },
@@ -191,13 +189,15 @@ test("replay renders user-only Bash commands and output outside model context", 
   const nodes: Node[] = []
   const app = {
     $: { ui: { reasoning: false, collapsedTools: [] } },
+    state: { mode: "preview" },
     ctx: { widgets: new WidgetCollection() },
     config: { paths: { cwd: process.cwd() } },
     renderer: {
       running: true,
+      terminal: { altScreen: false },
       render: async () => {},
       stream: {
-        append: (create: () => Node) => nodes.push(create()),
+        append: (create: () => Node[]) => nodes.push(...create()),
         waitIdle: async () => {},
       },
     },
@@ -238,7 +238,7 @@ test("replay renders user-only Bash commands and output outside model context", 
   }
 })
 
-test("completed tail tools stay sticky and expanded until replay releases them", async () => {
+test("completed tail tools show their result in the first replay frame", async () => {
   const session = await Session.load({ store: new MemoryStore() })
   for (let i = 0; i < 25; i++) await session.add({ role: "user", content: `Earlier ${i}` })
   await session.add({
@@ -269,10 +269,12 @@ test("completed tail tools stay sticky and expanded until replay releases them",
   const ctx = await createCtx({ width: 100 })
   const app = {
     $: { ui: { reasoning: false, collapsedTools: [] } },
+    state: { mode: "preview" },
     ctx: { widgets: new WidgetCollection() },
     config: { paths: { cwd: process.cwd() } },
     renderer: {
       running: true,
+      terminal: { altScreen: false },
       render: async () => {
         for (const node of nodes) {
           const rows = await node.render(ctx)
@@ -282,17 +284,13 @@ test("completed tail tools stay sticky and expanded until replay releases them",
         }
       },
       stream: {
-        append: (create: () => Node) => {
-          const node = create()
-          nodes.push(node)
-          return node
-        },
+        append: (create: () => Node[]) => nodes.push(...create()),
         waitIdle: async () => {},
       },
     },
   } as unknown as App
   await replay({ app, session })
-  expect(frames.map(({ sticky }) => sticky)).toEqual([true, true, false])
+  expect(frames.map(({ sticky }) => sticky)).toEqual([false])
   for (const { output } of frames) expect(output).toContain("finished body")
 })
 
@@ -318,15 +316,17 @@ test("replay renders retained state records, not state carried by a compaction c
     const ctx = await createCtx({ width: 100 })
     const app = {
       $: { ui: { reasoning: false, collapsedTools: [] } },
+      state: { mode: "preview" },
       ctx: { widgets },
       config: { paths: { cwd: process.cwd() } },
       renderer: {
         running: true,
+        terminal: { altScreen: false },
         render: async () => {
           await Promise.all(nodes.map((node) => node.render(ctx)))
         },
         stream: {
-          append: (create: () => Node) => nodes.push(create()),
+          append: (create: () => Node[]) => nodes.push(...create()),
           waitIdle: async () => {},
         },
       },
@@ -353,24 +353,22 @@ test.each([false, true])(
         tail: 1,
         summary: { role: "system", content: "summary" },
       })
-      expect(await session.node(compact)).toBeUndefined()
+      expect(session.node(compact)).toBeUndefined()
     }
     await session.update({ cwd: second })
     await session.add({ role: "assistant", content: "[second](README.md)" })
     const nodes: Node[] = []
     const app = {
       $: { ui: { reasoning: false, collapsedTools: [] } },
+      state: { mode: "preview" },
       ctx: { widgets: new WidgetCollection() },
       config: { paths: { cwd: resolve("unrelated-project") } },
       renderer: {
         running: true,
+        terminal: { altScreen: false },
         render: async () => {},
         stream: {
-          append: (create: () => Node) => {
-            const node = create()
-            nodes.push(node)
-            return node
-          },
+          append: (create: () => Node[]) => nodes.push(...create()),
           waitIdle: async () => {},
         },
       },

@@ -49,8 +49,7 @@ export const readRenderer: ToolRenderer<ReadTool> = {
     )
   },
 
-  result(props, opts) {
-    const full = opts?.full === true
+  result(props) {
     const path = memo(() => {
       const p = props.result?.meta?.path
       return p ? prettyPath(p) : (props.params.path ?? "unknown path")
@@ -75,13 +74,12 @@ export const readRenderer: ToolRenderer<ReadTool> = {
         children: () =>
           code({
             code: content,
-            limit: full ? undefined : PREVIEW_LINE_LIMIT,
+            limit: PREVIEW_LINE_LIMIT,
             more: (_more, msg) => `${msg} read`,
             numberOffset,
             numbered: true,
             path,
             title,
-            wrap: full ? "word" : undefined,
           }),
         when: content,
       },

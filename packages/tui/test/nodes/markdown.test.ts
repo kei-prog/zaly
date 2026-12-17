@@ -475,9 +475,10 @@ describe("markdown — table callbacks (styled borders, no alignment)", () => {
       const rows = await markdown(md).render(ctx(width))
       expect(rows.every((r) => stringWidth(r) <= width)).toBe(true)
       const plain = rows.map((r) => stripAnsi(r))
-      // Top, header separator, and bottom rules must each stay on a single line.
+      // Top, separator(s), and bottom rules must each stay on a single line.
+      // Multi-line rows insert an extra row separator between body rows (2 total: header + body).
       expect(plain.filter((r) => r.startsWith("┌") && r.endsWith("┐"))).toHaveLength(1)
-      expect(plain.filter((r) => r.startsWith("├") && r.endsWith("┤"))).toHaveLength(1)
+      expect(plain.filter((r) => r.startsWith("├") && r.endsWith("┤"))).toHaveLength(2)
       expect(plain.filter((r) => r.startsWith("└") && r.endsWith("┘"))).toHaveLength(1)
       // Must not misparse mdTable fg rgb(255,158,100) as SGR 100 gray background.
       expect(rows.some((r) => r.includes("\x1b[100m"))).toBe(false)

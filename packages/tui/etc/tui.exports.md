@@ -1,14 +1,12 @@
-# @zaly/tui (128)
+# @zaly/tui (121)
 
-## Classes (3)
+## Classes (2)
 
-- KeyPatternError
 - Owner
 - TerminalQueries
 
-## Functions (41)
+## Functions (38)
 
-- canonical
 - codeToAnsi
 - createAsync
 - createContext
@@ -28,9 +26,7 @@
 - inspect
 - inspectFormat
 - isAccessor
-- isKeyPattern
 - isMarkdown
-- keyMatches
 - memo
 - onCleanup
 - parseAttrs
@@ -71,7 +67,7 @@
 
 - isNode
 
-## Types (72)
+## Types (69)
 
 - Accessor
 - Action
@@ -95,10 +91,7 @@
 - InputRouterEvents
 - InspectOpts
 - KeyBinding
-- KeyEvent
 - KeyHandler
-- KeyModifier
-- KeyPattern
 - KeyPatterns
 - KeymapEntry
 - Layout
@@ -132,8 +125,8 @@
 - SignalEquals
 - SignalStore
 - SignalStoreOpts
-- SpecialKeyName
 - State
+- StreamAppendOptions
 - Style
 - StyleState
 - SurfaceType

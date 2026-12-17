@@ -23,6 +23,7 @@ function makeState(overrides: Partial<AppState> = {}) {
     cwd: "/tmp/project",
     footer: { left: [], right: [] },
     header: [],
+    mode: "preview",
     scroll: { below: 0, offset: 0, total: 0 },
     startup: { ready: {} },
     status: "ready",

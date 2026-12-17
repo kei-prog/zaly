@@ -620,8 +620,12 @@ rl.on("line", (line) => {
       chunk("Checking the repository first.")
       chunk("⚠ Individual quota reached. Please upgrade your subscription ")
       chunk("to increase your limits. Resets in 1h29m52s.")
-    } else {
+    } else if (prompts === 2 || prompts === 3) {
+      chunk("⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M427: model not found")
+    } else if (prompts === 4) {
       chunk("The line ⚠ Individual quota reached. means the account hit its limit.\\nAll good now.")
+    } else {
+      chunk("⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M427: model not found")
     }
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } })
   } else if (msg.method === "session/close") {
@@ -658,10 +662,24 @@ rl.on("line", (line) => {
       )
     }
 
+    // Further prompts on a quota-stopped agy session fail with a placeholder-model
+    // error; the session is still quota-stuck and must stay resumable.
+    for (const content of ["continue", "continue again"]) {
+      backend.send({ content, role: "user" })
+      await backend.waitIdle()
+      expect(backend.quotaStuck).toBe(expectStuck)
+      expect(JSON.parse(readFileSync(statePath, "utf8")).quotaStuck).toBe(expectStuck)
+    }
+
     backend.send({ content: "what did that warning mean?", role: "user" })
     await backend.waitIdle()
     expect(backend.quotaStuck).toBe(false)
     expect(JSON.parse(readFileSync(statePath, "utf8")).quotaStuck).toBe(false)
+
+    // The same failure without a preceding quota stop is not a quota stop.
+    backend.send({ content: "unrelated failure", role: "user" })
+    await backend.waitIdle()
+    expect(backend.quotaStuck).toBe(false)
   }
 })
 

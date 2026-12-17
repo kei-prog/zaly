@@ -45,6 +45,7 @@ import {
   AcpStateFile,
   agyQuotaWarning,
   defaultAcpStatePath,
+  isAgyQuotaFollowupFailure,
   defaultRexRestoreDir,
   isQuotaRpcError,
   supportsQuotaResumeAgent,
@@ -558,6 +559,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #mcpServer?: AcpMcpServer
   #quotaStuck = false
   #quotaError?: string
+  /** Quota error of the turn before the current one, while that turn was quota-stuck. */
+  #priorQuotaError?: string
   #stateFile?: AcpStateFile
   #branchSessions = new Map<string, AcpBranchSession>()
   #forkedFromParent = false
@@ -1489,7 +1492,12 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #markAgyQuotaWarning(): void {
     if (this.agent.id !== "agy") return
     const warning = agyQuotaWarning(this.#lastReplyText)
-    if (warning) this.#markQuotaStuck(warning)
+    if (warning) {
+      this.#markQuotaStuck(warning)
+    } else if (this.#priorQuotaError && isAgyQuotaFollowupFailure(this.#lastReplyText)) {
+      // Still the same quota stop: keep it resumable instead of clearing the flag.
+      this.#markQuotaStuck(this.#priorQuotaError)
+    }
   }
 
   #applySessionState(state?: AcpSessionState): void {
@@ -1608,6 +1616,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     if (!hadInFlight) {
       this.#tools.clear()
       this.#elicitationSummaries.clear()
+      this.#priorQuotaError = this.#quotaStuck ? this.#quotaError : undefined
       this.#quotaStuck = false
       this.#quotaError = undefined
     }
@@ -1680,6 +1689,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#lastReplyText = ""
       this.#tools.clear()
       this.#elicitationSummaries.clear()
+      this.#priorQuotaError = this.#quotaStuck ? this.#quotaError : undefined
       this.#quotaStuck = false
       this.#quotaError = undefined
       this.#outOfTurn.cancel()

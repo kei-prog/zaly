@@ -72,6 +72,18 @@ export function agyQuotaWarning(replyText?: string): string | undefined {
   return AGY_QUOTA_WARNING_RE.exec(replyText.trimEnd())?.[0].trim()
 }
 
+const AGY_QUOTA_FOLLOWUP_RE =
+  /⚠\s*failed to construct executor: unknown model key MODEL_PLACEHOLDER_[^\n]*$/
+
+/**
+ * After a quota stop, `agy` answers any further prompt on that session with a
+ * placeholder-model failure instead of repeating the quota warning. True when a
+ * reply ends with that failure; only meaningful right after a quota-stuck turn.
+ */
+export function isAgyQuotaFollowupFailure(replyText?: string): boolean {
+  return typeof replyText === "string" && AGY_QUOTA_FOLLOWUP_RE.test(replyText.trimEnd())
+}
+
 export function supportsQuotaResumeAgent(agentId: string): boolean {
   return QUOTA_RESUME_AGENTS.has(agentId)
 }

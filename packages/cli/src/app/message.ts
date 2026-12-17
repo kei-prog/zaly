@@ -1,6 +1,6 @@
 import type { SessionNode } from "@zaly/agent/session"
-import type { Message, ToolCallPart, ToolResultPart } from "@zaly/ai"
-import type { BubbleProp, BubbleStyle } from "@zaly/plugin"
+import type { Message, ToolResultPart } from "@zaly/ai"
+import type { BubbleProp, BubbleStyle, WidgetMode } from "@zaly/plugin"
 import type { Accessor, Node, Setter } from "@zaly/tui"
 import type { Props, WidgetFactory } from "@zaly/tui/widgets/widget"
 import type { App } from "./app.ts"
@@ -8,13 +8,13 @@ import type { App } from "./app.ts"
 import { uuidv7 } from "@zaly/agent"
 import { justText, toParts } from "@zaly/ai"
 import { memo, signal } from "@zaly/tui"
+import { fragment } from "@zaly/tui/widgets/show"
 import { widget } from "@zaly/tui/widgets/widget"
 import { getCopyHistory } from "./copy-history.ts"
 import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { bubble } from "./widgets/bubble.ts"
 import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
-import { collapsedToolGroup, shouldAutoCollapseTools } from "./widgets/tool-group.ts"
 import { toolCall, ToolView } from "./widgets/tool.ts"
 import { userMessage } from "./widgets/user.ts"
 
@@ -26,65 +26,15 @@ export type MessageWidgets = {
 }
 
 export type MessageWidgetsOpts = {
+  joinPrevious?: boolean
   cwd?: string | ((message: Message) => string | undefined)
   pending?: boolean
+  results?: ReadonlyMap<string, ToolResultPart>
 }
 
-export function messageWidgets(
-  messages: readonly Message[],
-  app: App,
-  opts: MessageWidgetsOpts = {}
-): MessageWidgets[] {
-  const reasoning = shouldShowReasoning(app)
-  const autoCollapseTools = shouldAutoCollapseTools(app)
-  const collapsed = new Set(app.$.ui.collapsedTools)
-  const copyHistory = getCopyHistory(app)
-  const ret: MessageWidgets[] = []
-  let pendingToolRun:
-    | {
-        id: string
-        items: { cwd?: string; part: ToolCallPart }[]
-        pending?: Accessor<boolean>
-        setPending?: Setter<boolean>
-      }
-    | undefined
-
-  const buildCollapsedGroup = (
-    items: readonly { cwd?: string; part: ToolCallPart }[],
-    pending?: Accessor<boolean>
-  ): (() => Node) => {
-    const history = getToolHistory(app)
-    const reserved = items.map((item) => ({
-      ...item,
-      hint: history?.reserve(),
-    }))
-    return () => {
-      const views = reserved.map(({ cwd, hint, part }) => {
-        const view = new ToolView({
-          call: part,
-          collapsed: collapsed.has(part.name),
-          cwd: cwd ?? process.cwd(),
-          hint,
-          pending,
-          result: results.get(part.id),
-        })
-        if (hint !== undefined) history?.attach(hint, view)
-        return view
-      })
-      return collapsedToolGroup({ pending, views, widgets: app.ctx.widgets })
-    }
-  }
-
-  const flushToolRun = () => {
-    if (!pendingToolRun) return
-    const run = pendingToolRun
-    pendingToolRun = undefined
-    ret.push({
-      id: run.id,
-      setPending: run.setPending,
-      widgets: [buildCollapsedGroup(run.items, run.pending)],
-    })
-  }
+export function indexToolResults(
+  messages: readonly Message[]
+): ReadonlyMap<string, ToolResultPart> {
   // Pre-index tool results by call id. Single pass — tool messages
   // always follow their assistant in the conversation, but the index
   // decouples us from that ordering assumption.
@@ -94,127 +44,131 @@ export function messageWidgets(
     for (const part of m.content) results.set(part.id, part)
   }
 
+  return results
+}
+
+/** Classify the last displayed block without resolving any widget factories. */
+export function endsCompact(message: Message, previous: boolean, reasoning: boolean): boolean {
+  if (message.meta?.visible === false) return previous
+  // Background task notifications and internal markers don't add transcript blocks.
+  if (
+    message.role === "system" &&
+    message.kind === "task" &&
+    Array.isArray(message.content) &&
+    message.content.some((part) => part.type === "meta" && part.tag === "task")
+  )
+    return previous
+  if (
+    message.role === "system" &&
+    !message.kind &&
+    Array.isArray(message.content) &&
+    message.content.length === 1 &&
+    message.content[0].type === "meta" &&
+    (message.content[0].tag === "context-pressure" || message.content[0].tag === "heartbeat")
+  )
+    return previous
+  // A custom renderer may replace the whole message. Conservatively start a new run.
+  if (message.kind || message.role === "user" || message.role === "system") return false
+  if (message.role !== "assistant") return previous
+  for (const part of toParts(message.content)) {
+    if (part.type === "text" && part.text !== "") previous = false
+    else if (
+      part.type === "tool-call" ||
+      (part.type === "reasoning" && part.text !== "" && reasoning)
+    )
+      previous = true
+  }
+  return previous
+}
+
+export function messageWidgets(
+  messages: readonly Message[],
+  app: App,
+  opts: MessageWidgetsOpts = {}
+): MessageWidgets[] {
+  const reasoning = shouldShowReasoning(app)
+  const copyHistory = getCopyHistory(app)
+  let joinPrevious = opts.joinPrevious ?? false
+  const ret: MessageWidgets[] = []
+  const results = opts.results ?? indexToolResults(messages)
+  const collapsedTools = new Set(app.$.ui.collapsedTools)
+
   for (const m of messages) {
     if (m.meta?.visible === false) continue
     m.id ??= uuidv7()
     const cwd = typeof opts.cwd === "function" ? opts.cwd(m) : opts.cwd
     const [pending, setPending] = opts.pending ? signal(true) : []
     const kind = m.kind ?? (m.role === "system" ? "system" : undefined)
-    const custom = kind ? app.ctx.widgets.get("message", { kind, role: m.role }) : undefined
-    if (custom) {
-      flushToolRun()
+    if (m.role === "user" || (kind && app.ctx.widgets.get("message", { kind, role: m.role }))) {
+      joinPrevious = false
       const [message, setMessage] = signal(m)
-      const props = {
-        get message() {
-          return message()
-        },
-      }
       const copy =
-        m.role === "user" || m.role === "assistant" ? copyHistory?.reserve(m.role) : undefined
+        m.role === "user" || m.role === "assistant"
+          ? copyHistory?.reserve(m.role, `${m.id}:msg`)
+          : undefined
+      if (copy) copyHistory?.attach(copy, () => justText(message().content))
       ret.push({
         id: m.id,
         setMessage,
         setPending,
         widgets: [
-          customWidget({
-            defaultBubbleStyle: ["assistant", "user"].includes(m.role)
-              ? (m.role as BubbleStyle)
-              : "default",
-            factory: custom,
-            id: copy?.id,
-            mark: m.role === "user" ? "user" : undefined,
-            onCreate: copy
-              ? () => copyHistory?.attach(copy, () => justText(message().content))
-              : undefined,
-            pending,
-            props,
-          }),
-        ],
-      })
-    } else if (m.role === "user") {
-      flushToolRun()
-      const [message, setMessage] = signal<Message<"user">>(m)
-      const copy = copyHistory?.reserve("user")
-      ret.push({
-        id: m.id,
-        setMessage: (next) => {
-          if (next.role === "user") setMessage(next)
-        },
-        setPending,
-        widgets: [
           () => {
-            const node = userMessage({
-              composer: app.composer,
-              cwd,
-              message,
-              pending,
-            })
-            if (copy) {
-              copyHistory?.attach(copy, () => justText(message().content))
-              node.state.spanId = copy.id
+            const current = message()
+            const currentKind = current.kind ?? (current.role === "system" ? "system" : undefined)
+            const factory = currentKind
+              ? app.ctx.widgets.get("message", { kind: currentKind, role: current.role })
+              : undefined
+            if (factory)
+              return customWidget({
+                defaultBubbleStyle:
+                  current.role === "user" || current.role === "assistant"
+                    ? current.role
+                    : "default",
+                factory,
+                id: copy?.id,
+                mark: current.role === "user" ? "user" : undefined,
+                onCreate: copy
+                  ? () => copyHistory?.attach(copy, () => justText(message().content))
+                  : undefined,
+                pending,
+                props: {
+                  get message() {
+                    return message()
+                  },
+                  get mode() {
+                    return app.state.mode
+                  },
+                },
+              })()
+            if (current.role === "user") {
+              const node = userMessage({
+                composer: app.composer,
+                cwd,
+                message: memo(() => {
+                  const next = message()
+                  return next.role === "user" ? next : current
+                }),
+                pending,
+              })
+              if (copy) {
+                copyHistory?.attach(copy, () => justText(message().content))
+                node.state.spanId = copy.id
+              }
+              return node
             }
-            return node
+            return fragment()
           },
         ],
       })
     } else if (m.role === "assistant") {
-      if (autoCollapseTools) {
-        const widgets: (() => Node)[] = []
-        let localTools: { cwd?: string; part: ToolCallPart }[] = []
-        const flushLocalTools = () => {
-          if (localTools.length === 0) return
-          const batch = localTools
-          localTools = []
-          widgets.push(buildCollapsedGroup(batch, pending))
-        }
-        const flushBeforeInlinePart = () => {
-          if (pendingToolRun && pendingToolRun.id === m.id) {
-            const run = pendingToolRun
-            pendingToolRun = undefined
-            widgets.push(buildCollapsedGroup(run.items, pending))
-          } else {
-            flushToolRun()
-          }
-          flushLocalTools()
-        }
-        for (const part of toParts(m.content)) {
+      const parts = toParts(m.content)
+      if (kind) joinPrevious = false
+      const widgets = parts
+        .map((part, partIndex) => {
           if (part.type === "text" && part.text !== "") {
-            flushBeforeInlinePart()
-            const copy = copyHistory?.reserve("assistant")
-            widgets.push(() => {
-              const node = assistantMessage({ content: part.text, cwd, pending })
-              if (copy) {
-                copyHistory?.attach(copy, () => part.text)
-                node.state.spanId = copy.id
-              }
-              return node
-            })
-          } else if (part.type === "reasoning" && part.text !== "" && reasoning) {
-            flushBeforeInlinePart()
-            widgets.push(() => reasoningMessage({ content: part.text, cwd, pending }))
-          } else if (part.type === "tool-call") {
-            if (widgets.length === 0) {
-              pendingToolRun ??= { id: m.id, items: [], pending, setPending }
-              pendingToolRun.items.push({ cwd, part })
-            } else {
-              localTools.push({ cwd, part })
-            }
-          }
-        }
-        if (widgets.length > 0) {
-          flushLocalTools()
-          ret.push({
-            id: m.id,
-            setPending,
-            widgets,
-          })
-        }
-        continue
-      }
-      const widgets = toParts(m.content)
-        .map((part) => {
-          if (part.type === "text" && part.text !== "") {
-            const copy = copyHistory?.reserve("assistant")
+            joinPrevious = false
+            const copy = copyHistory?.reserve("assistant", `${m.id}:text:${partIndex}`)
+            if (copy) copyHistory?.attach(copy, () => part.text)
             return () => {
               const node = assistantMessage({ content: part.text, cwd, pending })
               if (copy) {
@@ -223,17 +177,32 @@ export function messageWidgets(
               }
               return node
             }
-          } else if (part.type === "reasoning" && part.text !== "" && reasoning)
-            return () => reasoningMessage({ content: part.text, cwd, pending })
-          else if (part.type === "tool-call") {
+          } else if (part.type === "reasoning" && part.text !== "" && reasoning) {
+            const join = joinPrevious
+            joinPrevious = true
+            return () =>
+              reasoningMessage({
+                content: part.text,
+                cwd,
+                join,
+                mode: memo(() => app.state.mode),
+                pending,
+              })
+          } else if (part.type === "tool-call") {
+            const join = joinPrevious
+            joinPrevious = true
             const history = getToolHistory(app)
-            const hint = history?.reserve()
+            const hint = history?.reserve(part.id)
             return () => {
               const view = new ToolView({
                 call: part,
-                collapsed: collapsed.has(part.name),
                 cwd: cwd ?? process.cwd(),
-                hint,
+                join,
+                mode: memo(() =>
+                  app.state.mode === "preview" && collapsedTools.has(part.name)
+                    ? "compact"
+                    : app.state.mode
+                ),
                 pending,
                 result: results.get(part.id),
               })
@@ -243,6 +212,7 @@ export function messageWidgets(
           }
         })
         .filter((w) => w !== undefined)
+      if (kind) joinPrevious = false
       if (widgets.length > 0)
         ret.push({
           id: m.id,
@@ -251,8 +221,34 @@ export function messageWidgets(
         })
     }
   }
-  flushToolRun()
   return ret
+}
+
+function composerMessages(node: SessionNode<"custom" | "state">) {
+  if (node.type === "custom" && node.kind === "composer:messages")
+    return node.data as { messages?: Message[]; cwd?: string }
+}
+
+export function hasSessionNodeWidget(node: SessionNode<"custom" | "state">, app: App): boolean {
+  const state = composerMessages(node)
+  if (state) return state.messages?.some((message) => message.meta?.visible !== false) ?? false
+  return !!sessionNodeWidget(node, app)
+}
+
+function sessionNodeWidget(node: SessionNode<"custom" | "state">, app: App) {
+  return node.type === "custom"
+    ? app.ctx.widgets.get("session:custom", sessionNodeProps(node, app))
+    : app.ctx.widgets.get("session:state", sessionNodeProps(node, app))
+}
+
+function sessionNodeProps<T extends SessionNode<"custom" | "state">>(node: T, app: App) {
+  return {
+    kind: node.kind,
+    get mode() {
+      return app.state.mode
+    },
+    node,
+  }
 }
 
 /** Render immutable timeline records; unregistered kinds stay out of the transcript. */
@@ -262,8 +258,8 @@ export function sessionNodeWidgets(
   opts: Pick<MessageWidgetsOpts, "pending"> = {}
 ): MessageWidgets[] {
   // Handle special messages added by the composer that are user-only
-  if (node.type === "custom" && node.kind === "composer:messages") {
-    const state = node.data as { messages?: Message[]; cwd?: string }
+  const state = composerMessages(node)
+  if (state) {
     if (!state.messages?.length) return []
     return messageWidgets(state.messages, app, {
       cwd: state.cwd ?? app.config.paths.cwd,
@@ -273,15 +269,20 @@ export function sessionNodeWidgets(
 
   // Check for custom widgets for the node kind, and render them if available. Otherwise, skip the node.
   const [pending, setPending] = opts.pending ? signal(true) : []
-  const render = <N extends SessionNode<"custom" | "state">>(
-    record: N,
-    factory: StreamFactory<{ readonly node: N }> | undefined
-  ) => factory && customWidget({ factory, pending, props: { node: record } })
+
   const entry =
     node.type === "custom"
-      ? render(node, app.ctx.widgets.get("session:custom", { kind: node.kind, node }))
-      : render(node, app.ctx.widgets.get("session:state", { kind: node.kind, node }))
+      ? render(node, app.ctx.widgets.get("session:custom", sessionNodeProps(node, app)))
+      : render(node, app.ctx.widgets.get("session:state", sessionNodeProps(node, app)))
+
+  function render<N extends SessionNode<"custom" | "state">>(
+    record: N,
+    factory: StreamFactory<{ readonly node: N; mode: WidgetMode }> | undefined
+  ) {
+    return factory && customWidget({ factory, pending, props: sessionNodeProps(record, app) })
+  }
   if (!entry) return []
+
   return [{ id: node.uuid, setPending, widgets: [entry] }]
 }
 

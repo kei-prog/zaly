@@ -97,7 +97,6 @@ function addTool(
   const view = new ToolView({
     call: { id: `call-${hint}`, name, params, type: "tool-call" },
     cwd: "/tmp/repo",
-    hint,
     result,
   })
   history.attach(hint, view)
@@ -152,6 +151,7 @@ describe("parseAcpPlanEntries & acpAgentState plan sync", () => {
       cwd: "/tmp/repo",
       footer: structuredClone(defaultSettings.ui.footer),
       header: structuredClone(defaultSettings.ui.header),
+      mode: "preview",
       scroll: { below: 0, offset: 0, total: 0 },
       startup: { ready: {} },
       status: "ready",
@@ -558,6 +558,7 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
       cwd: "/tmp/zaly-fork",
       footer: structuredClone(defaultSettings.ui.footer),
       header: structuredClone(defaultSettings.ui.header),
+      mode: "preview",
       scroll: { below: 0, offset: 0, total: 0 },
       startup: { ready: {} },
       status: "ready",

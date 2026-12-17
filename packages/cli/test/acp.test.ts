@@ -368,6 +368,7 @@ rl.on("line", (line) => {
       cwd: dir,
       footer: structuredClone(defaultSettings.ui.footer),
       header: structuredClone(defaultSettings.ui.header),
+      mode: "preview",
       scroll: { below: 0, offset: 0, total: 0 },
       startup: { ready: {} },
       status: "ready",
@@ -401,6 +402,7 @@ rl.on("line", (line) => {
         },
       },
     },
+    state: { mode: "preview" },
   } as unknown as App
 
   const stream = attachStream(app)
@@ -879,6 +881,7 @@ rl.on("line", (line) => {
       cwd: dir,
       footer: structuredClone(defaultSettings.ui.footer),
       header: structuredClone(defaultSettings.ui.header),
+      mode: "preview",
       scroll: { below: 0, offset: 0, total: 0 },
       startup: { ready: {} },
       status: "ready",
@@ -1030,6 +1033,7 @@ rl.on("line", (line) => {
         },
       },
     },
+    state: { mode: "preview" },
   } as unknown as App
 
   const stream = attachStream(app)
@@ -1141,6 +1145,7 @@ rl.on("line", (line) => {
         },
       },
     },
+    state: { mode: "preview" },
   } as unknown as App
 
   const stream = attachStream(app)
@@ -1289,6 +1294,7 @@ rl.on("line", (line) => {
         },
       },
     },
+    state: { mode: "preview" },
   } as unknown as App
   const stream = attachStream(app)
   cleanups.push(() => stream.reset())

@@ -1,7 +1,6 @@
 import type { BashTool, FindTool, GrepTool } from "@zaly/agent"
 import type { ParamsOf } from "@zaly/ai"
 import type { ToolProps } from "@zaly/plugin"
-import type { Node } from "@zaly/tui"
 import type { ToolRenderer } from "./registry.ts"
 
 import { justText } from "@zaly/ai"
@@ -12,16 +11,17 @@ import { code } from "@zaly/tui/widgets/code"
 import { log } from "@zaly/tui/widgets/log"
 import { fragment, show } from "@zaly/tui/widgets/show"
 import { text } from "@zaly/tui/widgets/text"
+import { toolPreview } from "../params.ts"
+import { defaultRenderer } from "./default.ts"
 
 const PREVIEW_LINE_LIMIT = 10
-const ignore = new Set(["limit", "max_columns", "pattern", "paths", "glob"])
+const ignore = new Set(["limit", "max_columns", "pattern", "paths", "glob", "description", "desc"])
 
-export function formatBashCommand(props: Readonly<ToolProps<BashTool>>): string {
+function bashCmd(props: Readonly<ToolProps<BashTool>>) {
   if (props.name === "bash") {
     const p = props.params as Partial<ParamsOf<BashTool>>
     return p.command ?? ""
-  }
-  if (props.name === "find" || props.name === "grep") {
+  } else if (props.name === "find" || props.name === "grep") {
     const p = props.params as Partial<ParamsOf<FindTool | GrepTool>>
     const cmd = [props.name]
     const all = p as Record<string, string | string[] | undefined>
@@ -51,20 +51,6 @@ export function formatBashCommand(props: Readonly<ToolProps<BashTool>>): string 
   return ""
 }
 
-/** Render just the `❯ <command>` syntax-highlighted block (used by viewer error/running states). */
-export function bashCommandBox(props: Readonly<ToolProps<BashTool>>): Node {
-  const command = memo(() => formatBashCommand(props))
-  return show({
-    children: () =>
-      box(
-        { flexDirection: "row", padding: [0, 1], style: "code", width: "fill" },
-        text("❯ ", { flexShrink: 0, style: "primary" }),
-        code({ code: command, lang: "bash", style: false, wrap: "word" })
-      ),
-    when: command,
-  })
-}
-
 /** Result renderer for the `bash` tool.
  *
  *  Two stacked code blocks share the `code` theme backdrop so they
@@ -80,10 +66,48 @@ export function bashCommandBox(props: Readonly<ToolProps<BashTool>>): Node {
  *       being mis-tokenized when the captured text happens to contain
  *       shell-shaped fragments. */
 export const bashRenderer: ToolRenderer<BashTool> = {
-  result(props, opts) {
-    const full = opts?.full === true
-    const command = memo(() => formatBashCommand(props))
-
+  bubble(props) {
+    const c = props.result?.meta?.code ?? 0
+    if (c === 1) return "warn"
+    if (c > 1) return "error"
+  },
+  call(props) {
+    if (props.name !== "bash") return defaultRenderer.call(props)
+    const cmd = memo(() => bashCmd(props))
+    return show(
+      {
+        children: () =>
+          box(
+            { flexDirection: "row" },
+            text(({ style }) => `${style.primary.bold(props.name)}(`),
+            code({
+              code: memo(() => cmd().replaceAll(/\s+/g, " ").trim()),
+              lang: "bash",
+              maxLineLength: 120,
+              style: false,
+            }),
+            text(")", { flexGrow: 1 })
+          ),
+        fallback: () => toolPreview(props.name),
+        when: memo(() => props.mode === "compact" && !!cmd()),
+      },
+      {
+        children: () => text(({ style }) => style.dim(props.desc)),
+        when: memo(() => props.desc),
+      },
+      {
+        children: () =>
+          box(
+            { flexDirection: "row", padding: [0, 1], style: "code", width: "fit" },
+            text("❯ ", { style: "primary", width: 2 }),
+            code({ code: cmd, lang: "bash", style: false, wrap: "word" })
+          ),
+        when: memo(() => props.mode !== "compact" && !props.result && !!cmd()),
+      }
+    )
+  },
+  result(props) {
+    const command = memo(() => bashCmd(props))
     const violations = memo(() => {
       const vv = new Set((props.result?.meta?.violations ?? []).map((v) => v.line))
       if (props.name !== "bash" || !vv.size) return ""
@@ -92,37 +116,26 @@ export const bashRenderer: ToolRenderer<BashTool> = {
       return [`${label} violations:`, ...[...vv].map((v) => `- ${v}`)].join("\n")
     })
 
-    const commandRow = box(
-      { flexDirection: "row", width: full ? "fill" : "fit" },
-      text("❯ ", { flexShrink: 0, style: "primary" }),
-      code({ code: command, lang: "bash", style: false, wrap: full ? "word" : "none" })
-    )
-
     return fragment(
       box(
-        { flexDirection: "column", padding: [0, 1], style: "code", width: full ? "fill" : "fit" },
-        full ? show({ children: () => commandRow, when: command }) : commandRow,
+        { flexDirection: "column", padding: [0, 1], style: "code", width: "fit" },
+        box(
+          { flexDirection: "row", width: "fit" },
+          text("❯ ", { style: "primary", width: 2 }),
+          code({ code: command, lang: "bash", style: false, wrap: "word" })
+        ),
         text({
           content: (ctx) =>
             memo(() => {
               const content = props.result?.content
-              if (!full) {
-                if (!content) return "…"
-                return formatLines(justText(content), {
-                  limit: -PREVIEW_LINE_LIMIT,
-                  maxLineLength: ctx.width,
-                  style: ctx.style.muted,
-                }).join("\n")
-              }
-              if (props.result === undefined) return "…"
-              const raw = justText(content ?? "")
-                .replace(/\r\n/g, "\n")
-                .trimEnd()
-              if (!raw) return ctx.style.quiet("(no output)")
-              return formatLines(raw, { style: ctx.style.muted }).join("\n")
+              if (!content) return "…"
+              return formatLines(justText(content), {
+                limit: -PREVIEW_LINE_LIMIT,
+                maxLineLength: ctx.width,
+                style: ctx.style.muted,
+              }).join("\n")
             }),
-          style: full ? undefined : "muted",
-          wrap: full ? "word" : undefined,
+          style: "muted",
         })
       ),
       show({
@@ -131,4 +144,5 @@ export const bashRenderer: ToolRenderer<BashTool> = {
       })
     )
   },
+  showDescription: false,
 }

@@ -43,6 +43,7 @@ test("alt-u / alt-d jump between user messages aligned at the top of the viewpor
     $: { ui: { collapsedTools: [], reasoning: false } },
     ctx: { widgets: new WidgetCollection() },
     renderer,
+    state: { mode: "preview" },
   } as unknown as App
 
   // Mount and focus a real Input in the footer, matching live Zaly composer focus.
@@ -71,10 +72,7 @@ test("alt-u / alt-d jump between user messages aligned at the top of the viewpor
     await renderer.render()
     await renderer.stream.waitIdle()
 
-    const marks = renderer.stream.getMarks("user")
-    expect(marks).toHaveLength(2)
-
-    // Press Alt+U -> jumps to SECOND PROMPT bubble top (highlight padding on row 0, prompt on row 1)
+    // Press Alt+U -> lazily materializes and jumps to SECOND PROMPT bubble top (highlight padding on row 0, prompt on row 1)
     stdin.send("\x1bu")
     await new Promise((r) => setTimeout(r, 200))
     await renderer.render()
@@ -82,12 +80,14 @@ test("alt-u / alt-d jump between user messages aligned at the top of the viewpor
     expect(stripAnsi(renderer.stream.rows[1] ?? "")).toContain("❯")
     expect(stripAnsi(renderer.stream.rows[1] ?? "")).toContain("SECOND PROMPT")
 
-    // Press Alt+U again -> jumps to FIRST PROMPT bubble top
+    // Press Alt+U again -> lazily materializes and jumps to FIRST PROMPT bubble top
     stdin.send("\x1bu")
     await new Promise((r) => setTimeout(r, 200))
     await renderer.render()
     expect(stripAnsi(renderer.stream.rows[1] ?? "")).toContain("❯")
     expect(stripAnsi(renderer.stream.rows[1] ?? "")).toContain("FIRST PROMPT")
+
+    expect(renderer.stream.getMarks("user")).toHaveLength(2)
 
     // Press Alt+D -> jumps forward to SECOND PROMPT bubble top
     stdin.send("\x1bd")

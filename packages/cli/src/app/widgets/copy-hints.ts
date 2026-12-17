@@ -10,7 +10,28 @@ import { overlay } from "@zaly/tui/widgets/overlay"
 import { text } from "@zaly/tui/widgets/text"
 import { copyEntryKindLabel, normalizeCopyText } from "../copy-history.ts"
 import { extractCopySnippets } from "../copy-snippets.ts"
-import { generateHintLabels } from "./tool-hints.ts"
+
+/** Home-row-first lowercase hint alphabet (matches Vimium / omarex link-hints feel). */
+export const HINT_ALPHABET = "asdfghjklqwertyuiopzxcvbnm"
+
+/**
+ * Generate prefix-free hint labels for `count` targets.
+ * Up to 26 targets use single home-row-first keys; larger sets use 2-key codes.
+ */
+export function generateHintLabels(count: number): string[] {
+  if (count <= 0) return []
+  const chars = HINT_ALPHABET
+  if (count <= chars.length) {
+    return Array.from({ length: count }, (_, i) => chars[i]!)
+  }
+  const labels: string[] = []
+  for (let i = 0; i < chars.length && labels.length < count; i++) {
+    for (let j = 0; j < chars.length && labels.length < count; j++) {
+      labels.push(`${chars[i]!}${chars[j]!}`)
+    }
+  }
+  return labels
+}
 
 export type CopyHintKind = "assistant" | "code" | "command" | "draft" | "user"
 

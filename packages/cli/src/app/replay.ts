@@ -1,107 +1,67 @@
-import type { Session } from "@zaly/agent/session"
+import type { Session, SessionNode } from "@zaly/agent/session"
+import type { Message } from "@zaly/ai"
 import type { App } from "./app.ts"
-import type { MessageWidgets } from "./message.ts"
 
-import { messageWidgets, sessionNodeWidgets } from "./message.ts"
+import { BUILTIN_STATE } from "@zaly/agent/session"
+import { endsCompact, indexToolResults, messageWidgets, sessionNodeWidgets } from "./message.ts"
 import { header } from "./widgets/header.ts"
+import { shouldShowReasoning } from "./widgets/reasoning.ts"
 
 const REPLAY_LIMIT = 200
-const STICKY_TAIL = 20
-
-/** Replay the conversation history for the current session, up to a certain limit. */
-export async function replay(opts: {
+type ReplayOptions = {
   app: App
   session?: Session
   header?: boolean
-  onTail?: () => void
-}): Promise<void> {
-  const { app } = opts
+}
+
+/** Register replay history and paint the first viewport. */
+export async function replay({ app, session, header: showHeader }: ReplayOptions): Promise<void> {
   const { renderer } = app
   const stopped = () => !renderer.running
   if (stopped()) return
-
-  const session = opts.session ?? (await app.ctx.session())
-  if (stopped()) return
-
+  session ??= await app.ctx.session()
   const history = await session.nodes({ timeline: true })
-  const records = history.toReversed()
-  const messages = session.messages.filter((m) => m.meta?.visible !== false).slice(-REPLAY_LIMIT)
-
-  // A resumed session may contain messages from several working directories.
-  const directories = new Map(
-    await Promise.all(
-      messages.map(async (message) => {
-        const node = message.id ? await session.node(message.id) : undefined
-        return [message.id, node?.settings.cwd] as const
-      })
-    )
-  )
-
   if (stopped()) return
+  const records = history.toReversed()
 
-  // Render the welcome message after all async work is done, so that it
-  // doesn't briefly appear and then get replaced by the replayed messages
-  if (opts.header) renderer.stream.append(() => header(app))
+  const messages = session.messages.filter((m) => m.meta?.visible !== false)
+  const results = indexToolResults(messages)
+  const cwd = (message: Message) =>
+    session.node(message)?.settings.cwd ?? session.settings.cwd ?? app.config.paths.cwd
+  const timeline = [...replayRecords(records, messages, shouldShowReasoning(app))]
+  const nativeStart = renderer.terminal.altScreen ? timeline.length : timeline.length - REPLAY_LIMIT
+  if (showHeader) renderer.stream.append(() => header(app), { scrollback: false })
+  for (const [index, { record, message, joinPrevious }] of timeline.entries()) {
+    renderer.stream.append(
+      () =>
+        (message
+          ? messageWidgets([message], app, { cwd, joinPrevious, results })
+          : sessionNodeWidgets(record, app)
+        ).flatMap(({ widgets }) => widgets.map((create) => create())),
+      { revive: true, scrollback: index >= nativeStart }
+    )
+  }
+  if (showHeader || timeline.length) await renderer.render()
+}
 
-  // Match tool calls to results before splitting; the boundary can fall between them.
-  const rendered = new Map(
-    (messages.length
-      ? messageWidgets(messages, app, {
-          cwd: (message) =>
-            directories.get(message.id) ?? session.settings.cwd ?? app.config.paths.cwd,
-          pending: true,
-        })
-      : []
-    ).map((entry) => [entry.id, entry])
-  )
-  // Projected summaries precede the retained tail, unlike the physical compact record.
-  const entries: MessageWidgets[] = records.flatMap((node) => {
-    const entry = node.type === "compact" ? rendered.get(node.uuid) : undefined
-    return entry ? [entry] : []
-  })
-  for (const node of records) {
-    if (node.type === "custom" || node.type === "state") {
-      const sw = sessionNodeWidgets(node, app, { pending: true })
-      if (sw.length) entries.push(...sw)
-    } else if (node.type === "message") {
-      const entry = rendered.get(node.uuid)
-      if (entry) entries.push(entry)
+function* replayRecords(records: SessionNode[], messages: Message[], reasoning: boolean) {
+  const byId = new Map(messages.map((message) => [message.id, message]))
+  let joinPrevious = false
+  // Projected summaries precede the retained tail.
+  for (const record of records) {
+    if (record.type !== "compact") continue
+    const message = byId.get(record.uuid)
+    if (message) yield { joinPrevious: false, message, record }
+  }
+  for (const record of records) {
+    if (record.type === "message") {
+      const message = byId.get(record.uuid)
+      if (!message) continue
+      yield { joinPrevious: joinPrevious && !message.kind, message, record }
+      joinPrevious = endsCompact(message, joinPrevious, reasoning)
+    } else if (record.type === "custom" || record.type === "state") {
+      yield { joinPrevious: false, message: undefined, record }
+      if (record.type === "custom" || record.kind !== BUILTIN_STATE.settings) joinPrevious = false
     }
   }
-
-  const recent = entries.slice(-REPLAY_LIMIT)
-  if (!recent.length) return
-  const tail = recent.slice(-STICKY_TAIL)
-  const tailWidgets = tail.flatMap(({ widgets }) => widgets)
-  const nodes = recent.slice(0, -STICKY_TAIL).flatMap(({ widgets, setPending }) => {
-    setPending?.(false)
-    return widgets
-  })
-
-  // Render the tail first with sticky:true, so that the end state is visible immediately
-  for (const node of tailWidgets) renderer.stream.append(node)
-
-  // Wait for initial tail render
-  await renderer.render()
-  opts.onTail?.() // signal caller that the tail is rendered
-
-  // Now stream all the other nodes and yield to the event loop between each append,
-  // so that the UI doesn't block
-  for (const node of nodes) {
-    if (stopped()) return
-    renderer.stream.append(node)
-    // oxlint-disable-next-line no-await-in-loop
-    await new Promise((resolve) => setImmediate(resolve))
-  }
-
-  if (stopped()) return
-
-  // Wait for render so that pending states are still at the bottom
-  await renderer.render()
-
-  // Flush pending nodes in the stream
-  for (const { setPending } of tail) setPending?.(false)
-
-  // Wait for final render so that pending states update in the UI
-  await renderer.render()
 }

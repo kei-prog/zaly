@@ -44,6 +44,8 @@ export class CopyHistory {
   #turn = 0
   #entries: CopyHistoryEntry[] = []
   #byId = new Map<string, CopyHistoryEntry>()
+  #byKey = new Map<string, CopyReservation>()
+  #keyById = new Map<string, string>()
   #rev = signal(0)
 
   get revision(): number {
@@ -54,15 +56,24 @@ export class CopyHistory {
     this.#rev.set((n) => n + 1)
   }
 
-  reserve(kind: CopyEntryKind): CopyReservation {
+  reserve(kind: CopyEntryKind, key?: string): CopyReservation {
+    if (key) {
+      const existing = this.#byKey.get(key)
+      if (existing) return existing
+    }
     const seq = this.#next++
     if (kind === "user") this.#turn += 1
-    return {
+    const reservation: CopyReservation = {
       id: `copy-${seq}`,
       kind,
       seq,
       turn: this.#turn,
     }
+    if (key) {
+      this.#byKey.set(key, reservation)
+      this.#keyById.set(reservation.id, key)
+    }
+    return reservation
   }
 
   attach(reservation: CopyReservation, getText: () => string): CopyHistoryEntry {
@@ -83,7 +94,14 @@ export class CopyHistory {
     this.#byId.set(entry.id, entry)
     if (this.#entries.length > MAX_HISTORY) {
       const removed = this.#entries.shift()
-      if (removed) this.#byId.delete(removed.id)
+      if (removed) {
+        this.#byId.delete(removed.id)
+        const removedKey = this.#keyById.get(removed.id)
+        if (removedKey) {
+          this.#keyById.delete(removed.id)
+          this.#byKey.delete(removedKey)
+        }
+      }
     }
     this.touch()
     return entry
@@ -184,6 +202,8 @@ export class CopyHistory {
     this.#turn = 0
     this.#entries = []
     this.#byId.clear()
+    this.#byKey.clear()
+    this.#keyById.clear()
     this.touch()
   }
 }

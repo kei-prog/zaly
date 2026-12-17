@@ -1,4 +1,4 @@
-import type { Node } from "@zaly/tui"
+import type { Node, StreamAppendOptions } from "@zaly/tui"
 import type { App } from "../src/app/app.ts"
 
 import { Session } from "@zaly/agent/session"
@@ -6,7 +6,7 @@ import { justText } from "@zaly/ai"
 import { WidgetCollection } from "@zaly/plugin/widgets"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx } from "@zaly/tui"
-import { expect, test } from "vitest"
+import { expect, test, vi } from "vitest"
 import { replay } from "../src/app/replay.ts"
 
 function widgets() {
@@ -29,23 +29,26 @@ function widgets() {
   return ret
 }
 
-async function renderSession(session: Session, collection = widgets()) {
+async function renderSession(session: Session, collection = widgets(), fullscreen = false) {
   const nodes: Node[] = []
   const sticky: number[] = []
   const app = {
     ctx: { widgets: collection },
     $: { ui: { reasoning: false, collapsedTools: [] } },
+    state: { mode: "preview" },
     config: { paths: { cwd: process.cwd() } },
     renderer: {
       running: true,
+      terminal: { altScreen: fullscreen },
       render: async () => {
         sticky.push(nodes.filter((node) => node.state.sticky).length)
       },
       stream: {
-        append: (create: () => Node) => {
-          const node = create()
-          nodes.push(node)
-          return node
+        append: (create: () => Node | readonly Node[], opts?: StreamAppendOptions) => {
+          if (opts?.scrollback === false && !fullscreen) return
+          if (fullscreen && nodes.length) return
+          const result = create()
+          nodes.push(...(Array.isArray(result) ? result : [result as Node]))
         },
         waitIdle: async () => {},
       },
@@ -83,7 +86,7 @@ test("replay interleaves kind messages with custom records and each state change
     await session.setState("plain", { label: "state-two" })
     const result = await renderSession(session)
     expect(result.output).toEqual(["❯ first", "● state-one", "● custom", "● second", "● state-two"])
-    expect(result.sticky).toEqual([5, 5, 0])
+    expect(result.sticky).toEqual([0])
     expect(result.pending).toBe(false)
   } finally {
     await session.close()
@@ -104,7 +107,7 @@ test("replay renders sessions with no model messages", async () => {
   }
 })
 
-test("replay limits visible timeline entries and retains a sticky tail for bare plugin nodes", async () => {
+test("replay marks only the latest 200 entries for native scrollback", async () => {
   const session = await Session.load()
   try {
     for (let i = 0; i < 225; i++)
@@ -114,8 +117,47 @@ test("replay limits visible timeline entries and retains a sticky tail for bare 
     expect(new Set(result.output)).toEqual(
       new Set(Array.from({ length: 200 }, (_, i) => `● entry-${i + 25}`))
     )
-    expect(result.sticky).toEqual([20, 20, 0])
+    expect(result.sticky).toEqual([0])
     expect(result.pending).toBe(false)
+  } finally {
+    await session.close()
+  }
+})
+
+test("fullscreen replay registers the whole timeline without creating its widgets", async () => {
+  const session = await Session.load()
+  const collection = widgets()
+  let rendered = 0
+  collection.register({
+    kind: "deferred",
+    render: () => String(++rendered),
+    type: "session:custom",
+  })
+  const lookup = vi.spyOn(collection, "get")
+  const options: StreamAppendOptions[] = []
+  const app = {
+    $: { ui: { collapsedTools: [], reasoning: false } },
+    state: { mode: "preview" },
+    ctx: { widgets: collection },
+    renderer: {
+      render: async () => {},
+      running: true,
+      stream: {
+        append: (_create: () => Node | readonly Node[], opts: StreamAppendOptions) => {
+          options.push(opts)
+        },
+      },
+      terminal: { altScreen: true },
+    },
+  } as unknown as App
+  try {
+    for (let i = 0; i < 225; i++) await session.addCustom({ kind: "deferred", data: {} })
+    await replay({ app, session })
+    expect(
+      options.filter((opts) => opts.revive && opts.scrollback === false).length
+    ).toBeGreaterThanOrEqual(225)
+    expect(lookup).not.toHaveBeenCalled()
+    expect(rendered).toBe(0)
   } finally {
     await session.close()
   }
@@ -154,7 +196,7 @@ test("replay projects compaction summaries before the tail without rendering che
   }
 })
 
-test("tool results remain paired across the interleaved sticky-tail boundary", async () => {
+test("tool results remain paired across the interleaved replay entries", async () => {
   const session = await Session.load()
   try {
     await session.add({
@@ -185,7 +227,11 @@ test("tool results remain paired across the interleaved sticky-tail boundary", a
     const result = await renderSession(session)
     expect(result.output).toHaveLength(21)
     expect(result.output.join("\n")).toContain("written body")
-    expect(result.sticky).toEqual([20, 20, 0])
+    expect(result.sticky).toEqual([0])
+
+    const fullscreen = await renderSession(session, widgets(), true)
+    expect(fullscreen.output).toHaveLength(1)
+    expect(fullscreen.output[0]).toContain("written body")
   } finally {
     await session.close()
   }

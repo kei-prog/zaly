@@ -810,7 +810,7 @@ export class Stream extends Surface<StreamEvents> {
     constructor(renderer: Renderer, opts?: Partial<StreamOptions>);
     // (undocumented)
     get active(): boolean;
-    append<N extends Node>(node: () => N): N;
+    append(create: () => Node | readonly Node[], input?: StreamAppendOptions): void;
     // (undocumented)
     get bounds(): {
         top: number;
@@ -862,6 +862,12 @@ export class Stream extends Surface<StreamEvents> {
     protected unmountAll(): void;
     waitIdle(): Promise<void>;
 }
+
+// @public (undocumented)
+export type StreamAppendOptions = {
+    scrollback?: boolean;
+    revive?: boolean;
+};
 
 // @public (undocumented)
 export type StreamSpan = {

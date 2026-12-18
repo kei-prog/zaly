@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test, vi } from "vitest"
 import { Terminal } from "../../src/renderer/terminal.ts"
 import { MockReader, MockWriter } from "./mock.ts"
 
@@ -82,6 +82,42 @@ describe("Terminal OSC output", () => {
     terminal.setTitle("first\x07second\x1b[31m")
     terminal.notify("first\nsecond\u009c")
     expect(stdout.all).toBe("\x1b]2;first second [31m\x1b\\\x1b]9;first second \x1b\\")
+  })
+})
+
+describe("Terminal progress (OSC 9;4)", () => {
+  const loading = "\x1b]9;4;3\x1b\\"
+  const count = (out: string, seq: string) => out.split(seq).length - 1
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  test("re-sends an active state every 2s, not on every 100ms tick", () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    const { stdout, terminal } = makeTerminal()
+    terminal.start()
+    stdout.clear()
+    terminal.setProgress("loading")
+    expect(count(stdout.all, loading)).toBe(1)
+    vi.advanceTimersByTime(1900)
+    expect(count(stdout.all, loading)).toBe(1)
+    vi.advanceTimersByTime(100)
+    expect(count(stdout.all, loading)).toBe(2)
+    // Stays well inside the ~15s after which terminals drop a stale indicator.
+    vi.advanceTimersByTime(12_000)
+    expect(count(stdout.all, loading)).toBe(8)
+  })
+
+  test("stops re-sending once progress is cleared", () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    const { stdout, terminal } = makeTerminal()
+    terminal.start()
+    terminal.setProgress("loading")
+    terminal.setProgress()
+    stdout.clear()
+    vi.advanceTimersByTime(10_000)
+    expect(stdout.all).toBe("")
   })
 })
 

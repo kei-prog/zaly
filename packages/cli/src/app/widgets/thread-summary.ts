@@ -3,12 +3,15 @@ import type { StyleBuilder } from "@zaly/tui/style"
 import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { PlanEntry } from "../../types.ts"
 import type { App } from "../app.ts"
-import type { ThreadSummaryMode, ThreadSummarySnapshot } from "../thread-summary.ts"
+import type {
+  ThreadSummaryAlert,
+  ThreadSummaryMode,
+  ThreadSummarySnapshot,
+} from "../thread-summary.ts"
 
 import { stringWidth, truncateAnsi, wrapAnsi } from "@zaly/shared/ansi"
 import { effect, memo, signal, untrack } from "@zaly/tui"
 import { box } from "@zaly/tui/widgets/box"
-import { divider } from "@zaly/tui/widgets/divider"
 import { overlay } from "@zaly/tui/widgets/overlay"
 import { show } from "@zaly/tui/widgets/show"
 import { spinner } from "@zaly/tui/widgets/spinner"
@@ -21,21 +24,22 @@ import {
 
 const MIN_AUTO_COLS = 64
 const MIN_AUTO_ROWS = 12
-const MIN_EXPANDED_ROWS = 10
+const MIN_EXPANDED_ROWS = 8
 const MIN_UI_RESERVE_ROWS = 6
-const EXPANDED_CHROME_ROWS = 6
-const MIN_AUTO_EXPANDED_HEIGHT = EXPANDED_CHROME_ROWS + 4
-const MIN_COMPACT_WIDTH = 24
-const MAX_COMPACT_WIDTH = 84
-const COMPACT_WIDTH_RATIO = 0.56
-const MIN_EXPANDED_WIDTH = 30
-const PREFERRED_MIN_EXPANDED_WIDTH = 62
-const MAX_EXPANDED_WIDTH = 96
-const EXPANDED_WIDTH_RATIO = 0.62
+const EXPANDED_VERTICAL_MARGIN = 2
+const MIN_AUTO_EXPANDED_HEIGHT = 4
+const MIN_COMPACT_WIDTH = 20
+const MAX_COMPACT_WIDTH = 44
+const COMPACT_WIDTH_RATIO = 0.36
+const MIN_EXPANDED_WIDTH = 24
+const PREFERRED_MIN_EXPANDED_WIDTH = 36
+const MAX_EXPANDED_WIDTH = 52
+const EXPANDED_WIDTH_RATIO = 0.42
+const MAX_VISIBLE_STEPS = 5
 const MAX_ITEM_WRAP_LINES = 2
 const HUD_Z_INDEX = 40
 
-/** Compute compact pill max display width so it stays readable without crowding the left stream. */
+/** Compute compact pill max display width so it stays quiet in the top-right corner. */
 export function computeCompactHudWidth(cols: number): number {
   const safeCols = cols > 0 ? cols : 80
   return Math.max(
@@ -44,7 +48,7 @@ export function computeCompactHudWidth(cols: number): number {
   )
 }
 
-/** Compute expanded card width scaling with terminal width while keeping left-side context visible. */
+/** Compute expanded HUD max display width so it fits cleanly without crowding the stream. */
 export function computeExpandedHudWidth(cols: number): number {
   const safeCols = cols > 0 ? cols : 80
   const maxSafe = Math.max(MIN_EXPANDED_WIDTH, safeCols - 4)
@@ -68,6 +72,47 @@ function formatPlanIcon(status: PlanEntry["status"], style: StyleBuilder): strin
     }
     default: {
       return style.dim("○")
+    }
+  }
+}
+
+function formatStepBody(
+  status: PlanEntry["status"],
+  style: StyleBuilder
+): ((line: string) => string) | undefined {
+  switch (status) {
+    case "completed":
+    case "skipped": {
+      return (line) => style.dim(line)
+    }
+    case "failed": {
+      return (line) => style.error(line)
+    }
+    case "pending": {
+      return (line) => style.muted(line)
+    }
+    default: {
+      return undefined
+    }
+  }
+}
+
+function formatAlertStyle(
+  kind: ThreadSummaryAlert["kind"],
+  style: StyleBuilder
+): { color: (s: string) => string; glyph: string } {
+  switch (kind) {
+    case "error": {
+      return { color: (s) => style.error(s), glyph: "!" }
+    }
+    case "question": {
+      return { color: (s) => style.warn(s), glyph: "?" }
+    }
+    case "watching": {
+      return { color: (s) => style.accent(s), glyph: "…" }
+    }
+    default: {
+      return { color: (s) => style.warn(s), glyph: "!" }
     }
   }
 }
@@ -139,7 +184,54 @@ type ExpandedRow =
       maxLines: number
       prefix: string
       priority: number
+      suffixPlain?: string
+      suffixStyled?: string
+      wrappable?: boolean
     }
+
+export type ExpandedHudLayout = {
+  bodyLines: string[]
+  headerLines: string[]
+}
+
+function formatHeaderLines(
+  row: Extract<ExpandedRow, { kind: "item" }>,
+  headerWidth: number,
+  style: StyleBuilder
+): string[] {
+  const safeWidth = Math.max(8, headerWidth)
+  const clean = row.body.replace(/\s+/g, " ").trim()
+  const suffixPlain = row.suffixPlain ?? ""
+  const suffixStyled = row.suffixStyled ?? ""
+  const suffixWidth = stringWidth(suffixPlain)
+  const format = row.formatBody ?? ((line: string) => style.bold(line))
+
+  if (row.maxLines <= 1 || stringWidth(clean) + suffixWidth <= safeWidth) {
+    const textWidth = Math.max(4, safeWidth - suffixWidth)
+    return [fitWide(`${format(fitWide(clean, textWidth))}${suffixStyled}`, safeWidth)]
+  }
+
+  let wrapped = wrapBodyText(clean, safeWidth, row.maxLines)
+  if (
+    wrapped.length === 1 &&
+    suffixWidth > 0 &&
+    stringWidth(wrapped[0]!) + suffixWidth > safeWidth
+  ) {
+    wrapped = wrapBodyText(clean, Math.max(4, safeWidth - suffixWidth), row.maxLines)
+  }
+
+  return wrapped.map((line, idx) => {
+    const isLast = idx === wrapped.length - 1
+    if (!isLast || suffixWidth === 0) {
+      return fitWide(format(line), safeWidth)
+    }
+    const lastText =
+      stringWidth(line) + suffixWidth > safeWidth
+        ? fitWide(line, Math.max(4, safeWidth - suffixWidth))
+        : line
+    return fitWide(`${format(lastText)}${suffixStyled}`, safeWidth)
+  })
+}
 
 function formatPrefixedLines(
   row: Extract<ExpandedRow, { kind: "item" }>,
@@ -161,66 +253,54 @@ function buildCompactLine(
   maxWidth: number
 ): string {
   const badgeColor = style.add(snapshot.badge.color)
-  const hasProgressInLabel = /\d+\/\d+/.test(snapshot.badge.label)
-  const badgeFullLabel =
-    snapshot.stepsProgress && !hasProgressInLabel
-      ? `${snapshot.badge.label} ${snapshot.stepsProgress.done}/${snapshot.stepsProgress.total}`
-      : snapshot.badge.label
-  const badgeText = badgeColor.bold(badgeFullLabel)
-  const hint = style.dim("Alt-s")
-  const sep = style.dim("│")
+  const fixedPrefix = snapshot.phase === "working" ? "" : `${badgeColor(snapshot.badge.icon)} `
 
-  const fixedPrefix =
-    snapshot.phase === "working"
-      ? `${badgeText} ${sep} `
-      : `${badgeColor(snapshot.badge.icon)} ${badgeText} ${sep} `
-  const suffix = `  ${hint}`
-  const available = Math.max(8, maxWidth - stringWidth(fixedPrefix) - stringWidth(suffix))
-
-  let detail = snapshot.goal
-  if (snapshot.phase === "waiting" && snapshot.nextAction && snapshot.nextAction !== "残作業なし") {
-    detail = `${snapshot.goal} · ${snapshot.nextAction}`
-  } else if (snapshot.phase === "working" && snapshot.activeTool) {
-    detail = `${snapshot.goal} · ${snapshot.activeTool}`
+  const suffixParts: string[] = []
+  if (snapshot.stepsProgress) {
+    suffixParts.push(style.dim(` ${snapshot.stepsProgress.done}/${snapshot.stepsProgress.total}`))
   }
+  if (snapshot.alert) {
+    suffixParts.push(badgeColor(` · ${snapshot.badge.label}`))
+  }
+  const suffix = suffixParts.join("")
 
-  return `${fixedPrefix}${fitWide(detail, available)}${suffix}`
+  const available = Math.max(8, maxWidth - stringWidth(fixedPrefix) - stringWidth(suffix))
+  return `${fixedPrefix}${fitWide(snapshot.goal, available)}${suffix}`
 }
 
-export function buildExpandedLines(
+export function buildExpandedLayout(
   snapshot: ThreadSummarySnapshot,
   style: StyleBuilder,
   innerWidth: number,
-  maxBodyRows: number
-): string[] {
+  maxTotalRows: number
+): ExpandedHudLayout {
   const safeInnerWidth = Math.max(10, innerWidth)
+  const safeMaxRows = Math.max(1, maxTotalRows)
   const fit = (s: string) => fitWide(s, safeInnerWidth)
-  const rows: ExpandedRow[] = []
+  const headerWidth = Math.max(8, safeInnerWidth - 2) // leading 1-cell status icon + 1-cell gap
 
-  // 1. Goal line
-  rows.push({
+  const progressPlain = snapshot.stepsProgress
+    ? ` ${snapshot.stepsProgress.done}/${snapshot.stepsProgress.total}`
+    : ""
+  const goalRow: Extract<ExpandedRow, { kind: "item" }> = {
     body: snapshot.goal,
     formatBody: (line) => style.bold(line),
     kind: "item",
     maxLines: 1,
-    prefix: `${style.dim("目的")} `,
+    prefix: "",
     priority: 2,
-  })
+    suffixPlain: progressPlain,
+    suffixStyled: progressPlain ? style.dim(progressPlain) : "",
+    wrappable: true,
+  }
 
-  // Budget remaining rows cleanly across steps, highlights, links, and nextAction.
-  const reservedTail = 1 + (snapshot.links.length > 0 ? 1 : 0) // nextAction + optional links
-  let remaining = Math.max(0, maxBodyRows - rows.length - reservedTail)
+  const bodyRows: ExpandedRow[] = []
+  const reservedTail = snapshot.alert ? 1 : 0
+  let remaining = Math.max(0, safeMaxRows - 1 - reservedTail)
 
-  // 2. Plan checklist (when available)
-  if (snapshot.steps.length > 0 && remaining >= 2) {
-    const progress = snapshot.stepsProgress
-      ? ` (${snapshot.stepsProgress.done}/${snapshot.stepsProgress.total})`
-      : ""
-    rows.push({ kind: "literal", text: fit(style.muted(`進行${progress}`)) })
-    remaining -= 1
-
-    const maxSteps = Math.min(snapshot.steps.length, Math.max(1, Math.min(5, remaining)))
-    // Prefer showing active/pending steps when list is longer than budget.
+  // 1. Implementation checklist when plan/steps exist; otherwise user's recent conversation topics.
+  if (snapshot.steps.length > 0 && remaining > 0) {
+    const maxSteps = Math.min(snapshot.steps.length, Math.min(MAX_VISIBLE_STEPS, remaining))
     let visibleSteps = snapshot.steps.slice(0, maxSteps)
     if (snapshot.steps.length > maxSteps) {
       const focusIdx = snapshot.steps.findIndex(
@@ -234,95 +314,123 @@ export function buildExpandedLines(
     for (const step of visibleSteps) {
       const icon = formatPlanIcon(step.status, style)
       const isActive = step.status === "in_progress" || step.status === "failed"
-      rows.push({
+      bodyRows.push({
         body: step.content,
-        formatBody: step.status === "completed" ? (line) => style.dim(line) : undefined,
+        formatBody: formatStepBody(step.status, style),
         kind: "item",
         maxLines: 1,
         prefix: `  ${icon} `,
         priority: isActive ? 3 : 5,
+        wrappable: isActive,
       })
       remaining -= 1
     }
     if (snapshot.steps.length > visibleSteps.length && remaining > 0) {
-      rows.push({
+      bodyRows.push({
         kind: "literal",
         text: fit(style.dim(`  … 他 ${snapshot.steps.length - visibleSteps.length} 件`)),
       })
       remaining -= 1
     }
-  }
-
-  // 3. Key highlights / changes
-  if (snapshot.highlights.length > 0 && remaining >= 2) {
-    const statParts: string[] = []
-    if (snapshot.stats.turns > 0) statParts.push(`${snapshot.stats.turns}T`)
-    if (snapshot.stats.edits > 0) statParts.push(`${snapshot.stats.edits} edits`)
-    const statSuffix = statParts.length > 0 ? ` (${statParts.join(" · ")})` : ""
-    rows.push({ kind: "literal", text: fit(style.muted(`要点・変更${statSuffix}`)) })
-    remaining -= 1
-
-    const maxHighlights = Math.min(snapshot.highlights.length, Math.max(1, remaining))
-    for (let i = 0; i < maxHighlights; i++) {
-      rows.push({
-        body: snapshot.highlights[i]!,
+  } else if (remaining > 0) {
+    const showActiveTool = snapshot.phase === "working" && Boolean(snapshot.activeTool)
+    const topicBudget = showActiveTool ? Math.max(0, remaining - 1) : remaining
+    const visibleTopics =
+      topicBudget > 0
+        ? snapshot.userTopics.slice(-Math.min(snapshot.userTopics.length, topicBudget))
+        : []
+    for (let i = 0; i < visibleTopics.length; i++) {
+      const isLatest = i === visibleTopics.length - 1
+      bodyRows.push({
+        body: visibleTopics[i]!,
+        formatBody: isLatest ? undefined : (line) => style.muted(line),
         kind: "item",
         maxLines: 1,
-        prefix: `  ${style.dim("•")} `,
+        prefix: `  ${style.dim("›")} `,
+        priority: isLatest ? 3 : 4,
+      })
+      remaining -= 1
+    }
+    if (showActiveTool && snapshot.activeTool && remaining > 0) {
+      bodyRows.push({
+        body: snapshot.activeTool,
+        formatBody: (line) => style.dim(line),
+        kind: "item",
+        maxLines: 1,
+        prefix: `  ${style.info("▸")} `,
         priority: 4,
       })
       remaining -= 1
     }
   }
 
-  // 4. Related links / PRs
-  if (snapshot.links.length > 0) {
-    rows.push({
-      body: snapshot.links.join(" · "),
-      formatBody: (line) => style.info(line),
+  // 2. Single-line alert only when user action / attention is required.
+  if (snapshot.alert && safeMaxRows >= 2) {
+    const alertStyle = formatAlertStyle(snapshot.alert.kind, style)
+    bodyRows.push({
+      body: snapshot.alert.text,
+      formatBody: alertStyle.color,
       kind: "item",
       maxLines: 1,
-      prefix: `${style.dim("関連")} `,
-      priority: 6,
+      prefix: `  ${alertStyle.color(alertStyle.glyph)} `,
+      priority: 1,
+      wrappable: true,
     })
   }
 
-  // 5. Next action / remaining work
-  const nextStyle = style.add(snapshot.badge.color)
-  rows.push({
-    body: snapshot.nextAction,
-    formatBody: (line) => nextStyle(line),
-    kind: "item",
-    maxLines: 1,
-    prefix: `${style.dim("残り")} `,
-    priority: 1,
-  })
-
-  // Spend surplus vertical budget on wrapping overflowing items (up to 2 lines each)
-  // in priority order so long Japanese labels stay readable without exceeding maxBodyRows.
-  let extraRows = Math.max(0, maxBodyRows - rows.length)
+  // Spend surplus vertical budget on wrapping key overflowing items (alert, goal, active step)
+  // up to 2 lines each while keeping history lists crisp at 1 line per item.
+  let extraRows = Math.max(0, safeMaxRows - (1 + bodyRows.length))
   if (extraRows > 0) {
-    const wrappable = rows
-      .filter((row): row is Extract<ExpandedRow, { kind: "item" }> => row.kind === "item")
-      .toSorted((a, b) => a.priority - b.priority)
-    for (const row of wrappable) {
+    const wrappable: {
+      availableWidth: number
+      row: Extract<ExpandedRow, { kind: "item" }>
+    }[] = [
+      { availableWidth: headerWidth, row: goalRow },
+      ...bodyRows
+        .filter(
+          (row): row is Extract<ExpandedRow, { kind: "item" }> =>
+            row.kind === "item" && row.wrappable === true
+        )
+        .map((row) => ({
+          availableWidth: Math.max(8, safeInnerWidth - stringWidth(row.prefix)),
+          row,
+        })),
+    ].toSorted((a, b) => a.row.priority - b.row.priority)
+
+    for (const { availableWidth, row } of wrappable) {
       if (extraRows <= 0) break
-      const bodyWidth = Math.max(8, safeInnerWidth - stringWidth(row.prefix))
-      if (stringWidth(row.body.replace(/\s+/g, " ").trim()) <= bodyWidth) continue
+      const textWidth =
+        stringWidth(row.body.replace(/\s+/g, " ").trim()) + stringWidth(row.suffixPlain ?? "")
+      if (textWidth <= availableWidth) continue
       row.maxLines = MAX_ITEM_WRAP_LINES
       extraRows -= 1
     }
   }
 
-  const lines: string[] = []
-  for (const row of rows) {
+  const headerLines = formatHeaderLines(goalRow, headerWidth, style)
+  const bodyLines: string[] = []
+  for (const row of bodyRows) {
     if (row.kind === "literal") {
-      lines.push(row.text)
+      bodyLines.push(row.text)
     } else {
-      lines.push(...formatPrefixedLines(row, safeInnerWidth))
+      bodyLines.push(...formatPrefixedLines(row, safeInnerWidth))
     }
   }
-  return lines
+  return { bodyLines, headerLines }
+}
+
+export function buildExpandedLines(
+  snapshot: ThreadSummarySnapshot,
+  style: StyleBuilder,
+  innerWidth: number,
+  maxTotalRows: number
+): string[] {
+  const { bodyLines, headerLines } = buildExpandedLayout(snapshot, style, innerWidth, maxTotalRows)
+  const badgeColor = style.add(snapshot.badge.color)
+  const iconPrefix = `${badgeColor(snapshot.badge.icon)} `
+  const prefixedHeader = headerLines.map((line, idx) => `${idx === 0 ? iconPrefix : "  "}${line}`)
+  return [...prefixedHeader, ...bodyLines]
 }
 
 export class ThreadSummaryController {
@@ -364,7 +472,7 @@ export class ThreadSummaryController {
     )
   }
 
-  /** Toggle between expanded card and compact pill (or force-open expanded when auto-hidden/off). */
+  /** Toggle between expanded view and compact pill (or force-open expanded when auto-hidden/off). */
   toggle(): ThreadSummaryMode {
     const cur = this.#mode.get()
     if (cur === "hidden" || cur === "compact") {
@@ -479,7 +587,7 @@ export class ThreadSummaryController {
     if (cols < MIN_AUTO_COLS || rows < MIN_AUTO_ROWS) return false
     if (mode === "expanded") {
       const reserve = this.#uiReserve ? this.#uiReserve() : MIN_UI_RESERVE_ROWS
-      if (rows - reserve < MIN_AUTO_EXPANDED_HEIGHT) return false
+      if (rows - reserve - EXPANDED_VERTICAL_MARGIN < MIN_AUTO_EXPANDED_HEIGHT) return false
     }
     const current = this.#snap ? this.#snap() : this.snapshot()
     return current.phase !== "idle" || current.steps.length > 0
@@ -496,6 +604,19 @@ export class ThreadSummaryController {
     this.#uiReserve = uiReserve
     const isExpanded = memo(() => this.#mode.get() === "expanded")
     const isWorking = memo(() => snap().phase === "working")
+    const maxTotalRows = memo(() =>
+      Math.max(1, this.#rows.get() - uiReserve() - EXPANDED_VERTICAL_MARGIN)
+    )
+    const hasBody = memo(() => {
+      if (maxTotalRows() <= 1) return false
+      const current = snap()
+      return (
+        current.steps.length > 0 ||
+        current.userTopics.length > 0 ||
+        current.alert !== undefined ||
+        (current.phase === "working" && current.activeTool !== undefined)
+      )
+    })
 
     const visible = memo(() => {
       const mode = this.#mode.get()
@@ -507,11 +628,12 @@ export class ThreadSummaryController {
       return this.#canAutoShow(mode)
     })
 
-    const compactView = (): Node =>
-      box(
+    const compactView = (): Node => {
+      const pill = box(
         {
           flexDirection: "row",
           gap: 1,
+          maxWidth: computeCompactHudWidth(this.#cols.get()),
           padding: [0, 1],
           style: "overlay",
           width: "fit",
@@ -535,71 +657,77 @@ export class ThreadSummaryController {
           { wrap: "none" }
         )
       )
+      effect(() => {
+        pill.state.maxWidth = computeCompactHudWidth(this.#cols.get())
+      })
+      return pill
+    }
 
     const expandedView = (): Node => {
       const card = box(
         {
-          border: "rounded",
-          borderStyle: "border",
-          borderTitle: memo(() => {
-            const current = snap()
-            return `${current.badge.icon} ${current.badge.label}`
-          }),
-          borderTitleAlign: "right",
-          borderTitleStyle: snap().badge.color,
           flexDirection: "column",
+          maxWidth: computeExpandedHudWidth(this.#cols.get()),
           padding: [0, 1],
           style: "overlay",
-          width: computeExpandedHudWidth(this.#cols.get()),
+          width: "fit",
         },
         box(
-          { flexDirection: "row", gap: 1, width: "fill" },
-          show({
-            children: () =>
-              spinner({
-                color: memo(() => snap().badge.color),
-                frames: "circle",
-                running: isWorking,
-              }),
-            when: isWorking,
-          }),
-          text(({ style }) => style.primary.bold("Thread Summary"), {
-            flexGrow: 1,
-            wrap: "none",
-          }),
+          { flexDirection: "row", gap: 1, width: "fit" },
+          show(
+            {
+              children: () =>
+                spinner({
+                  color: memo(() => snap().badge.color),
+                  frames: "circle",
+                  running: isWorking,
+                }),
+              when: isWorking,
+            },
+            {
+              children: () =>
+                text(
+                  ({ style }) => {
+                    const current = snap()
+                    return style.add(current.badge.color)(current.badge.icon)
+                  },
+                  { wrap: "none" }
+                ),
+              when: memo(() => !isWorking()),
+            }
+          ),
           text(
             ({ style }) => {
-              const s = snap().stats
-              if (s.turns === 0 && s.tools === 0) return ""
-              return style.dim(`${s.turns}T · ${s.tools} tools`)
+              const innerWidth = Math.max(12, computeExpandedHudWidth(this.#cols.get()) - 2)
+              return buildExpandedLayout(
+                snap(),
+                style,
+                innerWidth,
+                maxTotalRows()
+              ).headerLines.join("\n")
             },
-            { flexShrink: 0, wrap: "none" }
+            { wrap: "none" }
           )
         ),
-        divider({ style: "border" }),
-        text(
-          ({ style }) => {
-            const cols = this.#cols.get()
-            const rows = this.#rows.get()
-            const cardWidth = computeExpandedHudWidth(cols)
-            const innerWidth = Math.max(16, cardWidth - 4) // 2 border + 2 horizontal padding
-            const maxBodyRows = Math.max(2, rows - uiReserve() - EXPANDED_CHROME_ROWS)
-            return buildExpandedLines(snap(), style, innerWidth, maxBodyRows).join("\n")
-          },
-          { wrap: "none" }
-        ),
-        divider({ style: "border" }),
-        text(
-          ({ style }) => {
-            const innerWidth = Math.max(16, computeExpandedHudWidth(this.#cols.get()) - 4)
-            return truncateAnsi(style.dim("Alt-s 畳む · /summary copy · /summary off"), innerWidth)
-          },
-          { wrap: "none" }
-        )
+        show({
+          children: () =>
+            text(
+              ({ style }) => {
+                const innerWidth = Math.max(12, computeExpandedHudWidth(this.#cols.get()) - 2)
+                return buildExpandedLayout(
+                  snap(),
+                  style,
+                  innerWidth,
+                  maxTotalRows()
+                ).bodyLines.join("\n")
+              },
+              { wrap: "none" }
+            ),
+          when: hasBody,
+        })
       )
       effect(() => {
-        card.state.width = computeExpandedHudWidth(this.#cols.get())
-        card.state.borderTitleStyle = snap().badge.color
+        card.state.maxWidth = computeExpandedHudWidth(this.#cols.get())
       })
       return card
     }

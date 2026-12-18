@@ -27,8 +27,14 @@ export type ThreadSummaryStats = {
   turns: number
 }
 
+export type ThreadSummaryAlert = {
+  kind: "blocked" | "error" | "question" | "watching"
+  text: string
+}
+
 export type ThreadSummarySnapshot = {
   activeTool?: string
+  alert?: ThreadSummaryAlert
   badge: ThreadSummaryBadge
   goal: string
   highlights: readonly string[]
@@ -39,6 +45,7 @@ export type ThreadSummarySnapshot = {
   stats: ThreadSummaryStats
   steps: readonly PlanEntry[]
   stepsProgress?: { done: number; total: number }
+  userTopics: readonly string[]
 }
 
 export type ThreadSummaryInput = {
@@ -61,6 +68,7 @@ export type ThreadSummaryInput = {
 const MAX_HIGHLIGHTS = 4
 const MAX_LINKS = 4
 const MAX_EDITED_FILE_LABELS = 4
+const MAX_USER_TOPICS = 3
 const EDIT_TOOL_NAMES = new Set(["edit", "edit_file", "write", "write_file"])
 const PLAN_TOOL_NAMES = new Set(["todo_write", "todowrite", "update_steps"])
 
@@ -261,6 +269,35 @@ function hasPendingScheduleInTail(entries: readonly ToolHistoryEntry[]): boolean
   return false
 }
 
+function extractFirstUserLine(raw: string): string | undefined {
+  const lines = extractReadableLines(raw)
+  for (const line of lines) {
+    const cleaned = cleanSummaryLine(line.replace(/^[-•*]\s+/, ""), 180)
+    if (cleaned) return cleaned
+  }
+  return cleanSummaryLine(normalizeCopyText(raw).split("\n")[0], 180)
+}
+
+function extractUserTopics(userEntries: readonly CopyHistoryEntry[], goal: string): string[] {
+  const goalKey = goal.toLowerCase()
+  const recent: string[] = []
+  const seen = new Set<string>([goalKey])
+
+  for (let i = userEntries.length - 1; i >= 0 && recent.length < MAX_USER_TOPICS; i--) {
+    const raw = normalizeCopyText(userEntries[i]!.getText())
+    if (!raw) continue
+    if (raw.startsWith("/") && userEntries.length > 1) continue
+    const line = extractFirstUserLine(raw)
+    if (!line) continue
+    const key = line.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    recent.push(line)
+  }
+
+  return recent.toReversed()
+}
+
 function pickGoal(
   sessionTitle: string | undefined,
   userEntries: readonly CopyHistoryEntry[],
@@ -273,12 +310,12 @@ function pickGoal(
     if (!text) continue
     // Prefer the first substantive prompt over a bare slash command.
     if (text.startsWith("/") && userEntries.length > 1) continue
-    const line = cleanSummaryLine(text.split("\n")[0], 180)
+    const line = extractFirstUserLine(text)
     if (line) return line
   }
   const fallbackUser = userEntries.at(0)
   if (fallbackUser !== undefined) {
-    const line = cleanSummaryLine(normalizeCopyText(fallbackUser.getText()).split("\n")[0], 180)
+    const line = extractFirstUserLine(fallbackUser.getText())
     if (line) return line
   }
   return prettyPath(cwd, "~")
@@ -393,6 +430,7 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
       : undefined
 
   const goal = pickGoal(input.sessionTitle, userEntries, input.cwd)
+  const userTopics = extractUserTopics(userEntries, goal)
   const highlights = buildHighlights({
     assistantEntries,
     editedFiles,
@@ -416,6 +454,7 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
   let phase: ThreadSummaryPhase
   let badge: ThreadSummaryBadge
   let nextAction: string
+  let alert: ThreadSummaryAlert | undefined
 
   if (input.blocked) {
     phase = "waiting"
@@ -423,12 +462,23 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
     if (input.blocked.kind === "permission") kindLabel = "承認待ち"
     else if (input.blocked.kind === "auth") kindLabel = "認証待ち"
     badge = { color: "warn", icon: "●", label: kindLabel }
-    nextAction = cleanSummaryLine(input.blocked.msg, 180) ?? `${kindLabel}（操作が必要です）`
+    const detail = cleanSummaryLine(input.blocked.msg, 180)
+    nextAction = detail ?? `${kindLabel}（操作が必要です）`
+    let alertText = kindLabel
+    if (detail) {
+      alertText = detail.startsWith(kindLabel) ? detail : `${kindLabel}: ${detail}`
+    }
+    alert = {
+      kind: "blocked",
+      text: alertText,
+    }
   } else if (input.quotaStuck || input.status === "error") {
     phase = "error"
-    badge = { color: "error", icon: "●", label: input.quotaStuck ? "上限停止" : "エラー" }
-    nextAction =
-      cleanSummaryLine(input.quotaError ?? input.lastError, 180) ?? "エラーを確認してください"
+    const label = input.quotaStuck ? "上限停止" : "エラー"
+    badge = { color: "error", icon: "●", label }
+    const detail = cleanSummaryLine(input.quotaError ?? input.lastError, 180)
+    nextAction = detail ?? "エラーを確認してください"
+    alert = { kind: "error", text: detail ?? label }
   } else if (isActiveTurn) {
     phase = "working"
     const progressTag = stepsProgress ? ` ${stepsProgress.done}/${stepsProgress.total}` : ""
@@ -449,10 +499,12 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
       activeTasks > 0
         ? `バックグラウンド処理 ${activeTasks} 件の完了待ち`
         : "スケジュール/裏タスクの完了待ち"
+    alert = { kind: "watching", text: nextAction }
   } else if (pendingQuestion) {
     phase = "waiting"
     badge = { color: "warn", icon: "●", label: "確認待ち" }
     nextAction = pendingQuestion
+    alert = { kind: "question", text: pendingQuestion }
   } else if (failedStep) {
     phase = "error"
     badge = { color: "error", icon: "●", label: "一部失敗" }
@@ -474,6 +526,7 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
 
   return {
     ...(activeTool ? { activeTool } : {}),
+    ...(alert ? { alert } : {}),
     badge,
     goal,
     highlights,
@@ -484,6 +537,7 @@ export function buildThreadSummary(input: ThreadSummaryInput): ThreadSummarySnap
     stats,
     steps,
     ...(stepsProgress ? { stepsProgress } : {}),
+    userTopics,
   }
 }
 

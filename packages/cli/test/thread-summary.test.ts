@@ -255,6 +255,11 @@ describe("buildThreadSummary", () => {
     expect(snap.phase).toBe("done")
     expect(snap.badge.label).toBe("完了")
     expect(snap.goal).toBe("Recall.ai コスト削減 & 共有")
+    expect(snap.alert).toBeUndefined()
+    expect(snap.userTopics).toEqual([
+      "Recall.aiのムダ課金を実測して短期PRを出してください",
+      "谷岡さん・kodaiさんへ共有しておこう",
+    ])
     expect(snap.stepsProgress).toEqual({ done: 3, total: 3 })
     expect(snap.links).toContain("PR #14058 #14051 #14053 (+3)")
     expect(snap.links).toContain("Addness chat")
@@ -290,6 +295,7 @@ describe("buildThreadSummary", () => {
     expect(working.badge.label).toBe("実行中 1/2")
     expect(working.activeTool).toContain("bash")
     expect(working.nextAction).toContain("bash")
+    expect(working.alert).toBeUndefined()
 
     // 2. Blocked takes highest priority
     const blocked = buildThreadSummary({
@@ -303,6 +309,10 @@ describe("buildThreadSummary", () => {
     expect(blocked.phase).toBe("waiting")
     expect(blocked.badge.label).toBe("承認待ち")
     expect(blocked.nextAction).toContain("git push")
+    expect(blocked.alert).toEqual({
+      kind: "blocked",
+      text: "承認待ち: git push の実行許可が必要です",
+    })
 
     // 3. Aborted/finished turn does not leak stale unfinished activeTool
     const doneAfterAbort = buildThreadSummary({
@@ -330,6 +340,10 @@ describe("buildThreadSummary", () => {
     expect(question.phase).toBe("waiting")
     expect(question.badge.label).toBe("確認待ち")
     expect(question.nextAction).toContain("このデザインで反映していいですか？")
+    expect(question.alert).toEqual({
+      kind: "question",
+      text: "このデザインで反映していいですか？",
+    })
 
     // 5. Watching local background task or pending schedule
     const watchingLocal = buildThreadSummary({
@@ -372,6 +386,42 @@ describe("buildThreadSummary", () => {
     expect(errored.phase).toBe("error")
     expect(errored.badge.label).toBe("上限停止")
     expect(errored.nextAction).toBe("Quota exhausted")
+    expect(errored.alert).toEqual({ kind: "error", text: "Quota exhausted" })
+  })
+
+  test("collects up to 3 recent user topics in chronological order, skipping slash commands and goal duplicates", () => {
+    const copyHistory = new CopyHistory()
+    copyHistory.record("user", () => "/compact")
+    copyHistory.record("user", () => "スレッドsummary今どうやってるんだっけ")
+    copyHistory.record("user", () => "主張が強いから簡潔にしたい")
+    copyHistory.record("user", () => "枠とかもいらないかも")
+    copyHistory.record("user", () => "推奨で進めて")
+
+    // With distinct sessionTitle: keeps the latest 3 substantive user messages oldest-first
+    const titled = buildThreadSummary({
+      copyHistory,
+      cwd: "/repo",
+      loading: false,
+      sessionTitle: "zalyのスレッドsummary簡潔化",
+      status: "ready",
+    })
+    expect(titled.userTopics).toEqual([
+      "主張が強いから簡潔にしたい",
+      "枠とかもいらないかも",
+      "推奨で進めて",
+    ])
+
+    // Single user turn without sessionTitle: goal already shows that text, so userTopics stays empty
+    const single = new CopyHistory()
+    single.record("user", () => "スレッドsummary今どうやってるんだっけ")
+    const untitledSingle = buildThreadSummary({
+      copyHistory: single,
+      cwd: "/repo",
+      loading: false,
+      status: "ready",
+    })
+    expect(untitledSingle.goal).toBe("スレッドsummary今どうやってるんだっけ")
+    expect(untitledSingle.userTopics).toEqual([])
   })
 
   test("preserves long Japanese labels and tool descriptions without premature truncation", () => {
@@ -419,101 +469,138 @@ describe("buildThreadSummary", () => {
 })
 
 describe("HUD width scaling and expanded line wrapping", () => {
-  test("scales compact and expanded HUD widths smoothly across narrow and wide terminals", () => {
-    // Narrow terminals stay within safe horizontal margins
-    expect(computeExpandedHudWidth(56)).toBe(52)
-    expect(computeExpandedHudWidth(64)).toBe(60)
-    expect(computeExpandedHudWidth(80)).toBe(62)
-    expect(computeExpandedHudWidth(100)).toBe(62)
-    // Medium/wide terminals expand substantially up to the readability cap
-    expect(computeExpandedHudWidth(120)).toBe(74)
-    expect(computeExpandedHudWidth(140)).toBe(86)
-    expect(computeExpandedHudWidth(160)).toBe(96)
-    expect(computeExpandedHudWidth(170)).toBe(96)
-    expect(computeExpandedHudWidth(240)).toBe(96)
+  test("scales compact and expanded HUD max widths modestly across narrow and wide terminals", () => {
+    expect(computeExpandedHudWidth(56)).toBe(36)
+    expect(computeExpandedHudWidth(64)).toBe(36)
+    expect(computeExpandedHudWidth(80)).toBe(36)
+    expect(computeExpandedHudWidth(100)).toBe(42)
+    expect(computeExpandedHudWidth(120)).toBe(50)
+    expect(computeExpandedHudWidth(140)).toBe(52)
+    expect(computeExpandedHudWidth(170)).toBe(52)
+    expect(computeExpandedHudWidth(240)).toBe(52)
 
-    // Compact pill also widens on wide terminals while capping safely
-    expect(computeCompactHudWidth(64)).toBe(35)
-    expect(computeCompactHudWidth(100)).toBe(56)
-    expect(computeCompactHudWidth(120)).toBe(67)
-    expect(computeCompactHudWidth(170)).toBe(84)
-    expect(computeCompactHudWidth(240)).toBe(84)
+    expect(computeCompactHudWidth(64)).toBe(23)
+    expect(computeCompactHudWidth(100)).toBe(36)
+    expect(computeCompactHudWidth(120)).toBe(43)
+    expect(computeCompactHudWidth(170)).toBe(44)
+    expect(computeCompactHudWidth(240)).toBe(44)
   })
 
-  test("wraps overflowing Japanese items with hanging indent within maxBodyRows and never exceeds innerWidth", () => {
+  test("renders minimal borderless layout with steps or user topics and wraps overflowing Japanese items cleanly", () => {
     const style = styleBuilder()
     const snap = buildThreadSummary({
       cwd: "/repo",
       lastReplyText:
-        "横幅上限を96列まで引き上げ、高さに余裕がある場合は最大2行まで折り返すようにしました。\nこの変更内容で本番のZalyへマージして両機反映まで進めても問題ないでしょうか？",
+        "横幅をスリム化し、枠や余計な見出しを削って話していることと作業リストだけに絞りました。\nこの表示で反映して進めても大丈夫でしょうか？",
       loading: false,
       plan: [
-        { content: "実測で現在の見切れ箇所とターミナル幅を確認する", status: "completed" },
+        { content: "実測で現在の構成を確認する", status: "completed" },
         {
-          content: "横幅スケーリングとぶら下げインデント付き折り返しを実装して全角境界を検証する",
+          content: "枠なしHUDと2行折り返しを実装して全角境界を検証するタスク",
           status: "in_progress",
         },
       ],
-      sessionTitle:
-        "Zalyの右上スレッドサマリーが文字見切れするので横幅を広げて読みやすくする改修タスク",
+      sessionTitle: "Zalyのスレッドサマリーを枠なしの最小リスト表示へ簡潔化する改修",
       status: "ready",
     })
 
-    // 1. Generous vertical budget wraps long goal, active step, highlight, and nextAction
-    const innerWidth = 60
-    const lines = buildExpandedLines(snap, style, innerWidth, 16)
-    expect(lines.length).toBeLessThanOrEqual(16)
+    // 1. Generous vertical budget shows only goal + steps (no chrome, no assistant highlight duplication)
+    const innerWidth = 48
+    const lines = buildExpandedLines(snap, style, innerWidth, 12)
+    expect(lines.length).toBeLessThanOrEqual(12)
     for (const line of lines) {
       expect(stringWidth(line)).toBeLessThanOrEqual(innerWidth)
     }
     const plain = lines.map((l) => stripAnsi(l))
-    // Full goal text survives across 2 wrapped lines with 5-space hanging indent
-    const goalStartIdx = plain.findIndex((l) => l.startsWith("目的 "))
-    expect(goalStartIdx).toBe(0)
-    expect(plain[1]).toMatch(/^ {5}\S/)
-    expect(`${plain[0]!.slice(3)}${plain[1]!.trimStart()}`).toBe(snap.goal)
+    expect(plain.join("\n")).not.toContain("目的")
+    expect(plain.join("\n")).not.toContain("要点・変更")
+    expect(plain.join("\n")).not.toContain("残り")
+    // Full goal text + progress survives across 2 wrapped lines with 2-space hanging indent
+    expect(plain[0]).toMatch(/^● Zaly/)
+    expect(plain[1]).toMatch(/^ {2}\S.*1\/2$/)
 
     // Active in-progress step wraps cleanly with 4-space hanging indent
     const stepIdx = plain.findIndex((l) => l.includes("▸"))
     expect(stepIdx).toBeGreaterThan(0)
     expect(plain[stepIdx + 1]).toMatch(/^ {4}\S/)
 
-    // 2. Tight vertical budget strictly honors maxBodyRows without overflowing
-    const tightLines = buildExpandedLines(snap, style, innerWidth, 4)
-    expect(tightLines.length).toBeLessThanOrEqual(4)
+    // 2. Without steps, shows user's recent conversation topics instead (no highlights or "残作業なし")
+    const chatHistory = new CopyHistory()
+    chatHistory.record("user", () => "いまどうやってるんだっけ")
+    chatHistory.record("assistant", () => "ルールベースで組み立てています。")
+    chatHistory.record("user", () => "主張が強いから簡潔にしたい")
+    chatHistory.record("assistant", () => "枠と要点のコピペが重いです。")
+    chatHistory.record("user", () => "枠なしで話してることと作業リストだけ")
+    chatHistory.record("assistant", () => "この方向で整理しました。")
+    const chatSnap = buildThreadSummary({
+      copyHistory: chatHistory,
+      cwd: "/repo",
+      loading: false,
+      sessionTitle: "zalyのスレッドsummary",
+      status: "ready",
+    })
+    const chatPlain = buildExpandedLines(chatSnap, style, 48, 10).map((l) => stripAnsi(l))
+    expect(chatPlain).toEqual([
+      "● zalyのスレッドsummary",
+      "  › いまどうやってるんだっけ",
+      "  › 主張が強いから簡潔にしたい",
+      "  › 枠なしで話してることと作業リストだけ",
+    ])
+
+    // Long user topics stay crisp at 1 line each rather than inflating the list height
+    const longChatHistory = new CopyHistory()
+    longChatHistory.record(
+      "user",
+      () =>
+        "枠とかもいらないかも。わたしがはなしてること、リストとか、実施作業りすとがみえてればいいかも。"
+    )
+    const longChatSnap = buildThreadSummary({
+      copyHistory: longChatHistory,
+      cwd: "/repo",
+      loading: false,
+      sessionTitle: "zalyのスレッドsummary",
+      status: "ready",
+    })
+    const longChatPlain = buildExpandedLines(longChatSnap, style, 44, 10).map((l) => stripAnsi(l))
+    expect(longChatPlain).toHaveLength(2)
+    expect(longChatPlain[1]).toMatch(/^ {2}› .*…$/)
+
+    // 3. Tight vertical budget strictly honors maxTotalRows without overflowing
+    const tightLines = buildExpandedLines(snap, style, innerWidth, 3)
+    expect(tightLines.length).toBeLessThanOrEqual(3)
     for (const line of tightLines) {
       expect(stringWidth(line)).toBeLessThanOrEqual(innerWidth)
     }
 
-    // 3. Single surplus row prioritizes nextAction over lower-priority items
+    // 4. Single surplus row prioritizes alert over goal and lower-priority items
     const prioHistory = new CopyHistory()
     prioHistory.record("user", () => "確認テスト")
     prioHistory.record(
       "assistant",
       () =>
-        "短めの結果です。\nこれは横幅60列に収まらない長めの確認待ち質問なので優先的に2行へ折り返されてほしいでしょうか？"
+        "短めの結果です。\nこれは横幅48列に収まらない長めの確認待ち質問なので優先的に2行へ折り返されてほしいでしょうか？"
     )
     const oneExtraSnap = buildThreadSummary({
       copyHistory: prioHistory,
       cwd: "/repo",
       loading: false,
-      sessionTitle: "こちらも横幅60列には収まらない長めの日本語タイトルですが優先度は残りの次です",
+      sessionTitle:
+        "こちらも横幅48列には収まらない長めの日本語タイトルですが優先度はアラートの次です",
       status: "ready",
     })
-    // Base rows = goal(1) + highlights header(1) + 1 highlight(1) + nextAction(1) = 4
-    const baseCount = buildExpandedLines(oneExtraSnap, style, innerWidth, 4).length
-    expect(baseCount).toBe(4)
-    const prioritized = buildExpandedLines(oneExtraSnap, style, innerWidth, 5).map((l) =>
+    // Base rows = goal(1) + 1 user topic(1) + 1 question alert(1) = 3
+    const baseCount = buildExpandedLines(oneExtraSnap, style, innerWidth, 3).length
+    expect(baseCount).toBe(3)
+    const prioritized = buildExpandedLines(oneExtraSnap, style, innerWidth, 4).map((l) =>
       stripAnsi(l)
     )
-    expect(prioritized).toHaveLength(5)
-    // Goal stays 1 line (truncated) while nextAction gets the 1 extra wrap row
+    expect(prioritized).toHaveLength(4)
+    // Goal stays 1 line (truncated) while question alert gets the 1 extra wrap row
     expect(prioritized[0]).toContain("…")
-    expect(prioritized[3]).toMatch(/^残り /)
-    expect(prioritized[4]).toMatch(/^ {5}\S/)
-    expect(prioritized[4]).not.toContain("…")
+    expect(prioritized[2]).toMatch(/^ {2}\? /)
+    expect(prioritized[3]).toMatch(/^ {4}\S/)
 
-    // 4. Very long CJK text exceeding 2 lines truncates cleanly on line 2 with no spurious spaces
+    // 5. Very long CJK text exceeding 2 lines truncates cleanly on line 2 with no spurious spaces
     const ultraLongGoal =
       "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんあいうえおかきくけこさしすせそ"
     const ultraSnap = buildThreadSummary({
@@ -527,8 +614,8 @@ describe("HUD width scaling and expanded line wrapping", () => {
       expect(stringWidth(line)).toBeLessThanOrEqual(40)
     }
     const ultraPlain = ultraLines.map((l) => stripAnsi(l))
-    expect(ultraPlain[0]).toMatch(/^目的 あいうえお/)
-    expect(ultraPlain[1]).toMatch(/^ {5}\S+…$/)
+    expect(ultraPlain[0]).toMatch(/^○ あいうえお/)
+    expect(ultraPlain[1]).toMatch(/^ {2}\S+…$/)
     expect(ultraPlain[1]!.trimStart()).not.toContain(" ")
   })
 })
@@ -682,13 +769,16 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     const expandedState = renderer.overlay.state[0]!
     expect(expandedState.y).toBe(1)
     expect(expandedState.x + expandedState.width - 1).toBe(99) // x = -1 -> right edge col 99
-    expect(expandedState.width).toBe(computeExpandedHudWidth(100))
-    expect(expandedState.height).toBeGreaterThan(5)
+    expect(expandedState.width).toBeLessThanOrEqual(computeExpandedHudWidth(100))
+    expect(expandedState.height).toBeGreaterThanOrEqual(3)
+    expect(expandedState.height).toBeLessThanOrEqual(4)
     const expandedOut = stripAnsi(stdout.chunks.join(""))
-    expect(expandedOut).toContain("Thread Summary")
-    expect(expandedOut).toContain("目的")
+    expect(expandedOut).not.toContain("Thread Summary")
+    expect(expandedOut).not.toContain("╭")
+    expect(expandedOut).not.toContain("Alt-s 畳む")
+    expect(expandedOut).toContain("Zalyの右上に会話サマリーを追加したい")
+    expect(expandedOut).toContain("実測データを確認")
     expect(expandedOut).toContain("右上HUDを追加")
-    expect(expandedOut).toContain("Alt-s 畳む")
 
     // Esc still routes to app.stop (NOT hijacked by the non-modal HUD)
     renderer.input.dispatch({
@@ -712,15 +802,15 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(compactState.x + compactState.width - 1).toBe(99)
     expect(compactState.width).toBeLessThanOrEqual(computeCompactHudWidth(100))
     const compactOut = stripAnsi(stdout.chunks.join(""))
-    expect(compactOut).toContain("進行中 1/2")
-    expect(compactOut).toContain("Alt-s")
+    expect(compactOut).toContain("1/2")
+    expect(compactOut).not.toContain("Alt-s")
 
-    // Alt-s again expands back to expanded card
+    // Alt-s again expands back to expanded view
     stdin.send("\x1bs")
     await new Promise((r) => setTimeout(r, 20))
     await renderer.render()
     expect(hud.mode).toBe("expanded")
-    expect(renderer.overlay.state[0]!.height).toBeGreaterThan(5)
+    expect(renderer.overlay.state[0]!.height).toBeGreaterThanOrEqual(3)
 
     // /summary commands: copy, compact, off, on
     renderer.actions.dispatch("app.summary", {
@@ -755,7 +845,7 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     await renderer.render()
     expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
-    expect(renderer.overlay.state[0]!.height).toBeGreaterThan(5)
+    expect(renderer.overlay.state[0]!.height).toBeGreaterThanOrEqual(3)
 
     // Streaming token deltas do not spam summary rebuilds; flush() updates once at step-end
     const spy = vi.spyOn(hud, "snapshot")
@@ -787,9 +877,11 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     await renderer.render()
     expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
-    expect(renderer.overlay.state[0]!.height).toBeGreaterThan(5)
+    // Single short user message with no steps fits tightly in 1 row and shrinks to content width
+    expect(renderer.overlay.state[0]!.height).toBe(1)
+    expect(renderer.overlay.state[0]!.width).toBeLessThan(computeExpandedHudWidth(100))
 
-    // 1. Narrow terminal hides default expanded card automatically, but Alt-s still opens/dismisses it
+    // 1. Narrow terminal hides default expanded HUD automatically, but Alt-s still opens/dismisses it
     stdout.resize(56, 20)
     await renderer.render()
     expect(renderer.overlay.active).toHaveLength(0)
@@ -806,21 +898,20 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(0)
 
-    // Restoring wide width brings the default expanded card back automatically
+    // Restoring wide width brings the default expanded HUD back automatically
     stdout.resize(100, 24)
     await renderer.render()
     expect(hud.mode).toBe("expanded")
     expect(renderer.overlay.active).toHaveLength(1)
 
-    // 1b. Short terminal (e.g. 64x12) or multiline composer draft reserves composer space
-    stdout.resize(64, 12)
+    // 1b. Short terminal or multiline composer draft reserves composer space
+    stdout.resize(64, 11)
     await renderer.render()
     expect(renderer.overlay.active).toHaveLength(0)
 
-    stdout.resize(100, 16)
+    stdout.resize(100, 12)
     await renderer.render()
     expect(renderer.overlay.active).toHaveLength(1)
-    expect(renderer.overlay.state[0]!.height).toBeLessThanOrEqual(10)
 
     app.composer.value = "line 1\nline 2\nline 3"
     await renderer.render()
@@ -890,25 +981,16 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     expect(hud.mode).toBe("expanded")
   })
 
-  test("renders wide expanded card on 170-col terminal without truncating realistic Japanese thread summaries", async () => {
+  test("caps expanded HUD width to a modest footprint on wide terminals while fitting shorter content tightly", async () => {
     const { app, renderer, state, stdout } = await createHarness(170, 40)
 
-    state.sessionTitle = "Zalyのスレッドサマリーが見切れる問題を横幅拡張と折り返しで解消する"
-    state.plan = [
-      { content: "実機画面で現在の見切れ箇所と幅上限を確認", status: "completed" },
-      { content: "横幅スケーリングと2行折り返しを実装・検証", status: "in_progress" },
-    ]
+    state.sessionTitle = "zalyのスレッドsummary"
     for (const entry of messageWidgets(
       [
-        {
-          content: "zalyのスレッドサマリーが結構文字見切れるし横幅もうちょっと取っていいよ",
-          role: "user",
-        },
-        {
-          content:
-            "ワイド端末で最大96列まで拡張し、高さに余裕がある場合は2行折り返しするようにしました。\nこのデザインと横幅設定で反映して進めてもよろしいでしょうか？",
-          role: "assistant",
-        },
+        { content: "いまどうやってるんだっけ", role: "user" },
+        { content: "ルールベースで組み立てています。", role: "assistant" },
+        { content: "枠なしで話してることと作業リストだけ", role: "user" },
+        { content: "整理しました。", role: "assistant" },
       ],
       app
     )) {
@@ -919,13 +1001,29 @@ describe("ThreadSummaryController real @zaly/tui integration", () => {
     await renderer.render()
 
     expect(renderer.overlay.active).toHaveLength(1)
-    const boxState = renderer.overlay.state[0]!
-    expect(boxState.width).toBe(96)
-    expect(boxState.x + boxState.width - 1).toBe(169)
+    const chatState = renderer.overlay.state[0]!
+    expect(chatState.width).toBeLessThan(computeExpandedHudWidth(170))
+    expect(chatState.x + chatState.width - 1).toBe(169)
+    expect(chatState.height).toBe(3)
+    const chatRendered = stripAnsi(stdout.chunks.join(""))
+    expect(chatRendered).toContain("いまどうやってるんだっけ")
+    expect(chatRendered).toContain("枠なしで話してることと作業リストだけ")
+    expect(chatRendered).not.toContain("╭")
 
-    const rendered = stripAnsi(stdout.chunks.join(""))
-    expect(rendered).toContain("Zalyのスレッドサマリーが見切れる問題を横幅拡張と折り返しで解消する")
-    expect(rendered).toContain("横幅スケーリングと2行折り返しを実装・検証")
-    expect(rendered).toContain("このデザインと横幅設定で反映して進めてもよろしいでしょうか？")
+    // Switching to an active plan replaces user topics with the checklist and caps width at 52
+    state.sessionTitle = "Zalyのスレッドサマリーを枠なしの最小リスト表示へ簡潔化する改修タスク"
+    state.plan = [
+      { content: "実機画面で現在の見え方を確認", status: "completed" },
+      { content: "枠なしHUDと2行折り返しを実装・検証する作業", status: "in_progress" },
+    ]
+    stdout.chunks.length = 0
+    await renderer.render()
+
+    const planState = renderer.overlay.state[0]!
+    expect(planState.width).toBeLessThanOrEqual(52)
+    expect(planState.x + planState.width - 1).toBe(169)
+    const planRendered = stripAnsi(stdout.chunks.join(""))
+    expect(planRendered).toContain("枠なしHUDと2行折り返しを実装・検証")
+    expect(planRendered).not.toContain("いまどうやってるんだっけ")
   })
 })

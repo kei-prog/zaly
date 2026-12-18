@@ -60,6 +60,14 @@ type ResizeListener = (cols: number, rows: number) => void
 const CSI = "\x1b["
 const ST = "\x1b\\"
 
+/** How often an active OSC 9;4 progress state is re-sent.
+ *
+ * Terminals such as Ghostty drop a progress indicator that is not refreshed for
+ * about 15 seconds, so the state has to be repeated. Each repeat is forwarded as
+ * an event by terminal multiplexers, so repeating every 100ms kept their UI
+ * threads busy while nothing on screen changed. */
+const PROGRESS_KEEPALIVE_MS = 2000
+
 /** @internal */
 export class Terminal {
   readonly #stdout: TerminalWriter
@@ -282,7 +290,7 @@ export class Terminal {
       if (this.#progressInterval) clearInterval(this.#progressInterval)
       this.#progressInterval = undefined
     } else if (!this.#progressInterval) {
-      this.#progressInterval = setInterval(() => this.#writeProgress(), 100)
+      this.#progressInterval = setInterval(() => this.#writeProgress(), PROGRESS_KEEPALIVE_MS)
       this.#progressInterval.unref()
     }
   }

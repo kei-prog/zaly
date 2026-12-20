@@ -7,7 +7,6 @@ import { signal, toAccessor } from "@zaly/tui"
 import { BrowseHandoffs } from "./browse-handoffs.ts"
 import { getCopyHistory } from "./copy-history.ts"
 import { hasSessionNodeWidget, messageWidgets, sessionNodeWidgets } from "./message.ts"
-import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { compactionMarker } from "./widgets/compaction.ts"
 import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
@@ -112,22 +111,18 @@ class AgentStream {
       type: "tool-call",
     }
     const cwd = this.#cwd()
-    const history = getToolHistory(this.app)
-    const hint = history?.reserve(entry.id)
     entry.view = new ToolView({
       call: initial,
       cwd,
       join,
       pending: toAccessor(() => this.#toolsPending.get() && entry.view?.toolResult === undefined),
     })
-    if (hint !== undefined) history?.attach(hint, entry.view)
     this.app.renderer.stream.append(
       () => {
         if (entry.view) return toolCall(entry.view, this.app)
         if (!entry.snapshot) return []
         const view = new ToolView({ ...entry.snapshot, cwd, join })
         view.close()
-        if (hint !== undefined) history?.attach(hint, view)
         return toolCall(view, this.app)
       },
       { revive: true }
@@ -162,10 +157,7 @@ class AgentStream {
     entry.name ??= call.name
     entry.finalized = true
     this.#appendTool(entry, call)
-    if (entry.view) {
-      entry.view.call = call
-      getToolHistory(this.app)?.touch()
-    }
+    if (entry.view) entry.view.call = call
   }
 
   onToolCalls(calls: ToolCallPart[]): void {
@@ -174,10 +166,7 @@ class AgentStream {
 
   onToolResult(call: ToolCallPart, result: ToolResult): void {
     const view = this.#findTool(call)?.view
-    if (view) {
-      view.result = result
-      getToolHistory(this.app)?.touch()
-    }
+    if (view) view.result = result
   }
 
   onDelta(type: "text" | "reasoning", delta: string): void {
@@ -315,7 +304,6 @@ class AgentStream {
           this.#pending.clear()
           this.#joinPrevious = false
           getCopyHistory(this.app)?.clear()
-          getToolHistory(this.app)?.clear()
           this.app.renderer.stream.reset()
         },
         opts
@@ -368,7 +356,6 @@ class AgentStream {
       "session",
       () => {
         getCopyHistory(this.app)?.clear()
-        getToolHistory(this.app)?.clear()
         this.attach()
       },
       opts

@@ -11,7 +11,6 @@ import { memo, signal } from "@zaly/tui"
 import { fragment } from "@zaly/tui/widgets/show"
 import { widget } from "@zaly/tui/widgets/widget"
 import { getCopyHistory } from "./copy-history.ts"
-import { getToolHistory } from "./tool-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { bubble } from "./widgets/bubble.ts"
 import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
@@ -190,19 +189,17 @@ export function messageWidgets(
           } else if (part.type === "tool-call") {
             const join = joinPrevious
             joinPrevious = true
-            const history = getToolHistory(app)
-            const hint = history?.reserve(part.id)
-            return () => {
-              const view = new ToolView({
-                call: part,
-                cwd: cwd ?? process.cwd(),
-                join,
-                pending,
-                result: results.get(part.id),
-              })
-              if (hint !== undefined) history?.attach(hint, view)
-              return toolCall(view, app)
-            }
+            return () =>
+              toolCall(
+                new ToolView({
+                  call: part,
+                  cwd: cwd ?? process.cwd(),
+                  join,
+                  pending,
+                  result: results.get(part.id),
+                }),
+                app
+              )
           }
         })
         .filter((w) => w !== undefined)

@@ -22,10 +22,8 @@ import { shouldResumeLatest } from "../core/session.ts"
 import { CopyHistory } from "./copy-history.ts"
 import { attachLocalSessionTitle } from "./local-session-title.ts"
 import { attachProgramStatus } from "./program-status.ts"
-import { ToolHistory } from "./tool-history.ts"
 import { BtwController } from "./widgets/btw.ts"
 import { createReasoningVisibility } from "./widgets/reasoning.ts"
-import { ThreadSummaryController } from "./widgets/thread-summary.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
 export type { AppState as InternalAppState } from "../types.ts"
@@ -63,7 +61,6 @@ export class App {
   #stickyLogs: Node[] = []
   #state: SignalStore<InternalAppState>
   #copyHistory = new CopyHistory()
-  #toolHistory = new ToolHistory()
   #working = signal(0)
   readonly browseBlocked = signal<BlockedStatus | undefined>(undefined)
   #blocked = signal<BlockedStatus | undefined>(undefined)
@@ -73,7 +70,6 @@ export class App {
   #programStatus?: { dispose: () => void }
   #localSessionTitle?: { dispose: () => void }
   #btw?: BtwController
-  #threadSummary?: ThreadSummaryController
   #acpCleanup?: () => void
   #agentStream?: { attach: () => unknown; reset: () => void }
   #initActionsPromise?: Promise<void>
@@ -154,16 +150,8 @@ export class App {
     return this.#copyHistory
   }
 
-  get toolHistory(): ToolHistory {
-    return this.#toolHistory
-  }
-
   get blocked(): BlockedStatus | undefined {
     return this.#blocked.get()
-  }
-
-  get threadSummary(): ThreadSummaryController | undefined {
-    return this.#threadSummary
   }
 
   get btw(): BtwController | undefined {
@@ -276,14 +264,12 @@ export class App {
       cleanupBtwPid?.()
       void app.#btw?.dispose()
       app.#localSessionTitle?.dispose()
-      app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
     }
     const restoreTerminal = () => {
       cleanupBtwPid?.()
       void app.#btw?.dispose()
       app.#localSessionTitle?.dispose()
-      app.#threadSummary?.dispose()
       app.#programStatus?.dispose()
       app.renderer.stop()
     }
@@ -430,8 +416,6 @@ export class App {
         enabled: memo(() => !this.#picker.isOpen() && !(this.#btw?.isOpen ?? false)),
       })
     )
-
-    this.#threadSummary = new ThreadSummaryController(this)
 
     effect(() => {
       this.#state.working = this.#state.busy || this.#working.get() > 0
@@ -708,8 +692,6 @@ export class App {
       if (this.isExiting()) return
       void this.#btw?.resetAll()
       this.#copyHistory.clear()
-      this.#toolHistory.clear()
-      this.#state.plan = undefined
       this.renderer.stream.reset()
       await replay({ app: this, header: true, session })
     })
@@ -736,8 +718,6 @@ export class App {
     this.#agentStream?.reset()
     void this.#btw?.resetAll()
     this.#copyHistory.clear()
-    this.#toolHistory.clear()
-    this.#state.plan = undefined
     this.#state.tasks = undefined
     this.#state.agentMode = undefined
     this.#state.agentName = undefined

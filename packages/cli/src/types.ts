@@ -11,21 +11,11 @@ import type { CamelCase } from "scule"
 import type { mainCommand } from "./cli.ts"
 import type { CliReporter } from "./core/reporter.ts"
 
-export type PlanEntryStatus = "completed" | "failed" | "in_progress" | "pending" | "skipped"
-
-export type PlanEntry = {
-  content: string
-  priority?: "high" | "low" | "medium"
-  status: PlanEntryStatus
-}
-
 export type AgentState = PluginAgentState & {
   /** Last error message reported by the agent or app. */
   lastError?: string
   /** Last assistant reply text for status summaries. */
   lastReplyText?: string
-  /** Latest structured progress steps reported by the agent (e.g. ACP `plan` / `update_steps`). */
-  plan?: readonly PlanEntry[]
   /** Current session title reported by the agent, when available. */
   sessionTitle?: string
 }

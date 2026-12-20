@@ -654,10 +654,9 @@ class UpstreamPool {
       return
     }
 
-    // Allow `session/fork` from sibling clients (e.g. external `/btw` Ghostty
-    // panels) so a new window can fork a live parent session without stealing
-    // ownership of the parent; the newly minted child sessionId is claimed by
-    // the caller when the response arrives.
+    // Allow `session/fork` from sibling clients so a new window can fork a live
+    // parent session without stealing ownership of the parent; the newly
+    // minted child sessionId is claimed by the caller when the response arrives.
     if (method === "session/new" || method === "session/load" || method === "session/fork") {
       void this.#handleSessionBootRequest(client, originalId, method, msg.params)
       return

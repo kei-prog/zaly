@@ -279,17 +279,3 @@ test("AcpBackend still settles an idle compaction of an agent that marks the end
   await until(() => backend.status === "idle")
   expect(statuses).toEqual(["streaming", "idle", "running-tools", "streaming", "idle"])
 })
-
-test("AcpBranchSession returns to idle after work the agent ran outside any prompt", async () => {
-  const { backend } = await connect()
-  const branch = await backend.createBranchSession()
-  const statuses: string[] = []
-  branch.on("status", ({ status }) => statuses.push(status))
-
-  await branch.prompt("@compact")
-  expect(branch.busy).toBe(false)
-
-  await until(() => statuses.includes("running-tools"))
-  await until(() => !branch.busy)
-  expect(statuses).toEqual(["streaming", "idle", "running-tools", "streaming", "idle"])
-})

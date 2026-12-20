@@ -565,13 +565,6 @@ test("AcpBrokerServer shares one upstream across concurrent clients, isolates se
   const permReply = await a.runSingle("ask-permission")
   expect(permReply).toBe("perm:selected")
 
-  // Side branch fork stays isolated on the same brokered connection.
-  const branch = await a.createBranchSession()
-  const branchReply = await branch.prompt("branch-q")
-  expect(branchReply).toContain(`echo:${branch.sessionId}:`)
-  expect(branchReply).toContain("branch-q")
-  await branch.close()
-
   // Session load delivers pre-response replay updates to the requesting client.
   const c = makeBackend("/tmp/ws-c", { sessionId: "resumed-123" })
   cleanups.push(() => c.dispose())

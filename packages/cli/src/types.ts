@@ -22,10 +22,6 @@ export type AgentState = PluginAgentState & {
 
 export type AppState = PluginAppState &
   Omit<AgentState, keyof PluginAgentState> & {
-    /** Open multi-turn side branches (`/btw`), omitted when none exist. */
-    btwBranches?: { count: number; running: number }
-    /** Set when this Zaly window was launched as an external `/btw` side panel. */
-    btwPanel?: { forked: boolean }
     footer: ResolvedConfig["ui"]["footer"]
     header: ResolvedConfig["ui"]["header"]
   }

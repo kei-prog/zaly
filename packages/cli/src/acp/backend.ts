@@ -20,8 +20,6 @@ import type {
   AcpInitializeResult,
   AcpModeEntry,
   AcpModelEntry,
-  AcpRequestPermissionParams,
-  AcpRequestPermissionResult,
   AcpResolvedAgent,
   AcpSessionState,
   AcpSessionSummary,
@@ -57,14 +55,6 @@ export type AcpSelectChoice = {
   id: string
   name: string
 }
-
-export const SIDE_BRANCH_SYSTEM_HINT = [
-  "This is a side-branch Q&A conversation forked from the user's main thread.",
-  "You may answer questions and run read-only lookups or inspection when helpful, but do NOT modify files, create or delete files, commit/push changes, or run mutating/destructive commands that could conflict with the main thread.",
-  "Keep answers clear and focused on the user's follow-up questions.",
-].join(" ")
-
-export type AcpBranchStatus = "idle" | "running-tools" | "streaming"
 
 /**
  * How long work the agent runs on its own may stay quiet before the status
@@ -132,266 +122,6 @@ function hasPendingTool(tools: ReadonlyMap<string, TrackedToolCall>): boolean {
   return false
 }
 
-export type AcpBranchToolEvent = {
-  call: ToolCallPart
-  result?: ToolResult
-  status: "done" | "error" | "running"
-  title: string
-}
-
-export type AcpBranchEvents = {
-  "reasoning-delta": { delta: string }
-  status: { status: AcpBranchStatus }
-  "step-end": Record<string, never>
-  stop: AgentStop & { status: AcpBranchStatus }
-  "text-delta": { delta: string }
-  tool: AcpBranchToolEvent
-}
-
-export type AcpCreateBranchOptions = {
-  /** Excerpt from the main thread injected only when the agent lacks `session/fork`. */
-  fallbackContext?: string
-  /** Reasoning level for the branch only; the parent session keeps its own. */
-  reasoning?: string
-  /** Override the read-only side-branch instruction sent on the first turn. */
-  systemHint?: string
-}
-
-const MUTATING_PERMISSION_KINDS = new Set(["delete", "edit", "move", "patch", "write"])
-const MUTATING_PERMISSION_TITLE_RE =
-  /(?:^|[\s/._:-])(?:apply_patch|create_file|delete|edit|move|patch|remove|rename|write)(?:$|[\s/._:-])/i
-
-/**
- * Detect ACP permission requests that would mutate workspace files so
- * read-only side branches never collide with an in-progress main thread.
- */
-export function isMutatingAcpPermissionRequest(req: AcpRequestPermissionParams): boolean {
-  const kind = req.toolCall?.kind?.trim().toLowerCase()
-  if (kind && MUTATING_PERMISSION_KINDS.has(kind)) return true
-  const title = req.toolCall?.title?.trim()
-  if (title && MUTATING_PERMISSION_TITLE_RE.test(title)) return true
-  return false
-}
-
-function rejectPermissionResult(req: AcpRequestPermissionParams): AcpRequestPermissionResult {
-  const rejectOpt =
-    req.options.find((o) => o.kind === "reject_once") ??
-    req.options.find((o) => o.kind === "reject_always")
-  if (rejectOpt) {
-    return { outcome: { optionId: rejectOpt.optionId, outcome: "selected" } }
-  }
-  return { outcome: { outcome: "cancelled" } }
-}
-
-/**
- * Independent multi-turn side-branch session hosted over the parent
- * `AcpBackend`'s existing stdio ACP connection. Updates, cancellation,
- * and closing stay strictly scoped to `this.sessionId` so the parent
- * session is never interrupted or polluted.
- */
-export class AcpBranchSession extends Emitter<AcpBranchEvents> {
-  readonly sessionId: string
-  readonly forked: boolean
-  readonly #client: AcpClient
-  readonly #onClose: () => void
-  readonly #systemHint: string
-  readonly #fallbackContext?: string
-  #status: AcpBranchStatus = "idle"
-  #sentTurns = 0
-  #tools = new Map<string, TrackedToolCall>()
-  #lastReplyText = ""
-  #closed = false
-  #inFlight?: Promise<string>
-  #outOfTurn = new OutOfTurnSettle()
-  readonly #settleMs: number
-
-  constructor(opts: {
-    client: AcpClient
-    fallbackContext?: string
-    forked: boolean
-    onClose: () => void
-    sessionId: string
-    settleMs?: number
-    systemHint?: string
-  }) {
-    super()
-    this.sessionId = opts.sessionId
-    this.forked = opts.forked
-    this.#client = opts.client
-    this.#onClose = opts.onClose
-    this.#systemHint = opts.systemHint ?? SIDE_BRANCH_SYSTEM_HINT
-    this.#settleMs = opts.settleMs ?? OUT_OF_TURN_SETTLE_MS
-    const trimmedFallback = opts.fallbackContext?.trim()
-    this.#fallbackContext =
-      trimmedFallback && trimmedFallback.length > 0 ? trimmedFallback : undefined
-  }
-
-  get status(): AcpBranchStatus {
-    return this.#status
-  }
-
-  get closed(): boolean {
-    return this.#closed
-  }
-
-  get busy(): boolean {
-    return this.#status !== "idle"
-  }
-
-  get lastReplyText(): string {
-    return this.#lastReplyText
-  }
-
-  #setStatus(status: AcpBranchStatus): void {
-    if (this.#status === status) return
-    this.#status = status
-    void this.emit("status", { status })
-  }
-
-  #buildWirePrompt(text: string): string {
-    if (this.#sentTurns > 0) return text
-    const ctxParts = [this.#systemHint]
-    if (!this.forked && this.#fallbackContext) {
-      ctxParts.push(`Context from the main conversation:\n${this.#fallbackContext}`)
-    }
-    return `<side_branch_context>\n${ctxParts.join("\n\n")}\n</side_branch_context>\n\n${text}`
-  }
-
-  async prompt(text: string): Promise<string> {
-    if (this.#closed) throw new Error("Side-branch session is closed")
-    const trimmed = text.trim()
-    if (!trimmed) return ""
-
-    const wireText = this.#buildWirePrompt(trimmed)
-    this.#sentTurns += 1
-    this.#lastReplyText = ""
-    this.#tools.clear()
-    this.#outOfTurn.cancel()
-    this.#setStatus("streaming")
-
-    const run = (async () => {
-      try {
-        const res = await this.#client.prompt({
-          prompt: [{ text: wireText, type: "text" }],
-          sessionId: this.sessionId,
-        })
-        const kind: AgentStopKind = res.stopReason === "cancelled" ? "aborted" : "natural"
-        const stop: AgentStop = { kind, reason: res.stopReason }
-        this.#tools.clear()
-        void this.emit("step-end", {})
-        this.#setStatus("idle")
-        void this.emit("stop", { ...stop, status: this.#status })
-        return this.#lastReplyText.trim()
-      } catch (error) {
-        const err = toError(error)
-        const stop: AgentStop = { error: err, kind: "error", reason: err.message }
-        this.#tools.clear()
-        void this.emit("step-end", {})
-        this.#setStatus("idle")
-        void this.emit("stop", { ...stop, status: this.#status })
-        throw err
-      } finally {
-        this.#inFlight = undefined
-      }
-    })()
-
-    this.#inFlight = run
-    return run
-  }
-
-  stop(): void {
-    if (this.#closed || !this.#inFlight) return
-    this.#client.cancel(this.sessionId)
-  }
-
-  /**
-   * Status change driven by a `session/update`. Outside a prompt of ours no
-   * response will end the work, so it is settled once the updates stop.
-   */
-  #noteActivity(status?: AcpBranchStatus): void {
-    if (status) this.#setStatus(status)
-    if (!this.#inFlight) this.#outOfTurn.arm(() => this.#settleOutOfTurn(), this.#settleMs)
-  }
-
-  #settleOutOfTurn(force = false): void {
-    if (this.#closed || this.#inFlight) return
-    if (!force && hasPendingTool(this.#tools)) {
-      this.#outOfTurn.arm(() => this.#settleOutOfTurn(true), OUT_OF_TURN_TOOL_CAP_MS)
-      return
-    }
-    this.#tools.clear()
-    void this.emit("step-end", {})
-    this.#setStatus("idle")
-  }
-
-  /** @internal Route a `session/update` notification scoped to this branch session. */
-  handleUpdate(update: AcpSessionUpdate): void {
-    if (this.#closed) return
-    switch (update.sessionUpdate) {
-      case "agent_thought_chunk": {
-        const block = update.content
-        if (block.type === "text" && block.text) {
-          this.#noteActivity("streaming")
-          void this.emit("reasoning-delta", { delta: block.text })
-        }
-        return
-      }
-      case "agent_message_chunk": {
-        const block = update.content
-        if (block.type === "text" && block.text) {
-          this.#noteActivity("streaming")
-          this.#lastReplyText += block.text
-          void this.emit("text-delta", { delta: block.text })
-        }
-        return
-      }
-      case "tool_call":
-      case "tool_call_update": {
-        const existing = this.#tools.get(update.toolCallId)
-        const { result, tracked } = mapToolCallUpdate(update, existing)
-        this.#tools.set(tracked.id, tracked)
-        this.#noteActivity(tracked.completed ? undefined : "running-tools")
-        const rawTitle = update.title?.trim()
-        const title = rawTitle && rawTitle.length > 0 ? rawTitle : tracked.call.name
-        let status: AcpBranchToolEvent["status"] = "running"
-        if (result) status = result.isError ? "error" : "done"
-        void this.emit("tool", {
-          call: tracked.call,
-          ...(result ? { result } : {}),
-          status,
-          title,
-        })
-        return
-      }
-      default: {
-        return
-      }
-    }
-  }
-
-  /** @internal Notify this branch when the underlying ACP process exits unexpectedly. */
-  handleProcessExit(error: Error): void {
-    if (this.#closed) return
-    this.#outOfTurn.cancel()
-    this.#tools.clear()
-    this.#setStatus("idle")
-    void this.emit("stop", { error, kind: "error", reason: error.message, status: this.#status })
-  }
-
-  async close(): Promise<void> {
-    if (this.#closed) return
-    this.#closed = true
-    this.#outOfTurn.cancel()
-    this.#onClose()
-    if (!this.#client.closed) {
-      await Promise.race([
-        this.#client.closeSession(this.sessionId).catch(() => {}),
-        new Promise<void>((resolve) => setTimeout(resolve, 400)),
-      ])
-    }
-  }
-}
-
 export type AcpBackendEvents = {
   commands: { commands: readonly AcpAvailableCommand[] }
   message: { message: Message }
@@ -415,12 +145,6 @@ export type AcpBackendOptions = {
   env?: NodeJS.ProcessEnv
   /** Opt-in remote MCP servers forwarded to the ACP agent (empty by default so ACP agents don't get duplicates). */
   extraMcpServers?: readonly AcpHttpMcpServer[]
-  /** Optional extra system hint appended to session creation/fork metadata (e.g. side-branch panel). */
-  extraSystemHint?: string
-  /** Chronological excerpt from a parent thread, injected on the first turn when `session/fork` is unavailable. */
-  fallbackContext?: string
-  /** Parent ACP session id to fork on startup via `session/fork` (falls back to `session/new` + `fallbackContext`). */
-  forkFromSessionId?: string
   logger?: Logger
   mode?: string
   model?: string
@@ -437,8 +161,6 @@ export type AcpBackendOptions = {
    * `OUT_OF_TURN_TURN_CAP_MS`).
    */
   outOfTurnTurnCapMs?: number
-  /** Enforce read-only permission guard on the primary session (used for external `/btw` panels). */
-  readOnly?: boolean
   reasoning?: string
   /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
   resumeLatest?: boolean
@@ -506,9 +228,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   /** Quota error of the turn before the current one, while that turn was quota-stuck. */
   #priorQuotaError?: string
   #stateFile?: AcpStateFile
-  #branchSessions = new Map<string, AcpBranchSession>()
-  #forkedFromParent = false
-  #pendingFirstTurnPrefix?: string
   #outOfTurn = new OutOfTurnSettle()
   /** The agent runs a model turn of its own whose result has not arrived yet. */
   #autonomousTurn = false
@@ -575,11 +294,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       onPermission: this.#wrapPermission(opts.onPermission),
     })
     this.#client.on("update", ({ sessionId, update }) => {
-      const branch = this.#branchSessions.get(sessionId)
-      if (branch) {
-        branch.handleUpdate(update)
-        return
-      }
       if (this.#sessionId && sessionId !== this.#sessionId) return
       this.#handleUpdate(update)
     })
@@ -589,10 +303,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       const err = new Error(
         `ACP agent \`${this.agent.label}\` exited unexpectedly (${exitSignal ?? `code ${code ?? "unknown"}`})`
       )
-      for (const branch of this.#branchSessions.values()) {
-        branch.handleProcessExit(err)
-      }
-      this.#branchSessions.clear()
       this.#lastStop = { error: err, kind: "error", reason: err.message }
       this.#outOfTurn.cancel()
       this.#autonomousTurn = false
@@ -639,12 +349,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   #wrapPermission(handler: AcpPermissionHandler | undefined): AcpPermissionHandler {
     return async (req) => {
-      if (
-        (this.#opts.readOnly === true || this.#branchSessions.has(req.sessionId)) &&
-        isMutatingAcpPermissionRequest(req)
-      ) {
-        return rejectPermissionResult(req)
-      }
       if (!handler) return { outcome: { outcome: "cancelled" } }
       return handler(req)
     }
@@ -720,15 +424,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   get supportsListSessions(): boolean {
     return this.#initResult?.agentCapabilities?.sessionCapabilities?.list !== undefined
-  }
-
-  get supportsForkSession(): boolean {
-    return this.#initResult?.agentCapabilities?.sessionCapabilities?.fork !== undefined
-  }
-
-  /** True when this backend booted by forking a parent ACP session via `session/fork`. */
-  get forkedFromParent(): boolean {
-    return this.#forkedFromParent
   }
 
   get availableCommands(): readonly AcpAvailableCommand[] {
@@ -893,94 +588,12 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     })
   }
 
-  async createBranchSession(opts?: AcpCreateBranchOptions): Promise<AcpBranchSession> {
-    if (this.#disposed) throw new Error("ACP backend is disposed")
-    await this.#ensureMcpServer()
-    const extras = this.#sessionExtras({
-      extraSystemHint: opts?.systemHint ?? SIDE_BRANCH_SYSTEM_HINT,
-    })
-
-    let sessionId = ""
-    let forked = false
-    let state: AcpSessionState = {}
-    if (this.supportsForkSession && this.#sessionId) {
-      try {
-        const res = await this.#client.forkSession({
-          cwd: this.cwd,
-          ...extras,
-          sessionId: this.#sessionId,
-        })
-        sessionId = res.sessionId
-        forked = true
-        state = res
-      } catch (error) {
-        this.#logger?.warn(
-          `ACP session/fork failed (${toError(error).message}); falling back to session/new with context`
-        )
-      }
-    }
-
-    if (!sessionId) {
-      const res = await this.#client.newSession({ cwd: this.cwd, ...extras })
-      sessionId = res.sessionId
-      forked = false
-      state = res
-    }
-
-    if (opts?.reasoning) await this.#setBranchReasoning(sessionId, state, opts.reasoning)
-
-    const branch = new AcpBranchSession({
-      client: this.#client,
-      fallbackContext: opts?.fallbackContext,
-      forked,
-      onClose: () => {
-        this.#branchSessions.delete(sessionId)
-      },
-      sessionId,
-      settleMs: this.#opts.outOfTurnSettleMs,
-      systemHint: opts?.systemHint,
-    })
-    this.#branchSessions.set(sessionId, branch)
-    return branch
-  }
-
-  /**
-   * Set the reasoning level on a branch session without touching the parent's
-   * state. Best effort: a branch left at the agent's own level still answers.
-   */
-  async #setBranchReasoning(
-    sessionId: string,
-    state: AcpSessionState,
-    level: string
-  ): Promise<void> {
-    const own =
-      state.configOptions?.find((o) => o.category === "thought_level") ??
-      state.configOptions?.find((o) => o.id === "thought_level")
-    const opt = own ?? this.#findConfigOption("thought_level")
-    if (!opt?.options?.some((o) => o.value === level)) return
-    if (own?.currentValue === level) return
-    try {
-      await this.#client.setConfigOption(sessionId, opt.id, level)
-    } catch (error) {
-      this.#logger?.warn(
-        `Failed to set reasoning \`${level}\` on ACP branch session: ${toError(error).message}`
-      )
-    }
-  }
-
-  async #closeAllBranches(): Promise<void> {
-    const branches = [...this.#branchSessions.values()]
-    this.#branchSessions.clear()
-    await Promise.all(branches.map((branch) => branch.close().catch(() => {})))
-  }
-
   async loadSession(sessionId: string, opts?: { title?: string }): Promise<void> {
     if (!this.supportsLoadSession) {
       throw new Error(`Agent \`${this.agent.label}\` does not support resuming sessions via ACP`)
     }
     this.stop()
     await this.waitIdle()
-    await this.#closeAllBranches()
     const prevId = this.#sessionId
     this.#tools.clear()
     this.#elicitationSummaries.clear()
@@ -1016,7 +629,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   async newSession(): Promise<void> {
     this.stop()
     await this.waitIdle()
-    await this.#closeAllBranches()
     const prevId = this.#sessionId
     this.#tools.clear()
     this.#elicitationSummaries.clear()
@@ -1164,7 +776,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#disposed = true
     this.#outOfTurn.cancel()
     this.#discardQueue()
-    await this.#closeAllBranches()
     this.#stateFile?.remove({ preserveRestore: opts?.preserveRestore })
     if (this.#sessionId && !this.#client.closed) {
       await Promise.race([
@@ -1198,7 +809,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.#mcpServer.setTools(this.#bridgeTools)
   }
 
-  #sessionExtras(opts?: { extraSystemHint?: string }): {
+  #sessionExtras(): {
     _meta?: Record<string, unknown>
     mcpServers: AcpHttpMcpServer[]
   } {
@@ -1214,12 +825,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.agent.id === "agy" || Boolean(cmd0 && /(?:^|[/\\])agy(?:\.exe)?$/i.test(cmd0))
     const activeBridgeTools =
       this.#bridgeTools.length > 0 && this.#mcpServer?.url ? this.#bridgeTools : []
-    const baseHint = isAgy ? buildAgySystemPromptAppend(activeBridgeTools) : undefined
-    const effectiveExtraHint = opts?.extraSystemHint ?? this.#opts.extraSystemHint
-    const hintParts = [baseHint, isAgy ? effectiveExtraHint : undefined].filter(
-      (part): part is string => Boolean(part?.trim())
-    )
-    const hint = hintParts.length > 0 ? hintParts.join("\n\n") : undefined
+    const hint = isAgy ? buildAgySystemPromptAppend(activeBridgeTools) : undefined
     return {
       ...(hint ? { _meta: { antigravity: { systemPrompt: { append: hint } } } } : {}),
       mcpServers,
@@ -1266,50 +872,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     await this.prepare()
 
     let resumed = false
-    if (opts.forkFromSessionId) {
-      if (this.supportsForkSession) {
-        this.#replayUserBuf = ""
-        this.#replaying = true
-        try {
-          const forked = await this.#client.forkSession({
-            cwd: this.cwd,
-            ...this.#sessionExtras(),
-            sessionId: opts.forkFromSessionId,
-          })
-          this.#sessionId = forked.sessionId
-          this.#forkedFromParent = true
-          this.#flushReplayUser()
-          this.#applySessionState(forked)
-          void this.emit("step-end", {})
-          resumed = true
-        } catch (error) {
-          this.#logger?.warn(
-            `ACP session/fork failed for \`${opts.forkFromSessionId}\` (${toError(error).message}); falling back to session/new with context`
-          )
-          this.#sessionId = ""
-          this.#tools.clear()
-          this.#elicitationSummaries.clear()
-          this.#usage = new AcpTokenUsage()
-          this.#replayUserBuf = ""
-        } finally {
-          this.#replaying = false
-        }
-      }
-      if (!resumed) {
-        const ctxParts: string[] = []
-        const hint = opts.extraSystemHint?.trim()
-        if (hint) ctxParts.push(hint)
-        const excerpt = opts.fallbackContext?.trim()
-        if (excerpt) ctxParts.push(`Context from the main conversation:\n${excerpt}`)
-        if (ctxParts.length > 0) {
-          this.#pendingFirstTurnPrefix = `<side_branch_context>\n${ctxParts.join("\n\n")}\n</side_branch_context>\n\n`
-        }
-      } else if (opts.extraSystemHint?.trim()) {
-        // Non-agy ACP agents ignore `_meta.antigravity.systemPrompt.append`, so
-        // reinforce the side-branch hint on the first turn there as well.
-        this.#pendingFirstTurnPrefix = `<side_branch_context>\n${opts.extraSystemHint.trim()}\n</side_branch_context>\n\n`
-      }
-    } else if (opts.sessionId) {
+    if (opts.sessionId) {
       if (!this.supportsLoadSession) {
         throw new Error(`Agent \`${this.agent.label}\` does not support \`--session\` resume`)
       }
@@ -1347,16 +910,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       const created = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
       this.#sessionId = created.sessionId
       this.#applySessionState(created)
-      if (!this.#pendingFirstTurnPrefix && !opts.forkFromSessionId) {
-        const ctxParts: string[] = []
-        const hint = opts.extraSystemHint?.trim()
-        if (hint) ctxParts.push(hint)
-        const excerpt = opts.fallbackContext?.trim()
-        if (excerpt) ctxParts.push(`Context from the main conversation:\n${excerpt}`)
-        if (ctxParts.length > 0) {
-          this.#pendingFirstTurnPrefix = `<side_branch_context>\n${ctxParts.join("\n\n")}\n</side_branch_context>\n\n`
-        }
-      }
     }
 
     if (opts.model) {
@@ -1531,24 +1084,10 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     }
   }
 
-  #applyPendingFirstTurnPrefix(
-    prompt: ReturnType<typeof messagesToAcpPrompt>
-  ): ReturnType<typeof messagesToAcpPrompt> {
-    const prefix = this.#pendingFirstTurnPrefix
-    if (!prefix || prompt.length === 0) return prompt
-    this.#pendingFirstTurnPrefix = undefined
-    const first = prompt[0]!
-    if (first.type === "text") {
-      return [{ ...first, text: `${prefix}${first.text}` }, ...prompt.slice(1)]
-    }
-    return [{ text: prefix.trimEnd(), type: "text" }, ...prompt]
-  }
-
   #dispatchConcurrent(batch: Message[]): Promise<void> {
-    const rawPrompt = messagesToAcpPrompt(batch)
+    const prompt = messagesToAcpPrompt(batch)
     for (const m of batch) void this.emit("message", { message: m })
-    if (rawPrompt.length === 0) return Promise.resolve()
-    const prompt = this.#applyPendingFirstTurnPrefix(rawPrompt)
+    if (prompt.length === 0) return Promise.resolve()
 
     const hadInFlight = this.#inFlight.size > 0
     if (!hadInFlight) {
@@ -1619,10 +1158,9 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     let lastKind: AgentStopKind = "natural"
     while (this.#queue.length > 0 && !this.#disposed) {
       const batch = this.#queue.shift()!
-      const rawPrompt = messagesToAcpPrompt(batch)
+      const prompt = messagesToAcpPrompt(batch)
       for (const m of batch) void this.emit("message", { message: m })
-      if (rawPrompt.length === 0) continue
-      const prompt = this.#applyPendingFirstTurnPrefix(rawPrompt)
+      if (prompt.length === 0) continue
 
       this.#lastReplyText = ""
       this.#tools.clear()

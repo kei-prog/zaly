@@ -166,6 +166,8 @@ export type AcpBackendOptions = {
   /** Resume the most recent workspace session on startup when `sessionId` is not explicitly given. */
   resumeLatest?: boolean
   sessionId?: string
+  /** Maximum time to wait for a steering acknowledgement after the prompt ends. */
+  steeringAckTimeoutMs?: number
   /** Write live PID state JSON (`true` = default path, string = custom path). */
   stateFile?: boolean | string
   /** Directory for Rex reboot restore snapshots (defaults to ~/.local/state/zaly/rex-restore when stateFile === true). */
@@ -215,6 +217,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #elicitationSummaries = new Map<string, string>()
   #queue: Message[][] = []
   #steering?: { pending?: Promise<void> }
+  #steerAck?: AbortController
   #running?: Promise<AgentStopKind>
   #inFlight = new Map<number, Promise<void>>()
   #nextInFlightId = 1
@@ -712,7 +715,14 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   }
 
   stop(): void {
+    // After prompt completion there is no turn left to cancel. Only the head
+    // was sent, so its delivery is uncertain even when we stop waiting.
+    const waitingForAck = !this.#steering && this.#steerAck
+    if (waitingForAck) {
+      void this.emit("pending-discard", { messages: this.#queue.shift()!, unconfirmed: true })
+    }
     this.#discardQueue()
+    if (waitingForAck) return
     if ((this.#turnOpen() || this.#autonomousTurn) && this.#sessionId) {
       this.#client.cancel(this.#sessionId)
     }
@@ -1082,6 +1092,8 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   }
 
   #discardQueue(): void {
+    this.#steerAck?.abort()
+    this.#steerAck = undefined
     this.#steering = undefined
     if (this.#queue.length === 0) return
     const dropped = this.#queue.splice(0).flat()
@@ -1163,7 +1175,15 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#steering = undefined
       // The prompt response can beat the steering acknowledgement. Don't
       // drain the same batch as a fresh prompt while delivery is undecided.
-      if (pending) await pending
+      const ack = this.#steerAck
+      if (pending && ack) {
+        const timer = setTimeout(() => ack.abort(), this.#opts.steeringAckTimeoutMs ?? 5000)
+        try {
+          await pending
+        } finally {
+          clearTimeout(timer)
+        }
+      }
     }
   }
 
@@ -1176,13 +1196,16 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       if (!prompt.length || (first.type === "text" && /^\s*\/[\w:-]+(?:\s|$)/.test(first.text)))
         return
 
+      const ack = new AbortController()
+      this.#steerAck = ack
       // oxlint-disable-next-line no-await-in-loop
       const result = await this.#client
-        .steer({ prompt, sessionId: this.#sessionId })
+        .steer({ prompt, sessionId: this.#sessionId }, ack.signal)
         .catch((error) => {
-          this.#logger?.warn("ACP steering failed", toError(error))
+          if (!ack.signal.aborted) this.#logger?.warn("ACP steering failed", toError(error))
         })
-      if (this.#queue[0] !== batch) return // stopped or disposed
+      if (this.#steerAck !== ack) return // stopped or disposed
+      this.#steerAck = undefined
       if (result?.outcome === "promptRequired") return
       this.#queue.shift()
       if (result?.outcome === "injected" || result?.outcome === "startedNewTurn") {

@@ -366,7 +366,8 @@ export class AcpClient extends Emitter<AcpClientEvents> {
     this.#pending.clear()
   }
 
-  request<T>(method: string, params?: unknown): Promise<T> {
+  request<T>(method: string, params?: unknown, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted()
     if (!this.#proc && !this.#socket) this.start()
     const id = this.#nextId++
     const { promise, reject, resolve } = Promise.withResolvers<T>()
@@ -381,7 +382,12 @@ export class AcpClient extends Emitter<AcpClientEvents> {
       this.#pending.delete(id)
       reject(toError(error))
     }
-    return promise
+    if (!signal) return promise
+    const abort = () => {
+      if (this.#pending.delete(id)) reject(signal.reason)
+    }
+    signal.addEventListener("abort", abort, { once: true })
+    return promise.finally(() => signal.removeEventListener("abort", abort))
   }
 
   notify(method: string, params?: unknown): void {
@@ -421,14 +427,21 @@ export class AcpClient extends Emitter<AcpClientEvents> {
     return this.request<AcpSessionPromptResult>("session/prompt", params)
   }
 
-  steer(params: AcpSessionPromptParams): Promise<{
+  steer(
+    params: AcpSessionPromptParams,
+    signal?: AbortSignal
+  ): Promise<{
     outcome: "injected" | "promptRequired" | "startedNewTurn" | "failed"
   }> {
     // Keep ownership of the next turn if the active one ends before delivery.
-    return this.request("_session/steering", {
-      ...params,
-      _meta: { steering: { idleBehavior: "promptRequired" } },
-    })
+    return this.request(
+      "_session/steering",
+      {
+        ...params,
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      },
+      signal
+    )
   }
 
   cancel(sessionId: string): void {

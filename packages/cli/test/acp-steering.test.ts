@@ -14,12 +14,12 @@ afterEach(async () => backend.dispose())
 
 // Keep the first prompt open. A session/list request acts as a barrier on the
 // same pipe, so a serial client can finish too, without any timing assumptions.
-async function connect(supported = true) {
+async function connect(supported = true, steeringAckTimeoutMs?: number) {
   const script = `
     const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }))
     const delta = text => console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
       params: { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } }))
-    let active, late
+    let active, late, missing
     const finish = stopReason => {
       if (active) reply(active, { stopReason })
       active = undefined
@@ -35,6 +35,10 @@ async function connect(supported = true) {
       })
       else if (method === "session/new") reply(id, { sessionId: "s" })
       else if (method === "session/prompt") {
+        if (missing) {
+          reply(missing, { outcome: "promptRequired" })
+          missing = undefined
+        }
         delta((active ? "overlap:" : "prompt:") + text)
         if (text === "first") active = id
         else reply(id, { stopReason: "end_turn" })
@@ -44,6 +48,7 @@ async function connect(supported = true) {
         }
         delta("steer:" + text)
         if (text === "late") late = () => reply(id, { outcome: "promptRequired" })
+        else if (text === "missing") missing = id
         else if (text === "accepted") late = () => setImmediate(() => reply(id, { outcome: "injected" }))
         else reply(id, { outcome: text === "error" ? "failed" : "injected" })
       } else if (method === "session/cancel") {
@@ -58,6 +63,7 @@ async function connect(supported = true) {
   backend = await AcpBackend.connect({
     agent: { command: [process.execPath, "-e", script], id: "codex", label: "Codex" },
     cwd: tmpdir(),
+    steeringAckTimeoutMs,
   })
   const output: string[] = []
   const accepted: unknown[] = []
@@ -130,6 +136,39 @@ test("an injection acknowledged after the main response is not sent again", asyn
   send("accepted")
   await finish()
   expect(output).toEqual(["prompt:first", "steer:accepted"])
+})
+
+test("only the post-turn acknowledgement expires, and a late fallback cannot resend the input", async () => {
+  const { accepted, discarded, output, send, started, stops } = await connect(true, 50)
+  await started
+  send("missing")
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  expect(stops).toEqual([])
+  expect(discarded).toEqual([])
+  await backend.listSessions()
+  send("next")
+  await backend.waitIdle()
+  expect(output).toEqual(["prompt:first", "steer:missing", "prompt:next"])
+  expect(discarded).toEqual([["missing", true]])
+  expect(accepted).toEqual(["first", "next"])
+  expect(backend.status).toBe("idle")
+})
+
+test("stop releases a missing acknowledgement immediately without cancelling the finished turn", async () => {
+  const { accepted, discarded, output, send } = await connect(true, 60_000)
+  send("missing")
+  await backend.listSessions()
+  send("queued")
+  backend.stop()
+  await backend.waitIdle()
+  send("next")
+  await backend.waitIdle()
+  expect(discarded).toEqual([
+    ["missing", true],
+    ["queued", false],
+  ])
+  expect(output).toEqual(["prompt:first", "steer:missing", "prompt:next"])
+  expect(accepted).toEqual(["first", "next"])
 })
 
 test("explicit stop discards pending steering and prevents late fallback", async () => {

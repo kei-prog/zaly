@@ -31,7 +31,6 @@ import {
 } from "../src/app/copy-snippets.ts"
 import { messageWidgets } from "../src/app/message.ts"
 import { attachStream } from "../src/app/stream.ts"
-import { ToolHistory } from "../src/app/tool-history.ts"
 import { findVisibleCopyHints, openCopyHints } from "../src/app/widgets/copy-hints.ts"
 
 class TestReader extends EventEmitter {
@@ -195,7 +194,6 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
       stdout: stdout as unknown as RendererOptions["stdout"],
     })
     const copyHistory = new CopyHistory()
-    const toolHistory = new ToolHistory()
     const agent = Object.assign(new Emitter<AgentEvents>(), {
       ctx: Object.assign(new Emitter<AgentContextEvents>(), { cwd: "/tmp" }),
       session: new Emitter<SessionEvents>(),
@@ -223,7 +221,6 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
       pick,
       renderer,
       state: { mode: "preview" },
-      toolHistory,
       yank: yankSpy,
     } as unknown as App
 

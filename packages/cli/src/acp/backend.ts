@@ -8,7 +8,7 @@ import type {
   ToolResult,
 } from "@zaly/ai"
 import type { Logger } from "@zaly/shared/logger"
-import type { AgentState, PlanEntry, PlanEntryStatus } from "../types.ts"
+import type { AgentState } from "../types.ts"
 import type { AcpBrokerConnectOptions } from "./broker.ts"
 import type { AcpElicitationHandler, AcpPermissionHandler } from "./client.ts"
 import type { TrackedToolCall } from "./mapper.ts"
@@ -465,61 +465,6 @@ function normalizeTitle(title?: string): string | undefined {
   return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined
 }
 
-function normalizePlanStatus(raw: unknown): PlanEntryStatus {
-  if (typeof raw !== "string") return "pending"
-  switch (raw.trim().toLowerCase()) {
-    case "completed":
-    case "done": {
-      return "completed"
-    }
-    case "in_progress":
-    case "in-progress":
-    case "active":
-    case "running": {
-      return "in_progress"
-    }
-    case "skipped": {
-      return "skipped"
-    }
-    case "failed":
-    case "error": {
-      return "failed"
-    }
-    default: {
-      return "pending"
-    }
-  }
-}
-
-function readPlanEntryText(rec: Record<string, unknown>): string {
-  if (typeof rec.content === "string") return rec.content
-  if (typeof rec.title === "string") return rec.title
-  if (typeof rec.text === "string") return rec.text
-  return ""
-}
-
-export function parseAcpPlanEntries(raw: unknown): PlanEntry[] {
-  if (!Array.isArray(raw)) return []
-  const entries: PlanEntry[] = []
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue
-    const rec = item as Record<string, unknown>
-    const content = readPlanEntryText(rec).replace(/\s+/g, " ").trim()
-    if (!content) continue
-    const rawPriority = typeof rec.priority === "string" ? rec.priority.trim().toLowerCase() : ""
-    const priority =
-      rawPriority === "high" || rawPriority === "medium" || rawPriority === "low"
-        ? rawPriority
-        : undefined
-    entries.push({
-      content,
-      ...(priority ? { priority } : {}),
-      status: normalizePlanStatus(rec.status),
-    })
-  }
-  return entries
-}
-
 /**
  * Long-lived ACP execution backend that drives an external ACP stdio agent
  * (such as `agy acp` or `opencode acp`) and emits UI-ready events for Zaly.
@@ -533,7 +478,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #initResult?: AcpInitializeResult
   #sessionId = ""
   #sessionTitle?: string
-  #plan: PlanEntry[] = []
   #configOptions: AcpConfigOption[] = []
   #models: AcpModelEntry[] = []
   #currentModelId?: string
@@ -723,10 +667,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   get sessionTitle(): string | undefined {
     return this.#sessionTitle
-  }
-
-  get plan(): readonly PlanEntry[] {
-    return this.#plan
   }
 
   get agentName(): string {
@@ -1046,7 +986,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#elicitationSummaries.clear()
     this.#usage = new AcpTokenUsage()
     this.#sessionTitle = normalizeTitle(opts?.title)
-    this.#plan = []
     this.#sessionId = sessionId
     this.#dropOutOfTurn()
     this.#replayUserBuf = ""
@@ -1083,7 +1022,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     this.#elicitationSummaries.clear()
     this.#usage = new AcpTokenUsage()
     this.#sessionTitle = undefined
-    this.#plan = []
     await this.#ensureMcpServer()
     const res = await this.#client.newSession({ cwd: this.cwd, ...this.#sessionExtras() })
     this.#sessionId = res.sessionId
@@ -1843,13 +1781,6 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
         }
         return
       }
-      case "plan": {
-        if (Array.isArray(update.entries)) {
-          this.#plan = parseAcpPlanEntries(update.entries)
-          void this.emit("state", {})
-        }
-        return
-      }
       default: {
         return
       }
@@ -1897,7 +1828,6 @@ export function acpAgentState(backend: AcpBackend, state: AgentState): () => voi
     state.agentTools = backend.bridgeTools
     state.cwd = backend.cwd
     state.model = backend.displayModel
-    state.plan = backend.plan.length > 0 ? backend.plan : undefined
     state.reasoning = backend.currentReasoning
     state.sessionTitle = backend.sessionTitle
     state.usage = backend.usage as unknown as TokenUsage

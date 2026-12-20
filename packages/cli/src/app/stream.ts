@@ -255,12 +255,13 @@ class AgentStream {
     )
   }
 
-  onPendingDiscard(messages?: readonly Message[]): void {
+  onPendingDiscard(messages?: readonly Message[], unconfirmed = false): void {
     if (!messages) {
       for (const pending of this.#pending.values()) pending.setPending(false)
       this.#pending.clear()
       return
     }
+    const suffix = unconfirmed ? " [delivery unconfirmed]" : " [cancelled]"
     for (const message of messages) {
       if (!message.id) continue
       const pending = this.#pending.get(message.id)
@@ -268,8 +269,8 @@ class AgentStream {
       if (message.role === "user" && pending.setMessage) {
         const content =
           typeof message.content === "string"
-            ? `${message.content} [cancelled]`
-            : [...message.content, { text: " [cancelled]", type: "text" as const }]
+            ? message.content + suffix
+            : [...message.content, { text: suffix, type: "text" as const }]
         pending.setMessage({ ...message, content })
       }
       pending.setPending(false)
@@ -308,8 +309,20 @@ class AgentStream {
         },
         opts
       )
-      acp.on("pending", ({ messages }) => this.onPending(messages), opts)
-      acp.on("pending-discard", ({ messages }) => this.onPendingDiscard(messages), opts)
+      acp.on(
+        "pending",
+        ({ messages, steering }) => {
+          // Pin the preceding reply in place before appending mid-turn input.
+          if (steering) this.#flushActive()
+          this.onPending(messages)
+        },
+        opts
+      )
+      acp.on(
+        "pending-discard",
+        ({ messages, unconfirmed }) => this.onPendingDiscard(messages, unconfirmed),
+        opts
+      )
       acp.on("message", ({ message }) => this.onMessage(message), opts)
       acp.on(
         "stream-event",

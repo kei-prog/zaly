@@ -40,6 +40,7 @@ const SPAWN_WAIT_TIMEOUT_MS = 1800
 const EARLY_UPDATE_TTL_MS = 3000
 
 const SESSION_SCOPED_METHODS = new Set([
+  "_session/steering",
   "session/close",
   "session/prompt",
   "session/set_config_option",

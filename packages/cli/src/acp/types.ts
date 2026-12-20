@@ -74,6 +74,7 @@ export type AcpAgentCapabilities = {
 }
 
 export type AcpInitializeResult = {
+  _meta?: { steering?: { supported?: boolean } }
   agentCapabilities?: AcpAgentCapabilities
   agentInfo?: {
     name?: string

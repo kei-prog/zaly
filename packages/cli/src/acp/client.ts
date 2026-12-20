@@ -421,6 +421,16 @@ export class AcpClient extends Emitter<AcpClientEvents> {
     return this.request<AcpSessionPromptResult>("session/prompt", params)
   }
 
+  steer(params: AcpSessionPromptParams): Promise<{
+    outcome: "injected" | "promptRequired" | "startedNewTurn" | "failed"
+  }> {
+    // Keep ownership of the next turn if the active one ends before delivery.
+    return this.request("_session/steering", {
+      ...params,
+      _meta: { steering: { idleBehavior: "promptRequired" } },
+    })
+  }
+
   cancel(sessionId: string): void {
     this.#abortElicitations(sessionId)
     this.notify("session/cancel", { sessionId })

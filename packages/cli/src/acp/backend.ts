@@ -21,6 +21,7 @@ import type {
   AcpModeEntry,
   AcpModelEntry,
   AcpResolvedAgent,
+  AcpSessionPromptParams,
   AcpSessionState,
   AcpSessionSummary,
   AcpSessionUpdate,
@@ -125,8 +126,8 @@ function hasPendingTool(tools: ReadonlyMap<string, TrackedToolCall>): boolean {
 export type AcpBackendEvents = {
   commands: { commands: readonly AcpAvailableCommand[] }
   message: { message: Message }
-  pending: { messages: Message[] }
-  "pending-discard": { messages: Message[] }
+  pending: { messages: Message[]; steering?: boolean }
+  "pending-discard": { messages: Message[]; unconfirmed?: boolean }
   "session-reset": Record<string, never>
   state: Record<string, never>
   status: { status: AgentStatus }
@@ -213,6 +214,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   #tools = new Map<string, TrackedToolCall>()
   #elicitationSummaries = new Map<string, string>()
   #queue: Message[][] = []
+  #steering?: { pending?: Promise<void> }
   #running?: Promise<AgentStopKind>
   #inFlight = new Map<number, Promise<void>>()
   #nextInFlightId = 1
@@ -697,13 +699,16 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     const messages = Array.isArray(message) ? message : [message]
     if (messages.length === 0) return
     for (const m of messages) m.id ??= uuidv7()
-    void this.emit("pending", { messages })
+    void this.emit("pending", { messages, steering: !!this.#steering })
     if (this.supportsConcurrentPrompt && this.#sessionId) {
       void this.#dispatchConcurrent(messages)
       return
     }
     this.#queue.push(messages)
     if (!this.#running) void this.#drain()
+    else if (this.#steering && !this.#steering.pending && this.#queue.length === 1) {
+      this.#steering.pending = this.#steerQueued()
+    }
   }
 
   stop(): void {
@@ -1077,6 +1082,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   }
 
   #discardQueue(): void {
+    this.#steering = undefined
     if (this.#queue.length === 0) return
     const dropped = this.#queue.splice(0).flat()
     if (dropped.length > 0) {
@@ -1146,6 +1152,49 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
     return task
   }
 
+  // ACP v1 prompts own a whole turn. Only the extension can add input to
+  // that turn without starting a second response stream.
+  async #prompt(params: AcpSessionPromptParams) {
+    if (this.#initResult?._meta?.steering?.supported === true) this.#steering = {}
+    try {
+      return await this.#client.prompt(params)
+    } finally {
+      const pending = this.#steering?.pending
+      this.#steering = undefined
+      // The prompt response can beat the steering acknowledgement. Don't
+      // drain the same batch as a fresh prompt while delivery is undecided.
+      if (pending) await pending
+    }
+  }
+
+  async #steerQueued(): Promise<void> {
+    while (this.#steering && this.#queue.length > 0) {
+      const batch = this.#queue[0]!
+      const prompt = messagesToAcpPrompt(batch)
+      // Slash commands need their own prompt. Never overtake one in the queue.
+      const first = prompt[0]
+      if (!prompt.length || (first.type === "text" && /^\s*\/[\w:-]+(?:\s|$)/.test(first.text)))
+        return
+
+      // oxlint-disable-next-line no-await-in-loop
+      const result = await this.#client
+        .steer({ prompt, sessionId: this.#sessionId })
+        .catch((error) => {
+          this.#logger?.warn("ACP steering failed", toError(error))
+        })
+      if (this.#queue[0] !== batch) return // stopped or disposed
+      if (result?.outcome === "promptRequired") return
+      this.#queue.shift()
+      if (result?.outcome === "injected" || result?.outcome === "startedNewTurn") {
+        for (const message of batch) void this.emit("message", { message })
+      } else {
+        // A lost acknowledgement does not prove that Codex missed the input.
+        void this.emit("pending-discard", { messages: batch, unconfirmed: true })
+      }
+    }
+    if (this.#steering) this.#steering.pending = undefined
+  }
+
   #drain(): Promise<AgentStopKind> {
     if (this.#running) return this.#running
     this.#running = this.#runLoop().finally(() => {
@@ -1173,7 +1222,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       this.#setStatus("streaming")
       try {
         // oxlint-disable-next-line no-await-in-loop
-        const res = await this.#client.prompt({ prompt, sessionId: this.#sessionId })
+        const res = await this.#prompt({ prompt, sessionId: this.#sessionId })
         this.#usage.addPromptUsage(res.usage)
         void this.emit("step-end", {})
         void this.emit("state", {})

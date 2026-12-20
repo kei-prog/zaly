@@ -226,10 +226,11 @@ class AgentStream {
     }
   }
 
-  onMessage(message: Message): void {
+  onMessage(message: Message, steering = false): void {
     const pending = message.id ? this.#pending.get(message.id) : undefined
     if (pending && message.id) {
-      this.#flushActive()
+      // A steering acknowledgement may arrive between two chunks of one reply.
+      if (!steering) this.#flushActive()
       pending.setMessage?.(message)
       pending.setPending(false)
       this.#pending.delete(message.id)
@@ -323,7 +324,7 @@ class AgentStream {
         ({ messages, unconfirmed }) => this.onPendingDiscard(messages, unconfirmed),
         opts
       )
-      acp.on("message", ({ message }) => this.onMessage(message), opts)
+      acp.on("message", ({ message, steering }) => this.onMessage(message, steering), opts)
       acp.on(
         "stream-event",
         ({ event }) => {

@@ -125,7 +125,7 @@ function hasPendingTool(tools: ReadonlyMap<string, TrackedToolCall>): boolean {
 
 export type AcpBackendEvents = {
   commands: { commands: readonly AcpAvailableCommand[] }
-  message: { message: Message }
+  message: { message: Message; steering?: boolean }
   pending: { messages: Message[]; steering?: boolean }
   "pending-discard": { messages: Message[]; unconfirmed?: boolean }
   "session-reset": Record<string, never>
@@ -715,12 +715,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   }
 
   stop(): void {
-    // After prompt completion there is no turn left to cancel. Only the head
-    // was sent, so its delivery is uncertain even when we stop waiting.
     const waitingForAck = !this.#steering && this.#steerAck
-    if (waitingForAck) {
-      void this.emit("pending-discard", { messages: this.#queue.shift()!, unconfirmed: true })
-    }
     this.#discardQueue()
     if (waitingForAck) return
     if ((this.#turnOpen() || this.#autonomousTurn) && this.#sessionId) {
@@ -1092,7 +1087,11 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
   }
 
   #discardQueue(): void {
-    this.#steerAck?.abort()
+    // Only the head was sent. Cancellation cannot confirm whether it arrived.
+    if (this.#steerAck) {
+      this.#steerAck.abort()
+      void this.emit("pending-discard", { messages: this.#queue.shift()!, unconfirmed: true })
+    }
     this.#steerAck = undefined
     this.#steering = undefined
     if (this.#queue.length === 0) return
@@ -1209,7 +1208,7 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       if (result?.outcome === "promptRequired") return
       this.#queue.shift()
       if (result?.outcome === "injected" || result?.outcome === "startedNewTurn") {
-        for (const message of batch) void this.emit("message", { message })
+        for (const message of batch) void this.emit("message", { message, steering: true })
       } else {
         // A lost acknowledgement does not prove that Codex missed the input.
         void this.emit("pending-discard", { messages: batch, unconfirmed: true })

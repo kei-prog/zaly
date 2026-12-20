@@ -109,6 +109,9 @@ test("Codex accepts follow-ups in order without replacing the original turn or r
   send("error")
   send("last")
   await ready.promise
+  const reply = nodes.at(-1)
+  stream.onDelta("text", " continued")
+  expect(nodes.at(-1)).toBe(reply)
   expect(backend.status).toBe("streaming")
   expect(stops).toEqual([])
   await finish()
@@ -179,7 +182,7 @@ test("explicit stop discards pending steering and prevents late fallback", async
   await backend.waitIdle()
   expect(output).toEqual(["prompt:first", "steer:late", "cancel"])
   expect(discarded).toEqual([
-    ["late", false],
+    ["late", true],
     ["queued", false],
   ])
   expect(stops).toEqual(["aborted"])

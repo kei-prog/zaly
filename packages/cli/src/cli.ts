@@ -98,11 +98,6 @@ export function mainCommand(cli = new Cli()) {
         type: "string",
         description: "Prompt to submit automatically once interactive TUI startup completes",
       },
-      "btw-file": {
-        type: "string",
-        description:
-          "Internal handoff JSON path used when launching a forked `/btw` side-panel window",
-      },
       format: {
         type: "string",
         description: "Ask the agent to reply in the given format (json, yaml, html, etc.)",

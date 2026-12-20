@@ -13,7 +13,6 @@ import type { Overlay } from "@zaly/tui/widgets/overlay"
 import type { TextContent } from "@zaly/tui/widgets/text"
 import type { AcpBackend } from "../acp/backend.ts"
 import type { AcpBridgeToolName } from "../acp/mcp-server.ts"
-import type { BtwLaunchPayload } from "../app/btw-launcher.ts"
 import type { CliEvents, CliSlots, Flags } from "../types.ts"
 
 import { defaultTools } from "@zaly/config"
@@ -42,7 +41,6 @@ export class CliContext extends BaseLogger {
   #startupLogs: LogEntry[] = []
   #agent?: Agent
   #acp?: AcpBackend
-  #btwPayload?: BtwLaunchPayload
   #cleanup?: Promise<void>
   systemEnv = systemEnv
   events = new Emitter<CliEvents>()
@@ -214,11 +212,6 @@ export class CliContext extends BaseLogger {
     this.#acp = backend
   }
 
-  /** Loaded handoff payload when this Zaly process was spawned as an external `/btw` side panel. */
-  get btwPayload(): BtwLaunchPayload | undefined {
-    return this.#btwPayload
-  }
-
   get $agent(): Agent | undefined {
     return this.#agent
   }
@@ -299,21 +292,12 @@ export class CliContext extends BaseLogger {
 
   async loadConfig(): Promise<ConfigManager> {
     if (this.#config) return this.#config
-    if (this.flags.btwFile && !this.#btwPayload) {
-      const { consumeBtwLaunchFile } = await import("../app/btw-launcher.ts")
-      const payload = consumeBtwLaunchFile(this.flags.btwFile)
-      if (payload) {
-        this.#btwPayload = payload
-        this.#applyBtwPayload(payload)
-      }
-    }
     await this.dotenv()
     const { loadConfig } = await import("@zaly/config")
     let trust: Config["trust"] = undefined
     if (this.flags.trust !== undefined) trust = this.flags.trust ? "always" : "never"
     this.#config = await this.timings.span("config", () =>
       loadConfig({
-        ...(this.#btwPayload?.cwd ? { cwd: this.#btwPayload.cwd } : {}),
         disabled: (["commands", "plugins", "skills", "themes"] as const).filter(
           (t) => this.flags[t] === false
         ),
@@ -331,38 +315,6 @@ export class CliContext extends BaseLogger {
     // file settings intact for a later /agent local, even after config updates.
     this.#startedWithAcp = this.isAcp
     return this.#config
-  }
-
-  #applyBtwPayload(payload: BtwLaunchPayload): void {
-    const validReasoning = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const
-    const reasoning =
-      payload.reasoning && (validReasoning as readonly string[]).includes(payload.reasoning)
-        ? (payload.reasoning as (typeof validReasoning)[number])
-        : undefined
-    let agentFlags: Partial<Flags> = {}
-    if (payload.local) {
-      agentFlags = { local: this.flags.local ?? true }
-    } else if (payload.agent) {
-      agentFlags = { agent: this.flags.agent ?? payload.agent }
-    }
-    const next: Flags = {
-      ...this.flags,
-      ...agentFlags,
-      ...(payload.agentCmd ? { agentCmd: this.flags.agentCmd ?? payload.agentCmd } : {}),
-      ...(payload.agentMode ? { agentMode: this.flags.agentMode ?? payload.agentMode } : {}),
-      ...(payload.agentTools !== undefined
-        ? { agentTools: this.flags.agentTools ?? payload.agentTools }
-        : {}),
-      ...(payload.model ? { model: this.flags.model ?? payload.model } : {}),
-      ...(reasoning ? { reasoning: this.flags.reasoning ?? reasoning } : {}),
-      ...(payload.initialPrompt
-        ? { initialPrompt: this.flags.initialPrompt ?? payload.initialPrompt }
-        : {}),
-      ...(payload.localSessionPath
-        ? { session: this.flags.session ?? payload.localSessionPath }
-        : {}),
-    }
-    this.flags = next
   }
 
   get localModelFlags(): Pick<Flags, "model" | "reasoning"> {

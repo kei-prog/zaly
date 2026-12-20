@@ -1,7 +1,6 @@
 import type { ResolvedConfig } from "@zaly/config"
 import type { ThemeKey } from "@zaly/tui"
 import type { BoxStyle } from "@zaly/tui/widgets/box"
-import type { AppState } from "../../types.ts"
 import type { App } from "../app.ts"
 import type { LayoutItem, LayoutWidgets } from "./layout.ts"
 
@@ -141,20 +140,13 @@ const builtin = {
     widget: (props) =>
       text((ctx) => {
         const brand = ctx.style.primary.bold("zaly")
-        const appState = props as AppState
-        const btwPanel = appState.btwPanel ? ` ${ctx.style.info("btw")}` : ""
-        const btwBranches = appState.btwBranches
-        const btw =
-          btwBranches && btwBranches.count > 0
-            ? ` ${ctx.style.info(`btw:${btwBranches.count}${btwBranches.running > 0 ? "…" : ""}`)}`
-            : ""
-        if (!props.agentName) return `${brand}${btwPanel}${btw}`
+        if (!props.agentName) return brand
         const tools = (props.agentTools?.length ?? 0) > 0 ? ctx.style.success("+tools") : ""
         const mode =
           props.agentMode && props.agentMode !== "default"
             ? ` ${ctx.style.muted(`(${props.agentMode})`)}`
             : ""
-        return `${brand}${ctx.style.dim("/")}${ctx.style.accent.bold(props.agentName)}${tools}${mode}${btwPanel}${btw}`
+        return `${brand}${ctx.style.dim("/")}${ctx.style.accent.bold(props.agentName)}${tools}${mode}`
       }),
   },
 } as const satisfies LayoutWidgets

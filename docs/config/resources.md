@@ -30,32 +30,69 @@ roots; this compatibility discovery is for skills, not every zaly resource type.
 
 ## Inspect and enable resources
 
-Project resources start disabled. Run `/resources --project` to
-choose which project resources to use, or `/resources` to see all scopes. Your
-choices are saved in your user configuration, not in the project. If someone
-adds a new project resource later, it stays unchecked until you enable it—even
-if you previously enabled everything in that group. Until you save a project
-selection, zaly briefly reminds you about `/resources -p` when you open or reload
-a project that provides settings or resources.
+Run `/resources` to see all resources, or use `--project` or `--user` to show one
+scope. In this view, toggle **Project** to change [project trust](./index.md#project-trust);
+**User** is a display-only heading. Press **Tab** to toggle a row. **Enter** opens
+pack or MCP server details and toggles other selectable rows. **Esc** returns to
+the list from details.
 
-User resources are enabled by default. Use `/resources --user` to change those
-selections. If you prefer editing your user config directly, see the
-[`resources` setting](../reference/settings.md#resources). Use `/reload` to
-rediscover resources after files change.
+`/packs` and `/mcp` open the same tree filtered to one category. Their circle-marked
+**Project** and **User** rows toggle only that category in their scope, not project
+trust. Empty scopes stay visible and muted as **No packs** or **No MCP servers**,
+without a toggle. An untrusted project is marked **Not trusted**, rather than
+reported as empty; use `/resources` to change trust.
 
-Under `.zaly [project]`, check `config.json` separately to apply the project’s
-settings and let zaly install the packs it declares. Installing a pack does not
-enable its resources. Toggling the whole group does not approve `config.json`.
+Local project resources are off until selected. Once a project pack is enabled,
+its resources are selected by default unless you narrow the selection.
 
-Approval applies to that version of the file. If `config.json` changes, zaly
-stops using it the next time settings load. Review it and re-enable it in
-`/resources --project`. Your other resource selections are unchanged. This
-approval does not track changes to resource files or remote packs.
+User resources are enabled by default. Resource and pack selections are saved in
+your user configuration. Editing selections in the UI updates only the relevant
+category's rules; filtered views preserve unrelated resource selections.
+Use `/reload` to rediscover resources after files change.
 
 For diagnostics, `zaly --print-config` includes resolved resource locations. To
 start without a category, use `--no-skills`, `--no-commands`, `--no-themes`,
 `--no-plugins`, or `--no-packs` as appropriate. Disabling plugins and disabling
 resource packs are distinct controls.
+
+## Resource rules
+
+Each resource entry has separate `plugins`, `skills`, `commands`, and `themes`
+rule arrays. Patterns are relative to that category's directory:
+
+```json
+{
+  "resources": {
+    ".": {
+      "plugins": ["!hello.ts"],
+      "skills": ["**", "!experimental/**", "experimental/review/**"],
+      "commands": ["review.md"]
+    }
+  }
+}
+```
+
+A rule matches a resource's category-relative path or any of its parent folders.
+For example, `"brainstorming"` selects `brainstorming/SKILL.md`, `"!experimental"`
+excludes that skill folder and its descendants, and `"foo"` selects a plugin at
+`foo/index.ts`. Explicit patterns such as `"brainstorming/**"` also work.
+
+Rules are applied in order: `!pattern` deselects matches, and the last matching
+rule wins. An omitted category uses its normal default: on for user resources
+and enabled declared packs, off for loose project resources. An empty array
+selects nothing. A list beginning with a positive rule starts with nothing
+selected; one beginning with `!` starts with everything selected. The UI omits
+rules when the normal default already gives the selection. In particular, empty
+lists are unnecessary for loose project resources; they are retained when needed
+to disable a default-on category.
+
+The entry's `enabled` flag remains independent of category selections. MCP has
+separate `mcp.servers` and `mcp.tools` rules; see [MCP configuration](./mcp.md).
+
+## Update checks
+
+Zaly automatically checks for updates to itself and enabled packs at most once
+every 24 hours and notifies you when updates are available.
 
 ## Themes
 

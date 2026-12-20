@@ -15,6 +15,8 @@ async function withContext(run: (ctx: CliContext) => Promise<void>) {
   const ctx = new CliContext({ skills: false })
   try {
     await ctx.loadConfig()
+    for (const scope of ["user", "project"] as const)
+      Object.defineProperty(ctx.config[scope], "$", { value: { ...ctx.config[scope].$, mcp: {} } })
     await run(ctx)
   } finally {
     await ctx.cleanup()
@@ -63,6 +65,83 @@ test("loadAgent defers tools and prompt rendering until requested", async () => 
     expect(await agent.prompt()).toEqual(["ready"])
     expect(load).toHaveBeenCalledOnce()
     expect(render).toHaveBeenCalledOnce()
+  })
+})
+
+test("plugin-only MCP servers are available to the agent until unregistered", async () => {
+  await withContext(async (ctx) => {
+    const mcp = vi.spyOn(ctx, "mcp")
+    const unregister = ctx.plugins.registerMcpServer({
+      config: {
+        args: [
+          "-e",
+          `require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+          const { id, method } = JSON.parse(line);
+          if (id === undefined) return;
+          const response = method === 'server/discover' ? { error: { code: -32601, message: 'Method not found' } }
+            : { result: method === 'initialize'
+              ? { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } }
+              : method === 'tools/call' ? { content: [], structuredContent: { echo: 'ok' } }
+              : { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } };
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, ...response }));
+        });`,
+        ],
+        command: process.execPath,
+        type: "stdio",
+      },
+      id: "fixture",
+      scope: "user",
+      source: "plugin:test",
+    })
+    ctx.config.user.$.resources = { ".": { mcp: { servers: ["fixture"], tools: ["fixture.*"] } } }
+    const model = mockModel([
+      [
+        {
+          id: "run-mcp",
+          name: "mcp_run",
+          params: { code: "console.log((await fixture.echo({})).result.echo)" },
+          type: "tool-call",
+        },
+        { finishReason: "tool-calls", type: "finish", usage: { input: 1, output: 1 } },
+      ],
+      [
+        { delta: "done", type: "text-delta" },
+        { finishReason: "stop", type: "finish", usage: { input: 1, output: 1 } },
+      ],
+    ])
+    const { agent } = await loadAgent(ctx, { model, permissions: { preset: "yolo" }, session: {} })
+    expect(mcp).not.toHaveBeenCalled()
+    const manager = await ctx.mcp()
+    await manager.waitReady()
+    const context = async () => {
+      const request = {
+        messages: [],
+        prompt: await agent.prompt(),
+        signal: ctx.signal,
+        tools: await agent.tools(),
+      }
+      await agent.emitSerial("context", request)
+      return request
+    }
+    const before = await context()
+    expect(before.tools.map(({ name }) => name)).toContain("mcp_run")
+    expect(before.prompt.join("\n")).toContain("- Functions: echo")
+    const taskTools = await agent.tasks.tools()
+    expect(taskTools.map(({ name }) => name)).toContain("mcp_run")
+    agent.send({ content: "use the fixture", role: "user" }, { run: false })
+    await agent.run()
+    const results = agent.messages.filter((message) => message.role === "tool")
+    expect(results).toHaveLength(1)
+    expect(results[0].content).toMatchObject([
+      { name: "mcp_run", isError: false, content: [{ type: "text", text: "ok" }] },
+    ])
+
+    unregister()
+    await manager.waitReady()
+    expect(manager.clients()).toEqual([])
+    const after = await context()
+    expect(after.tools.map(({ name }) => name)).not.toContain("mcp_run")
+    expect(after.prompt.join("\n")).not.toContain("- Functions: echo")
   })
 })
 
@@ -188,3 +267,24 @@ test.each([
     }
   }
 )
+test("MCP registrations derive scope from plugin ownership, with explicit-plugin fallback", async () => {
+  await withContext(async (ctx) => {
+    const owner = vi.spyOn(ctx.config.resources, "owner")
+    owner.mockReturnValueOnce({ scope: "project" } as never)
+    owner.mockReturnValueOnce({ scope: "user" } as never)
+    owner.mockReturnValueOnce(undefined)
+    const paths = ["/pack/project/plugins/entry.ts", "/pack/user/plugins/entry.ts", "/extra.ts"]
+    const unregister = paths.map((plugin, index) =>
+      ctx.plugins.registerMcpServer({
+        config: { type: "http", url: "https://example.com/mcp" },
+        id: `fixture${index}`,
+        plugin,
+        source: "fixture",
+      })
+    )
+    expect(ctx.plugins.mcpServers.map(({ scope }) => scope)).toEqual(["project", "user", "user"])
+    paths.forEach((path) => expect(owner).toHaveBeenCalledWith(path))
+    unregister.forEach((fn) => fn())
+    owner.mockRestore()
+  })
+})

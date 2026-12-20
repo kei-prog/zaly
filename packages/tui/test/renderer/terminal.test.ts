@@ -6,6 +6,7 @@ const terminals: Terminal[] = []
 afterEach(() => {
   for (const terminal of terminals) terminal.stop()
   terminals.length = 0
+  vi.restoreAllMocks()
 })
 
 function makeTerminal(cols = 80, rows = 24, reserveBottom = 0) {
@@ -85,42 +86,6 @@ describe("Terminal OSC output", () => {
   })
 })
 
-describe("Terminal progress (OSC 9;4)", () => {
-  const loading = "\x1b]9;4;3\x1b\\"
-  const count = (out: string, seq: string) => out.split(seq).length - 1
-
-  afterEach(() => {
-    vi.useRealTimers()
-  })
-
-  test("re-sends an active state every 2s, not on every 100ms tick", () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
-    const { stdout, terminal } = makeTerminal()
-    terminal.start()
-    stdout.clear()
-    terminal.setProgress("loading")
-    expect(count(stdout.all, loading)).toBe(1)
-    vi.advanceTimersByTime(1900)
-    expect(count(stdout.all, loading)).toBe(1)
-    vi.advanceTimersByTime(100)
-    expect(count(stdout.all, loading)).toBe(2)
-    // Stays well inside the ~15s after which terminals drop a stale indicator.
-    vi.advanceTimersByTime(12_000)
-    expect(count(stdout.all, loading)).toBe(8)
-  })
-
-  test("stops re-sending once progress is cleared", () => {
-    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
-    const { stdout, terminal } = makeTerminal()
-    terminal.start()
-    terminal.setProgress("loading")
-    terminal.setProgress()
-    stdout.clear()
-    vi.advanceTimersByTime(10_000)
-    expect(stdout.all).toBe("")
-  })
-})
-
 describe("Terminal.sync", () => {
   test("wraps a block of writes with ?2026h / ?2026l", () => {
     const { stdout, terminal } = makeTerminal()
@@ -140,5 +105,56 @@ describe("Terminal.sync", () => {
       })
     ).toThrow("boom")
     expect(stdout.all.endsWith("\x1b[?2026l")).toBe(true)
+  })
+})
+
+describe("Terminal.suspend", () => {
+  test.skipIf(process.platform === "win32")(
+    "waits for SIGCONT and removes its signal listener",
+    async () => {
+      const { terminal, stdout } = makeTerminal()
+      const listeners = process.listenerCount("SIGCONT")
+      const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+        expect(pid).toBe(process.pid)
+        expect(signal).toBe("SIGTSTP")
+        expect(process.listenerCount("SIGCONT")).toBe(listeners + 1)
+        return true
+      })
+      const pending = terminal.suspend()
+      expect(kill).toHaveBeenCalledTimes(1)
+      process.emit("SIGCONT")
+      await pending
+      expect(process.listenerCount("SIGCONT")).toBe(listeners)
+      // The renderer owns releasing/restoring modes around this operation.
+      expect(stdout.all).toBe("")
+    }
+  )
+
+  test.skipIf(process.platform === "win32")(
+    "removes the signal listener when suspension fails",
+    async () => {
+      const { terminal } = makeTerminal()
+      const listeners = process.listenerCount("SIGCONT")
+      vi.spyOn(process, "kill").mockImplementation(() => {
+        throw new Error("suspend failed")
+      })
+      await expect(terminal.suspend()).rejects.toThrow("suspend failed")
+      expect(process.listenerCount("SIGCONT")).toBe(listeners)
+    }
+  )
+
+  test("does not send signals or add listeners on Windows", async () => {
+    const { terminal } = makeTerminal()
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const listeners = process.listenerCount("SIGCONT")
+    const kill = vi.spyOn(process, "kill")
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" })
+    try {
+      await terminal.suspend()
+      expect(kill).not.toHaveBeenCalled()
+      expect(process.listenerCount("SIGCONT")).toBe(listeners)
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+    }
   })
 })

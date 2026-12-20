@@ -53,8 +53,6 @@ export default defineConfig<DefaultTheme.Config & { runtime: { bun: string; node
       { text: "Guide", link: "/guide/" },
       { text: "Config", link: "/config/" },
       { text: "Extend", link: "/extend/" },
-      { text: "Reference", link: "/reference/cli" },
-      { text: "Developer", link: "/developer" },
     ],
     sidebar: [
       {
@@ -73,6 +71,7 @@ export default defineConfig<DefaultTheme.Config & { runtime: { bun: string; node
           { text: "Config Files", link: "/config/" },
           { text: "Authentication & Models", link: "/config/models" },
           { text: "Permissions", link: "/config/permissions" },
+          { text: "MCP Servers", link: "/config/mcp" },
           { text: "Resources & Appearance", link: "/config/resources" },
         ],
       },

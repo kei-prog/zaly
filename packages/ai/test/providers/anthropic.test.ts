@@ -123,6 +123,133 @@ describe("anthropic: request translation", () => {
     ])
   })
 
+  describe("native mid-conversation system messages", () => {
+    const image = {
+      mime: "image/png" as const,
+      source: { data: "iVBORw0K", type: "base64" as const },
+      type: "image" as const,
+    }
+    const toolRound: Message[] = [
+      { content: "hi", role: "user" },
+      {
+        content: [{ id: "call-1", name: "read", params: {}, type: "tool-call" }],
+        role: "assistant",
+      },
+      {
+        content: [{ content: "done", id: "call-1", name: "read", type: "tool-result" }],
+        role: "tool",
+      },
+    ]
+
+    async function send(model: string, messages: Message[]) {
+      const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
+      const provider = createAnthropic({ apiKey: "test", fetch })
+      await drain(provider.stream(streamReq({ caching: true, messages, model })))
+      return recorded[0].body as { messages: { role: string; content: unknown }[] }
+    }
+
+    test.each([
+      ["claude-opus-5-5", true],
+      ["claude-opus-4-8", true],
+      ["claude-fable-5-2", true],
+      ["claude-sonnet-5-5", true],
+      ["claude-haiku-5-5", true],
+      ["claude-sonnet-5", false],
+      ["claude-opus-4-7", false],
+      ["claude-opus-4-20250514", false],
+      ["claude-haiku-4-5-20251001", false],
+      ["anthropic.claude-opus-5-5", false],
+    ])("%s supports system messages: %s", async (model, expected) => {
+      const { supportsSystemMessages } = await import("../../src/providers/anthropic.ts")
+      expect(supportsSystemMessages(model)).toBe(expected)
+    })
+
+    test("a trailing system message after tool results is sent natively", async () => {
+      const body = await send("claude-opus-5-5", [
+        ...toolRound,
+        { content: [{ data: { id: "t1" }, tag: "task", type: "meta" }], role: "system" },
+        { content: "keep going", role: "system" },
+      ])
+      expect(body.messages.at(-1)).toEqual({
+        content: '<task>{"id":"t1"}</task>\n\nkeep going',
+        role: "system",
+      })
+      // The cache marker stays on the turn before the system message.
+      const results = body.messages.at(-2)?.content as Record<string, unknown>[]
+      expect(results.at(-1)?.cache_control).toEqual({ type: "ephemeral" })
+    })
+
+    test("a system message followed by an assistant turn is sent natively", async () => {
+      const body = await send("claude-opus-5-5", [
+        { content: "hi", role: "user" },
+        { content: "be concise", role: "system" },
+        { content: "ok", role: "assistant" },
+      ])
+      expect(body.messages.map((m) => m.role)).toEqual(["user", "system", "assistant"])
+    })
+
+    test.each<[string, Message[]]>([
+      [
+        "first",
+        [
+          { content: "note", role: "system" },
+          { content: "hi", role: "user" },
+        ],
+      ],
+      [
+        "after an assistant turn",
+        [
+          { content: "hi", role: "user" },
+          { content: "hello", role: "assistant" },
+          { content: "note", role: "system" },
+        ],
+      ],
+      [
+        "before a user turn",
+        [
+          { content: "hi", role: "user" },
+          { content: "note", role: "system" },
+          { content: "more", role: "user" },
+        ],
+      ],
+    ])("falls back to a reminder when placed %s", async (_name, messages) => {
+      const body = await send("claude-opus-5-5", messages)
+      expect(body.messages.some((m) => m.role === "system")).toBe(false)
+      expect(JSON.stringify(body)).toContain("<system-reminder>note</system-reminder>")
+    })
+
+    test("older models keep the reminder fallback", async () => {
+      const body = await send("claude-sonnet-4-5", [
+        ...toolRound,
+        { content: "note", role: "system" },
+      ])
+      expect(body.messages.some((m) => m.role === "system")).toBe(false)
+      expect(JSON.stringify(body)).toContain("<system-reminder>note</system-reminder>")
+    })
+
+    test("images in system messages survive as image blocks", async () => {
+      for (const model of ["claude-opus-5-5", "claude-sonnet-4-5"]) {
+        const body = await send(model, [
+          ...toolRound,
+          {
+            content: [{ data: { id: "t1" }, tag: "task", type: "meta" }, image],
+            role: "system",
+          },
+        ])
+        expect(body.messages.some((m) => m.role === "system")).toBe(false)
+        const content = body.messages.at(-1)?.content as Record<string, unknown>[]
+        expect(content.slice(-2)).toEqual([
+          { text: '<system-reminder><task>{"id":"t1"}</task></system-reminder>', type: "text" },
+          {
+            cache_control: { type: "ephemeral" },
+            source: { data: "iVBORw0K", media_type: "image/png", type: "base64" },
+            type: "image",
+          },
+        ])
+      }
+    })
+  })
+
   test("max_tokens defaults when caller omits it", async () => {
     const { fetch, recorded } = recordFetch(sseResponse(basicStream()))
     const provider = createAnthropic({ apiKey: "test", fetch })
@@ -1139,7 +1266,12 @@ describe("anthropic: stream parsing", () => {
       provider.stream(streamReq({ messages: [{ content: "q", role: "user" }], model: "m" }))
     )
     expect(message.content).toEqual([
-      { signature: "sig-xyz", text: "weighing options", type: "reasoning" },
+      {
+        binding: expect.stringMatching(/^[0-9a-f]{64}$/),
+        signature: "sig-xyz",
+        text: "weighing options",
+        type: "reasoning",
+      },
       { text: "answer", type: "text" },
     ])
   })
@@ -1308,3 +1440,135 @@ function messageDelta(stop_reason: string, usage: { output_tokens: number }) {
 function messageStop() {
   return { type: "message_stop" }
 }
+
+describe("anthropic: thinking block binding", () => {
+  function thinkingReply(signature: string) {
+    return sseResponse([
+      messageStart({ input_tokens: 5, output_tokens: 0 }),
+      contentBlockStart(0, { thinking: "", type: "thinking" }),
+      thinkingDelta(0, `thought ${signature}`),
+      signatureDelta(0, signature),
+      contentBlockStop(0),
+      contentBlockStart(1, { text: "", type: "text" }),
+      textDelta(1, `answer ${signature}`),
+      contentBlockStop(1),
+      messageDelta("end_turn", { output_tokens: 9 }),
+      messageStop(),
+    ])
+  }
+
+  type Body = { messages: { role: string; content: { type: string; signature?: string }[] }[] }
+  const signatures = (body: Body) =>
+    body.messages.flatMap((m) =>
+      Array.isArray(m.content)
+        ? m.content.filter((b) => b.type === "thinking").map((b) => b.signature)
+        : []
+    )
+
+  async function session(model = "claude-sonnet-5-5") {
+    let turn = 0
+    const { fetch, recorded } = recordFetch(() => thinkingReply(`sig-${++turn}`))
+    const provider = createAnthropic({ apiKey: "test", fetch })
+    const send = async (messages: Message[]) => {
+      const { message } = await collect(
+        provider.stream(streamReq({ caching: true, messages, model, reasoning: "medium" }))
+      )
+      return message
+    }
+    return { recorded, send }
+  }
+
+  test("append-only history keeps every thinking block", async () => {
+    const { recorded, send } = await session()
+    const history: Message[] = [{ content: "q1", role: "user" }]
+    history.push(await send(history), { content: "q2", role: "user" })
+    history.push(await send(history), { content: "q3", role: "user" })
+    await send(history)
+    expect(signatures(recorded[2].body as Body)).toEqual(["sig-1", "sig-2"])
+  })
+
+  test("an edit drops the stale blocks but keeps blocks produced after it", async () => {
+    const { recorded, send } = await session()
+    const history: Message[] = [{ content: "q1", role: "user" }]
+    history.push(await send(history), { content: "q2", role: "user" })
+    history.push(await send(history), { content: "q3", role: "user" })
+    // Edit the first turn (masking, keep-tail compaction): both blocks are stale.
+    history[0] = { content: "q1 (masked)", role: "user" }
+    history.push(await send(history), { content: "q4", role: "user" })
+    expect(signatures(recorded[2].body as Body)).toEqual([])
+    // The block produced after the edit is bound to the edited history.
+    await send(history)
+    expect(signatures(recorded[3].body as Body)).toEqual(["sig-3"])
+    // Text and tool calls from the stale turns are still replayed.
+    expect(JSON.stringify(recorded[3].body)).toContain("answer sig-1")
+  })
+
+  test("a changed system prompt drops earlier blocks", async () => {
+    const { fetch, recorded } = recordFetch(() => thinkingReply("sig-1"))
+    const provider = createAnthropic({ apiKey: "test", fetch })
+    const req = (prompt: string, messages: Message[]) =>
+      streamReq({ messages, model: "claude-sonnet-5-5", prompt: [prompt], reasoning: "medium" })
+    const history: Message[] = [{ content: "q1", role: "user" }]
+    const first = await collect(provider.stream(req("v1", history)))
+    history.push(first.message, { content: "q2", role: "user" })
+    await drain(provider.stream(req("v1", history)))
+    await drain(provider.stream(req("v2", history)))
+    expect(signatures(recorded[1].body as Body)).toEqual(["sig-1"])
+    expect(signatures(recorded[2].body as Body)).toEqual([])
+  })
+
+  test("blocks without a binding are left for the API to judge", async () => {
+    const { recorded, send } = await session()
+    await send([
+      { content: "q1", role: "user" },
+      {
+        content: [
+          { signature: "legacy", text: "old", type: "reasoning" },
+          { text: "a1", type: "text" },
+        ],
+        role: "assistant",
+      },
+      { content: "q2", role: "user" },
+    ])
+    expect(signatures(recorded[0].body as Body)).toEqual(["legacy"])
+  })
+
+  test("models that check bindings get the drop_block safety net", async () => {
+    const { recorded, send } = await session("claude-sonnet-5-5")
+    await send([{ content: "q", role: "user" }])
+    const { body, headers } = recorded[0]
+    expect((body as { thinking: unknown }).thinking).toEqual({
+      block_binding: { prefix_mismatch_behavior: "drop_block" },
+      type: "adaptive",
+    })
+    expect(headers["anthropic-beta"]).toBe("thinking-binding-controls-2026-08-01")
+  })
+
+  test("the binding beta is appended to existing beta headers", async () => {
+    const { fetch, recorded } = recordFetch(() => thinkingReply("sig"))
+    const provider = createAnthropic({
+      apiKey: "test",
+      fetch,
+      headers: { "anthropic-beta": "oauth-2025-04-20" },
+    })
+    await drain(
+      provider.stream(
+        streamReq({
+          messages: [{ content: "q", role: "user" }],
+          model: "claude-opus-5-5",
+          reasoning: "medium",
+        })
+      )
+    )
+    expect(recorded[0].headers["anthropic-beta"]).toBe(
+      "oauth-2025-04-20,thinking-binding-controls-2026-08-01"
+    )
+  })
+
+  test("older models get no block_binding", async () => {
+    const { recorded, send } = await session("claude-opus-4-8")
+    await send([{ content: "q", role: "user" }])
+    expect(JSON.stringify(recorded[0].body)).not.toContain("block_binding")
+    expect(recorded[0].headers["anthropic-beta"]).toBeUndefined()
+  })
+})

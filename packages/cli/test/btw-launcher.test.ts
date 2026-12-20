@@ -641,7 +641,7 @@ describe("ACP broker cross-client session/fork and AcpBackend bootstrap fork", (
       dir
     )
     const prevCwd = process.cwd()
-    const ctx = new CliContext({ btwFile: handoffPath, local: true, mcp: false })
+    const ctx = new CliContext({ btwFile: handoffPath, local: true })
     await ctx.loadConfig()
     expect(process.cwd()).toBe(prevCwd)
     expect(ctx.config.paths.cwd).toBe(dir)

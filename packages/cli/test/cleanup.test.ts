@@ -89,7 +89,7 @@ test("the root cleanup hook disposes plugins after the models subcommand", async
   }
 })
 
-test("cleanup forwards preserveRestore for SIGTERM/SIGHUP and closes ACP/MCP", async () => {
+test("cleanup forwards preserveRestore for SIGTERM/SIGHUP when disposing ACP", async () => {
   for (const [code, preserveRestore] of [
     [0, false],
     [129, true],
@@ -98,12 +98,10 @@ test("cleanup forwards preserveRestore for SIGTERM/SIGHUP and closes ACP/MCP", a
     const ctx = new CliContext()
     const disposeAcp = vi.fn(async () => {})
     ctx.acp = { dispose: disposeAcp } as unknown as NonNullable<CliContext["acp"]>
-    const closeMcp = vi.spyOn(ctx.mcp, "close").mockResolvedValue()
 
     ctx.exit(code)
     await ctx.cleanup()
 
-    expect(closeMcp).toHaveBeenCalledOnce()
     expect(disposeAcp).toHaveBeenCalledWith({ preserveRestore })
   }
 })

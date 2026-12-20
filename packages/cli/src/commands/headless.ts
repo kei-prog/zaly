@@ -54,13 +54,13 @@ export async function run(ctx: CliContext): Promise<void> {
     )
 
   await ctx.plugins.load()
-  if (ctx.flags.mcp !== false && ctx.mcp.configuredNames().length > 0) {
-    await ctx.mcp.connectAll()
-  }
 
   const { agent } = await loadAgent(ctx, { heartbeatMs: undefined, session: {} })
 
   if (!agent.model) throw new Error("No model loaded. Pass --model <provider/model>.")
+
+  const mcp = await ctx.mcp()
+  await mcp.waitReady()
 
   const plain = new Set(["text", "txt", "plain", "plaintext"])
 
@@ -100,12 +100,6 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
   if (!agent) throw new Error("ACP agent configuration could not be resolved")
 
   const autoApprove = ctx.flags.permission === "yolo" || ctx.flags.yolo === true
-  const extraMcpServers =
-    ctx.flags.mcp === false
-      ? []
-      : await ctx.mcp.resolveAcpForwardServers({
-          forwardAll: ctx.flags.forwardMcp === true,
-        })
   const backend = await AcpBackend.connect({
     agent,
     cwd: ctx.config.paths.cwd,
@@ -113,7 +107,6 @@ async function runAcpHeadless(ctx: CliContext, prompt: string): Promise<void> {
       ...ctx.systemEnv,
       ...agent.env,
     },
-    extraMcpServers,
     logger: ctx.logger.child("acp"),
     mode: ctx.flags.agentMode,
     model: ctx.flags.model,

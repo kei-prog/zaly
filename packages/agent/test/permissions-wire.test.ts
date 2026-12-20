@@ -1,4 +1,4 @@
-import type { StreamEvent } from "@zaly/ai"
+import type { StreamEvent, ToolResult } from "@zaly/ai"
 import type { Agent } from "../src/agent.ts"
 
 import { defineTool, justText } from "@zaly/ai"
@@ -22,9 +22,11 @@ import { join } from "pathe"
 import { Type } from "typebox"
 import { describe, expect, test, vi } from "vitest"
 import { bashTool } from "../src/tools/bash.ts"
+import { editTool } from "../src/tools/edit.ts"
 import { fetchTool } from "../src/tools/fetch.ts"
 import { findTool } from "../src/tools/find.ts"
 import { grepTool } from "../src/tools/grep.ts"
+import { writeTool } from "../src/tools/write.ts"
 import { loadAgent, mockModel } from "./helpers.ts"
 
 const testWithRg = test.skipIf(!which("rg"))
@@ -653,3 +655,131 @@ describe("missing file grant confirmation", () => {
     }
   )
 })
+
+test.each([true, false])(
+  "background MCP permission checks after turn end (configured allow: %s)",
+  async (allowed) => {
+    const release = Promise.withResolvers<void>()
+    const completed = Promise.withResolvers<ToolResult>()
+    const allow = vi.fn(async () => true)
+    const tool = defineTool({
+      name: "delayed_camera",
+      params: () => Type.Object({}),
+      call: async (_, ctx) => {
+        await release.promise
+        if (!ctx.permissions) throw new Error("Missing permissions")
+        await ctx.permissions.mcp("camera.snapshot")
+        return "snapshot allowed"
+      },
+    })
+    const agent = await loadAgent({
+      allow,
+      heartbeatMs: undefined,
+      model: mockModel(callThenStop(tool.name)),
+      permissions: {
+        preset: "readonly",
+        mcp: { tools: { allow: allowed ? ["camera.snapshot"] : [] } },
+      },
+      tools: [tool],
+    })
+    agent.tasks.graceMs = 1
+    agent.tasks.on("task-done", ({ result }) => completed.resolve(result))
+    try {
+      await runWithTimeout(agent)
+      expect(agent.tasks.running()).toHaveLength(1)
+      release.resolve()
+      const result = await completed.promise
+      if (allowed) {
+        expect(result.isError).not.toBe(true)
+        expect(justText(result.content)).toBe("snapshot allowed")
+      } else {
+        expect(result.error?.message).toBe("The requesting turn has ended.")
+      }
+      expect(allow).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      await agent.dispose()
+    }
+  }
+)
+
+test("editing project config asks once for the directory and permits creating a plugin", async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-config-approval-")))
+  const config = join(cwd, ".zaly")
+  mkdirSync(config)
+  const file = join(config, "config.json")
+  const plugin = join(config, "plugins", "example.ts")
+  writeFileSync(file, "{}")
+  const allow = vi.fn(async () => true)
+  const [edit] = callThenStop("edit", {
+    path: file,
+    edits: [{ oldText: "{}", newText: '{"ui":{"images":false}}' }],
+  })
+  const [write, stop] = callThenStop(
+    "write",
+    { path: plugin, content: "export default () => {}" },
+    "plugin-write"
+  )
+  const agent = await loadAgent({
+    allow,
+    cwd,
+    model: mockModel([edit!, write!, stop!]),
+    permissions: { preset: "permissive" },
+    tools: [editTool, writeTool],
+  })
+  try {
+    await runWithTimeout(agent)
+    expect(readFileSync(file, "utf8")).toContain('"images":false')
+    expect(readFileSync(plugin, "utf8")).toBe("export default () => {}")
+    expect(allow).toHaveBeenCalledTimes(1)
+    expect(allow).toHaveBeenCalledWith(
+      expect.objectContaining({ access: { kind: "write", path: config }, turn: true })
+    )
+  } finally {
+    await agent.dispose()
+    rmSync(cwd, { force: true, recursive: true })
+  }
+})
+
+test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
+  "approved config directory is writable in Bash while explicit denies still win",
+  async () => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-config-bash-")))
+    const config = join(cwd, ".zaly")
+    mkdirSync(config)
+    const blocked = join(config, "blocked.json")
+    writeFileSync(blocked, "keep")
+    const allow = vi.fn(async () => true)
+    const [request] = callThenStop("request_permission", {
+      kind: "write",
+      path: join(config, "config.json"),
+      desc: "Configure the project",
+    })
+    const [bash, stop] = callThenStop(
+      "bash",
+      {
+        command: String.raw`printf config-ok > .zaly/config.json; printf overwritten > .zaly/blocked.json; printf '\nfinished\n'`,
+      },
+      "config-bash"
+    )
+    const agent = await loadAgent({
+      allow,
+      cwd,
+      model: mockModel([request!, bash!, stop!]),
+      permissions: { preset: "permissive", write: { deny: [blocked] } },
+      tools: [bashTool],
+    })
+    try {
+      await runWithTimeout(agent, 10_000)
+      expect(readFileSync(join(config, "config.json"), "utf8")).toBe("config-ok")
+      expect(readFileSync(blocked, "utf8")).toBe("keep")
+      expect(allow).toHaveBeenCalledTimes(1)
+      expect(allow).toHaveBeenCalledWith(
+        expect.objectContaining({ access: { kind: "write", path: config } })
+      )
+    } finally {
+      await agent.dispose()
+      rmSync(cwd, { force: true, recursive: true })
+    }
+  }
+)

@@ -2,6 +2,8 @@ import type { Agent, AgentOptions } from "@zaly/agent"
 import type { CliContext } from "../core/ctx.ts"
 import type { AgentState } from "../types.ts"
 
+import { addMcpTools } from "./mcp.ts"
+
 const BTW_MUTATING_TOOLS = new Set(["edit", "patch", "write"])
 
 /**
@@ -59,6 +61,7 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
         cwd: agent.ctx.cwd,
         model,
         session: agent.ctx.session,
+        trusted: ctx.config.trusted ?? false,
       })
       const base = rendered.map((p) => p.text)
       const hint = ctx.btwPayload?.systemHint?.trim()
@@ -70,8 +73,8 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
     search: () => ctx.$.search,
     tools: async () => {
       const tools = await ctx.tools()
-      const base = await tools.load()
-      const combined = [...base, ...ctx.mcp.tools()]
+      const ret = await tools.load()
+      const combined = await addMcpTools(ctx, ret)
       return btwReadOnly ? combined.filter((t) => !BTW_MUTATING_TOOLS.has(t.name)) : combined
     },
     ...opts,
@@ -116,6 +119,7 @@ export async function loadAgent(ctx: CliContext, opts?: AgentOptions): Promise<{
   })
 
   ctx.config.on("refresh", () => agent.ctx.invalidate("permissions"), optsForAgent)
+  ctx.config.on("update", () => agent.ctx.invalidate("permissions"), optsForAgent)
 
   const updateSkills = async () => {
     const paths = ctx.$.skills.enabled ? await ctx.config.resources.skills() : []

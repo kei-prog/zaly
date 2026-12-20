@@ -685,18 +685,6 @@ export class App {
       },
     })
     if (this.isExiting()) return
-    if (this.ctx.flags.mcp !== false && this.ctx.mcp.configuredNames().length > 0) {
-      const summaries = await this.ctx.mcp.connectAll()
-      for (const s of summaries) {
-        if (s.state === "auth_required") {
-          this.notify(`Remote MCP **${s.name}** requires login. Run \`/mcp login ${s.name}\`.`, {
-            level: "warn",
-          })
-        } else if (s.state === "error" && s.error) {
-          this.notify(`Remote MCP **${s.name}** failed: ${s.error}`, { level: "warn" })
-        }
-      }
-    }
     if (this.isExiting()) return
     await this.#ctx.loadModel(undefined, { notify: true })
   }
@@ -733,7 +721,11 @@ export class App {
   async postStartup(): Promise<void> {
     if (this.isExiting()) return
     await import("./skills.ts").then(({ attachSkills }) => attachSkills(this))
-    await this.loadResources()
+    const { confirmProjectTrust } = await import("./resources.ts")
+    const trusted = await confirmProjectTrust(this)
+    if (this.isExiting()) return
+    await (trusted ? this.reload() : this.loadResources())
+    if (!this.isExiting()) await this.#ctx.mcp()
   }
 
   #resetAgentView(): void {
@@ -811,13 +803,6 @@ export class App {
       })
       if (!agent) throw new Error("ACP agent configuration could not be resolved")
 
-      const extraMcpServers =
-        this.ctx.flags.mcp === false
-          ? []
-          : await this.ctx.mcp.resolveAcpForwardServers({
-              forwardAll: this.ctx.flags.forwardMcp === true,
-            })
-
       const btwPayload = this.ctx.btwPayload
       const resumeLatest = shouldResumeLatest(this.ctx.flags)
       const sessionId = this.ctx.flags.new ? undefined : this.ctx.flags.session
@@ -837,7 +822,6 @@ export class App {
           ...this.ctx.systemEnv,
           ...agent.env,
         },
-        extraMcpServers,
         ...(btwPayload?.systemHint ? { extraSystemHint: btwPayload.systemHint } : {}),
         ...(btwPayload?.contextExcerpt ? { fallbackContext: btwPayload.contextExcerpt } : {}),
         ...(forkFromSessionId ? { forkFromSessionId } : {}),
@@ -962,13 +946,6 @@ export class App {
       await prev.waitIdle()
     }
 
-    const extraMcpServers =
-      this.ctx.flags.mcp === false
-        ? []
-        : await this.ctx.mcp.resolveAcpForwardServers({
-            forwardAll: this.ctx.flags.forwardMcp === true,
-          })
-
     const tools =
       opts?.agentTools !== undefined
         ? resolveAcpBridgeTools(opts.agentTools)
@@ -981,7 +958,6 @@ export class App {
         ...this.ctx.systemEnv,
         ...agent.env,
       },
-      extraMcpServers,
       logger: this.ctx.logger.child("acp"),
       onElicitation: (req, abortSignal) => askElicitation(req, this, abortSignal),
       onPermission: (req) => allowAcp(req, this),
@@ -1053,10 +1029,10 @@ export class App {
 
   async loadResources(): Promise<void> {
     if (this.isExiting()) return
-    const { pluginUpdates, installMissing } = await import("./plugins.ts")
-    const installed = await installMissing(this)
+    const { installMissingPacks } = await import("./packs.ts")
+    await installMissingPacks(this)
     if (this.isExiting()) return
-    if (!installed) void pluginUpdates(this)
+    void import("./updates.ts").then(({ checkUpdates }) => checkUpdates(this))
     if (this.isExiting()) return
     await Promise.all([
       import("./commands.ts").then(({ loadCommands }) => loadCommands(this)),

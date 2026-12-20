@@ -19,6 +19,8 @@ Override bindings with the `keymap` setting using these action IDs.
 | `app.scroll-top` | `home`, `ctrl-up` | Scroll to the top of the message history. |
 | `app.scroll-up` | `pageup`, `ctrl-u` | Scroll up in the message history. |
 | `app.stop` | `esc` | Stop the current agent turn or running tool batch. |
+| `app.suspend` | `ctrl-z` | Suspend zaly to the shell; run fg to resume (Unix only). |
+| `app.widget-mode` | `ctrl-o` | Toggle between compact and preview widget display modes. |
 | `composer.edit` | `ctrl-g` | Edit the draft in an external editor. |
 | `composer.history` | `ctrl-r` | Browse and pick from recent composer inputs. |
 | `input.cursorDown` | `down` | move cursor down one line |
@@ -33,7 +35,9 @@ Override bindings with the `keymap` setting using these action IDs.
 | `input.insertNewline` | `shift-enter`, `alt-enter`, `ctrl-j` | insert a newline at the cursor (copies leading indent) |
 | `input.insertTab` | `tab` | insert an indent (two spaces) at the cursor |
 | `input.paste` | `ctrl-v`, `alt-v` | paste text from the system clipboard, or attach a pasted image |
+| `input.redo` | `ctrl-.` | redo the last undone input edit |
 | `input.submit` | `enter` | submit the current value |
+| `input.undo` | `ctrl--`, `ctrl-_` | undo the last input edit |
 | `picker.next` | `ctrl-n` | move to the next item that matches the query |
 | `picker.prev` | `ctrl-p` | move to the previous item that matches the query |
 | `select.accept` | `enter` | select the active item |

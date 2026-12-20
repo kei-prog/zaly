@@ -1,9 +1,10 @@
-# @zaly/config (29)
+# @zaly/config (30)
 
-## Classes (2)
+## Classes (3)
 
 - ConfigFile
 - ConfigManager
+- ResourceMatcher
 
 ## Functions (5)
 
@@ -19,14 +20,13 @@
 - defaultSettings
 - defaultTools
 
-## Types Classes (4)
+## Types Classes (3)
 
 - ResourceManager
-- ResourceMatcher
 - ResourcePack
 - ResourceProvider
 
-## Types (15)
+## Types (16)
 
 - Config
 - ConfigEvents
@@ -39,6 +39,7 @@
 - ResourceFilter
 - ResourcePackFilter
 - ResourcePackOpts
+- ResourceRules
 - ResourceType
 - ReviverIssue
 - ReviverType

@@ -57,6 +57,10 @@ export type OAuthDeviceCode = {
 export type OAuthOptions = OAuthProvider & {
   device?: OAuthDeviceOpts
   browser?: OAuthBrowserOpts
+  /** Provider-specific interactive login. Replaces the generic browser/device flows. */
+  login?: (opts: OAuthCallbacks & { path: string; previous?: OAuthToken }) => Promise<OAuthToken>
+  /** Provider-specific token refresh. Replaces the generic `refresh_token` grant. */
+  refresh?: (token: OAuthToken) => Promise<OAuthToken>
   apiKey: (token: OAuthToken) => MaybePromise<ApiKey>
 }
 

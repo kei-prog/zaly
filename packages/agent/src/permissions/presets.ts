@@ -5,7 +5,7 @@ import { zalyPaths } from "@zaly/shared/paths"
 import { lstatSync } from "node:fs"
 import { join } from "pathe"
 
-// Match SRT's project-root write protections, plus Zaly's own config.
+// Match SRT's project-root write protections. Zaly config uses approval instead.
 const protectedPaths = [
   ".gitconfig",
   ".gitmodules",
@@ -20,14 +20,13 @@ const protectedPaths = [
   ".idea",
   ".claude/commands",
   ".claude/agents",
-  ".zaly",
 ]
 
 export type PermissionPresetName = "strict" | "readonly" | "permissive" | "yolo"
 
 export interface PermissionPreset {
   description: string
-  rules: Pick<PermissionOptions, "network" | "read" | "write">
+  rules: Pick<PermissionOptions, "mcp" | "network" | "read" | "write">
 }
 
 // oxlint-disable-next-line sort-keys -- ordered from most to least restrictive
@@ -48,7 +47,12 @@ export const permissionPresets = {
   },
   yolo: {
     description: "Allow any file access unless overridden by an explicit rule.",
-    rules: { network: { allow: ["*"] }, read: { allow: ["*"] }, write: { allow: ["*"] } },
+    rules: {
+      mcp: { tools: { allow: ["*"] } },
+      network: { allow: ["*"] },
+      read: { allow: ["*"] },
+      write: { allow: ["*"] },
+    },
   },
 } as const satisfies Record<PermissionPresetName, PermissionPreset>
 
@@ -72,6 +76,7 @@ export function protectedReadPaths(): string[] {
     normPath(env.CODEX_HOME?.length ? env.CODEX_HOME : "~/.codex", "auth.json"),
     join(dataHome, "opencode", "auth.json"),
     join(zalyPaths.env.state, "auth.json"),
+    join(zalyPaths.env.state, "mcp-auth.json"),
   ]
 }
 

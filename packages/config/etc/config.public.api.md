@@ -6,11 +6,12 @@
 
 import { DeepPartial } from '@zaly/shared';
 import { Emitter } from '@zaly/shared';
-import { EnvPaths } from '@zaly/shared/paths';
 import { JsonFile } from '@zaly/shared/json';
 import { JsonObject } from '@zaly/shared/json';
 import { KeyPatterns } from '@zaly/tui';
 import { Logger } from '@zaly/shared/logger';
+import { McpRules } from '@zaly/agent';
+import { McpServerConfig } from '@zaly/ai/mcp';
 import { ModelsJson } from '@zaly/ai';
 import { PathRules } from '@zaly/agent';
 import { PermissionPresetName } from '@zaly/agent';
@@ -20,18 +21,11 @@ import { SearchOptions } from '@zaly/agent';
 import { ShikiSelection } from '@zaly/tui';
 import { Simplify } from '@zaly/shared';
 
-// @public (undocumented)
-export type AcpAgentConfig = {
-    command: string[];
-    env?: Record<string, string>;
-    label?: string;
-};
-
 // @public
 export function compareVersions(a: string, b: string): Promise<number>;
 
 // @public (undocumented)
-export type Config = Simplify<DeepPartial<ResolvedConfig>>;
+export type Config = Simplify<DeepPartial<Omit<ResolvedConfig, "mcp">> & Pick<ResolvedConfig, "mcp">>;
 
 // @public (undocumented)
 export type ConfigEvents = {
@@ -39,24 +33,18 @@ export type ConfigEvents = {
         config: ResolvedConfig;
     };
     update: {
-        patch: ConfigPatch;
+        prev: ResolvedConfig;
         scope: "user" | "project";
     };
 };
 
 // @public (undocumented)
 export class ConfigFile<T extends ConfigScope = ConfigScope> extends JsonFile<Config, Config> {
-    constructor(paths: EnvPaths, scope: T, logger: Logger, user?: ConfigFile<"user">);
+    constructor(dir: string, scope: T, logger: Logger, trusted?: () => boolean);
     // (undocumented)
-    get approved(): boolean;
-    // (undocumented)
-    static load<T extends ConfigScope>(paths: EnvPaths, scope: T, logger: Logger, user?: ConfigFile<"user">): Promise<ConfigFile<T>>;
-    // (undocumented)
-    get paths(): EnvPaths;
+    static load<T extends ConfigScope>(dir: string, scope: T, logger: Logger, trusted?: () => boolean): Promise<ConfigFile<T>>;
     // (undocumented)
     refresh(): Promise<this>;
-    // (undocumented)
-    get revision(): string | undefined;
     // (undocumented)
     get scope(): T;
     // (undocumented)
@@ -92,6 +80,8 @@ export class ConfigManager extends Emitter<ConfigEvents> {
     // (undocumented)
     get state(): JsonFile<State, State>;
     // (undocumented)
+    get trusted(): boolean | undefined;
+    // (undocumented)
     update(patch: ConfigPatch, scope?: "user" | "project"): Promise<void>;
     // (undocumented)
     get user(): ConfigFile<"user">;
@@ -118,6 +108,7 @@ export const defaultSettings: {
         preset: "permissive";
     };
     reasoning: "medium";
+    trust: "ask";
     ui: {
         collapsedTools: string[];
         copyOnSelect: true;
@@ -187,23 +178,6 @@ export type FooterConfig = {
 // @public (undocumented)
 export function loadConfig(opts: ConfigManagerOpts): Promise<ConfigManager>;
 
-// @public (undocumented)
-export type McpOAuthConfig = {
-    clientId?: string;
-    clientSecret?: string;
-    scope?: string;
-};
-
-// @public (undocumented)
-export type McpServerConfig = {
-    acp?: boolean;
-    enabled?: boolean;
-    headers?: Record<string, string>;
-    oauth?: boolean | McpOAuthConfig;
-    timeoutMs?: number;
-    url: string;
-};
-
 // @public
 export const merge: DefuFn;
 
@@ -214,15 +188,13 @@ export type PluginPack = ResourcePack & {
 
 // @public (undocumented)
 export type ResolvedConfig = {
-    agent?: string;
-    agents?: Record<string, AcpAgentConfig>;
-    agentTools?: boolean | string[];
+    trust?: "always" | "never" | "ask";
     editor?: string;
-    mcpServers?: Record<string, McpServerConfig>;
     model?: string;
     reasoning: ReasoningEffort;
     tools: string[];
     search?: SearchOptions;
+    mcp?: Record<string, McpServerConfig>;
     ui: {
         mode: "scrollback" | "fullscreen";
         copyOnSelect: boolean;
@@ -270,11 +242,12 @@ export type ResolvedConfig = {
     permissions: {
         preset: PermissionPresetName;
         bash?: PathRules;
+        mcp?: McpRules;
         network?: PathRules;
         read?: PathRules;
         write?: PathRules;
     };
-    plugins?: string[];
+    packs?: string[];
     keymap?: Record<string, KeyPatterns>;
     resources?: Record<string, ResourceFilter>;
     bash: {
@@ -293,10 +266,14 @@ export const RESOURCE_TYPES: readonly ["plugins", "skills", "commands", "themes"
 // @public (undocumented)
 export type ResourceFilter = {
     enabled?: boolean;
-    include?: string[];
-    exclude?: string[];
-    default?: boolean;
-    configHash?: string;
+    plugins?: ResourceRules;
+    skills?: ResourceRules;
+    commands?: ResourceRules;
+    themes?: ResourceRules;
+    mcp?: {
+        servers?: ResourceRules;
+        tools?: ResourceRules;
+    };
 };
 
 // @public
@@ -312,18 +289,18 @@ export class ResourceManager extends ResourceProvider {
     // (undocumented)
     list(filter?: ResourcePackFilter): ResourcePack[];
     // (undocumented)
+    owner(path: string): ResourcePack | undefined;
+    // (undocumented)
     refresh(): void;
 }
 
 // @public (undocumented)
 export class ResourceMatcher {
-    constructor(dir: string, opts?: ResourceFilter);
-    // (undocumented)
-    get enabled(): boolean;
+    constructor(rules?: readonly string[], opts?: {
+        default?: boolean;
+    });
     // (undocumented)
     match(path: string): boolean;
-    // (undocumented)
-    use(type: ResourceType): boolean;
 }
 
 // @public (undocumented)
@@ -348,7 +325,7 @@ export class ResourcePack extends ResourceProvider {
     // (undocumented)
     isPlugin(): boolean;
     // (undocumented)
-    get matcher(): ResourceMatcher;
+    matcher(type: ResourceType): ResourceMatcher;
     // (undocumented)
     get plugin(): PluginRef | undefined;
     // (undocumented)
@@ -388,6 +365,9 @@ export abstract class ResourceProvider {
     themes(): Promise<string[]>;
 }
 
+// @public
+export type ResourceRules = string[];
+
 // @public (undocumented)
 export type ResourceType = (typeof RESOURCE_TYPES)[number];
 
@@ -407,6 +387,11 @@ export function settingsReviverIssues(settings: Config): ReviverIssue[];
 
 // @public (undocumented)
 export type State = {
+    updates?: Record<string, {
+        since: number;
+        available?: boolean;
+        version?: string;
+    }>;
     lastModel?: string;
     inputHistory?: string[];
     custom?: Record<string, JsonObject>;

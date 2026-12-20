@@ -195,6 +195,10 @@ export interface ReasoningPart {
   signature?: string
   /** Opaque Anthropic redacted thinking data. Never display or modify it. */
   redacted?: string
+  /** Opaque provider fingerprint of the context this reasoning was
+   *  produced in. Anthropic uses it to drop thinking blocks whose
+   *  conversation prefix has since changed (compaction, masking). */
+  binding?: string
 }
 
 export type MessageSource =
@@ -228,11 +232,11 @@ type MessageBase = {
        *  `ErrorPart` flows the same way once the format pipeline
        *  transforms it (see `errorToMeta()`) — until that's wired up
        *  end-to-end, provider adapters throw on a raw `ErrorPart`. */
-      content: string | (TextPart | MetaPart | ErrorPart)[]
+      content: string | ContentPart[]
     }
   | {
       role: "user"
-      content: string | (TextPart | MetaPart | Attachment | ErrorPart)[]
+      content: string | ContentPart[]
     }
   | {
       role: "assistant"
@@ -390,7 +394,7 @@ export type ToolReturn<Meta extends object = object> =
   | ({ meta?: Meta } & (
       | { content: Content; result?: never; error?: never }
       | { result: JsonResult; content?: never; error?: never }
-      | { error: ErrorInfo | AiError; content?: never; result?: never }
+      | { error: ErrorInfo | AiError; content?: Content; result?: never }
     ))
 
 /** A replacement progress snapshot. Metadata-only snapshots never become model output. */

@@ -22,7 +22,10 @@ export type LoginChatGPTOptions = {
 export const chatgptOAuth: OAuthOptions = {
   apiKey: (token) => ({ key: token.access, source: "oauth" }),
   clientId: dynamic,
+  // Function declarations below are hoisted, so these can reference them directly.
+  login: ({ path, previous, ...opts }) => loginChatGPT(opts, path, previous?.chatgpt),
   name: "ChatGPT",
+  refresh: (token) => refreshChatGPT(token),
   tokenUrl,
 }
 

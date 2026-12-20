@@ -1,9 +1,8 @@
 import type { Config, ConfigScope } from "../src/types.ts"
 
-import { normPath } from "@zaly/shared"
+import { homePath, normPath } from "@zaly/shared"
 import { Logger } from "@zaly/shared/logger"
-import { zalyPaths } from "@zaly/shared/paths"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "pathe"
 import { afterEach, describe, expect, test, vi } from "vitest"
@@ -49,32 +48,32 @@ function config(dir: string, scope: ConfigScope, settings: Config = {}) {
 }
 
 describe("ResourceMatcher", () => {
-  test("matches enabled resources under the pack dir with include/exclude filters", () => {
-    const dir = join(tmp(), "pack")
-    const matcher = new ResourceMatcher(dir, {
-      exclude: ["skills/disabled/**", "themes"],
-      include: ["skills", "commands/*.md"],
-    })
-
-    expect(matcher.enabled).toBe(true)
-    expect(matcher.use("skills")).toBe(true)
-    expect(matcher.use("themes")).toBe(false)
-    expect(matcher.match(join(dir, "skills/demo/SKILL.md"))).toBe(true)
-    expect(matcher.match(join(dir, "skills/disabled/SKILL.md"))).toBe(false)
-    expect(matcher.match(join(dir, "commands/run.md"))).toBe(true)
-    expect(matcher.match(join(dir, "plugins/index.ts"))).toBe(false)
-    expect(matcher.match(join(tmp(), "other/skills/SKILL.md"))).toBe(false)
-    expect(matcher.match(`${dir}-other/skills/demo/SKILL.md`)).toBe(false)
-    expect(new ResourceMatcher(dir, { include: [] }).match(join(dir, "commands/run.md"))).toBe(
-      false
-    )
+  test.each([
+    [["brainstorming"], "brainstorming/SKILL.md", true],
+    [["!brainstorming"], "brainstorming/SKILL.md", false],
+    [["brainstorming/**"], "brainstorming/SKILL.md", true],
+    [["foo"], "foo/index.ts", true],
+    [["!foo"], "foo/index.ts", false],
+    [["!experimental"], "experimental/nested/demo/SKILL.md", false],
+    [["**", "!experimental", "experimental/review"], "experimental/review/SKILL.md", true],
+    [["brainstorming"], "brainstorming-other/SKILL.md", false],
+  ] as const)("matches file or parent folders: %j against %s", (rules, path, expected) => {
+    expect(new ResourceMatcher(rules).match(path)).toBe(expected)
   })
 
-  test("disabled matcher rejects every type and path", () => {
-    const matcher = new ResourceMatcher(tmp(), { enabled: false })
-    expect(matcher.enabled).toBe(false)
-    expect(matcher.use("skills")).toBe(false)
-    expect(matcher.match(join(tmp(), "skills/SKILL.md"))).toBe(false)
+  test("ordered rules support exclusion and later re-inclusion", () => {
+    const matcher = new ResourceMatcher(["**", "!disabled/**", "disabled/review/**"])
+    expect(matcher.match("demo/SKILL.md")).toBe(true)
+    expect(matcher.match("disabled/other/SKILL.md")).toBe(false)
+    expect(matcher.match("disabled/review/SKILL.md")).toBe(true)
+  })
+  test("omitted, empty, positive-first and negative-first lists have explicit defaults", () => {
+    expect(new ResourceMatcher().match("anything")).toBe(true)
+    expect(new ResourceMatcher(undefined, { default: false }).match("anything")).toBe(false)
+    expect(new ResourceMatcher([]).match("anything")).toBe(false)
+    expect(new ResourceMatcher(["allowed/**"]).match("other")).toBe(false)
+    expect(new ResourceMatcher(["!private/**"]).match("other")).toBe(true)
+    expect(new ResourceMatcher(["!private/**"]).match("private/key")).toBe(false)
   })
 })
 
@@ -126,7 +125,12 @@ describe("ResourcePack", () => {
     touch(join(dir, "commands/run.md"))
     const cfg = config(root, "user", {
       resources: {
-        "npm:@scope/demo": { exclude: ["skills/disabled/**"], include: ["skills"] },
+        "npm:@scope/demo": {
+          skills: ["**", "!disabled/**"],
+          commands: [],
+          plugins: [],
+          themes: [],
+        },
       },
     })
     const pack = new ResourcePack(
@@ -176,9 +180,7 @@ test("config loading does not fall back to defaults for invalid permission rules
     join(dir, "config.json"),
     JSON.stringify({ permissions: { deny: ["read(/private)"] } })
   )
-  await expect(
-    ConfigFile.load({ ...zalyPaths.env, config: dir }, "user", new Logger())
-  ).rejects.toThrow(/permissions\/deny/)
+  await expect(ConfigFile.load(dir, "user", new Logger())).rejects.toThrow(/permissions\/deny/)
 })
 
 test("permissions retain raw paths and combine lists across layers", async () => {
@@ -203,6 +205,7 @@ test("permissions retain raw paths and combine lists across layers", async () =>
       },
     })
     expect(manager.$.permissions.write?.allow).toEqual(["docs"])
+    await manager.user.set(["resources", homePath(manager.project.dir)], { enabled: true })
     await manager.update(
       {
         permissions: {
@@ -238,73 +241,132 @@ test("permissions retain raw paths and combine lists across layers", async () =>
   }
 })
 
+test("MCP merges trusted project definitions by server name without inheriting credentials", async () => {
+  const dir = tmp()
+  const cwd = join(dir, "project")
+  const projectDir = join(cwd, ".zaly")
+  mkdirSync(projectDir, { recursive: true })
+  const previous = process.env.ZALY_CONFIG
+  process.env.ZALY_CONFIG = join(dir, "user")
+  try {
+    const user: Config = {
+      mcp: {
+        docs: {
+          headers: { Authorization: "fixture" },
+          type: "http",
+          url: "https://user.example/mcp",
+        },
+        local: { command: "docs-mcp", type: "stdio" },
+      },
+    }
+    const project: Config = {
+      mcp: { docs: { type: "http", url: "https://project.example/mcp" } },
+    }
+    const manager = await ConfigManager.load({ cwd, logger: new Logger() })
+    await manager.update(user)
+    writeFileSync(join(projectDir, "config.json"), JSON.stringify(project))
+    await manager.refresh()
+    expect(manager.$.mcp).toEqual(user.mcp)
+
+    const observed: Config["mcp"][] = []
+    manager.on("update", () => {
+      observed.push(manager.$.mcp)
+    })
+    const id = homePath(projectDir)
+    await manager.update({ resources: { [id]: { enabled: true } } })
+    expect(manager.$.mcp).toEqual({ ...user.mcp, ...project.mcp })
+    await manager.update({ resources: { [id]: { enabled: false } } })
+    expect(manager.$.mcp).toEqual(user.mcp)
+    expect(manager.project.$.mcp).toBeUndefined()
+    expect(observed).toEqual([{ ...user.mcp, ...project.mcp }, user.mcp])
+  } finally {
+    if (previous === undefined) delete process.env.ZALY_CONFIG
+    else process.env.ZALY_CONFIG = previous
+  }
+})
+
 describe("Project config resource", () => {
-  test("trusts a newly created project config without approving other resources", async () => {
+  test("rejects writes to a new untrusted project config", async () => {
     const logger = new Logger()
-    const user = await ConfigFile.load({ ...zalyPaths.env, config: tmp() }, "user", logger)
-    const paths = { ...zalyPaths.env, config: tmp() }
-    const project = await ConfigFile.load(paths, "project", logger, user)
-    const permissions = { read: { allow: ["/extra/docs"] } }
-    await project.update({ permissions })
-    expect(project.approved).toBe(true)
-    expect(project.$.permissions).toEqual(permissions)
-    expect(Object.values(user.$.resources ?? {})).toEqual([
-      { configHash: project.revision, include: ["config.json"] },
-    ])
+    const user = await ConfigFile.load(tmp(), "user", logger)
+    const dir = tmp()
+    const project = await ConfigFile.load(
+      dir,
+      "project",
+      logger,
+      () => user.$.resources?.[homePath(dir)]?.enabled === true
+    )
+    await expect(project.update({ reasoning: "high" })).rejects.toThrow(/Trust the project/)
+    expect(existsSync(project.path)).toBe(false)
+
+    await user.set(["resources", homePath(project.dir)], { enabled: true })
+    await project.update({ reasoning: "high" })
+    expect(project.$.reasoning).toBe("high")
   })
 
-  test("loads only approved bytes and discovers packs only while the config is approved", async () => {
+  test("uses the user filter for trust and keeps trust across file edits", async () => {
     const logger = new Logger()
-    const user = await ConfigFile.load({ ...zalyPaths.env, config: tmp() }, "user", logger)
+    const user = await ConfigFile.load(tmp(), "user", logger)
     const dir = tmp()
     const path = join(dir, "config.json")
-    const paths = { ...zalyPaths.env, config: dir, data: join(dir, "data") }
-    const raw = JSON.stringify({ plugins: ["npm:example"], reasoning: "high" })
-    writeFileSync(path, raw)
-    const project = await ConfigFile.load(paths, "project", logger, user)
-    const manager = () => new ResourceManager({ paths: { dotAgents: [] }, project, user } as never)
-    const [pack] = manager().list({ scope: "project" })
-    expect(project.revision).toMatch(/^[a-f0-9]{64}$/)
-    expect(project.approved).toBe(false)
+    const paths = { dotAgents: [], env: { data: join(dir, "data") } }
+    const raw = { plugins: ["npm:example"], reasoning: "high" }
+    writeFileSync(path, JSON.stringify(raw))
+    touch(join(dir, "commands/review.md"))
+    const trusted = () => user.$.resources?.[homePath(dir)]?.enabled === true
+    const project = await ConfigFile.load(dir, "project", logger, trusted)
+    const manager = () => new ResourceManager({ paths, project, trusted: trusted(), user } as never)
+    const pack = new ResourcePack(dir, user, "project")
+    expect(trusted()).toBe(false)
     expect(project.$).toEqual({})
     expect(manager().list({ plugin: true })).toEqual([])
 
-    await pack.updateFilter({ include: ["config.json"] })
+    await pack.updateFilter({ commands: ["review.md"] })
     await project.refresh()
+    expect(trusted()).toBe(false)
     expect(project.$).toEqual({})
+    await expect(pack.commands()).resolves.toEqual([])
+    await expect(pack.all("commands")).resolves.toEqual(
+      new Map([[join(dir, "commands/review.md"), true]])
+    )
 
-    const revision = project.revision
-    await pack.updateFilter({ configHash: revision, include: ["config.json"] })
+    await pack.updateFilter({ enabled: true, commands: [], plugins: [], skills: [], themes: [] })
     await project.refresh()
-    expect(project.approved).toBe(true)
+    expect(trusted()).toBe(true)
     expect(project.$.reasoning).toBe("high")
-    expect(
-      manager()
-        .list({ plugin: true })
-        .map(({ plugin }) => plugin.uri)
-    ).toEqual(["npm:example"])
+    const [declared] = manager().list({ plugin: true })
+    expect(declared.plugin.uri).toBe("npm:example")
+    expect(declared.id).toBe(homePath(declared.dir))
+    const plugin = join(declared.dir, "plugins/demo.ts")
+    touch(plugin)
+    expect(declared.enabled).toBe(false)
+    await expect(declared.plugins()).resolves.toEqual([])
+    await declared.updateFilter({ enabled: true })
+    expect(user.$.resources?.[homePath(declared.dir)]).toEqual({ enabled: true })
+    expect(declared.enabled).toBe(true)
+    await expect(declared.plugins()).resolves.toEqual([plugin])
+    await declared.updateFilter({
+      enabled: false,
+      commands: [],
+      plugins: [],
+      skills: [],
+      themes: [],
+    })
+    await declared.updateFilter({ ...declared.filter, enabled: true })
+    await expect(declared.plugins()).resolves.toEqual([])
+    await expect(pack.commands()).resolves.toEqual([])
 
-    writeFileSync(path, `${raw}\n`)
+    writeFileSync(path, JSON.stringify({ ...raw, reasoning: "low" }))
     await project.refresh()
-    expect(project.revision).not.toBe(revision)
-    expect(project.approved).toBe(false)
+    expect(trusted()).toBe(true)
+    expect(project.$.reasoning).toBe("low")
+
+    await pack.updateFilter({ enabled: false })
+    await project.refresh()
+    expect(trusted()).toBe(false)
     expect(project.$).toEqual({})
     expect(manager().list({ plugin: true })).toEqual([])
-
-    await pack.updateFilter({ configHash: project.revision, include: ["config.json"] })
-    await project.refresh()
-    await project.set(["reasoning"], "low")
-    expect(project.approved).toBe(true)
-    expect(project.$).toMatchObject({ plugins: ["npm:example"], reasoning: "low" })
-    const reopened = await ConfigFile.load(paths, "project", logger, user)
-    expect(reopened.approved).toBe(true)
-    expect(reopened.$.reasoning).toBe("low")
-
-    writeFileSync(path, raw)
-    await expect(project.set(["reasoning"], "medium")).rejects.toThrow(/Review and trust/)
-    await project.refresh()
-    expect(project.approved).toBe(false)
-    await expect(project.set(["reasoning"], "medium")).rejects.toThrow(/Review and trust/)
+    await expect(project.set(["reasoning"], "medium")).rejects.toThrow(/Trust the project/)
   })
 })
 
@@ -318,14 +380,14 @@ describe("ResourceManager", () => {
     touch(join(userDir, "commands/user.md"))
     touch(join(dotAgents, "skills/agent/SKILL.md"))
 
-    const project = config(projectDir, "project", { resources: { ".": { include: ["skills"] } } })
+    const project = config(projectDir, "project", { resources: { ".": { skills: ["**"] } } })
     const user = config(userDir, "user")
     const manager = new ResourceManager(
       {
-        paths: { dotAgents: [dotAgents] },
+        paths: { dotAgents: [dotAgents], env: { data: join(projectDir, "data") } },
         project,
         user,
-        workspace: undefined,
+        trusted: true,
       } as never,
       { disabled: ["themes"], logger: undefined as never }
     )
@@ -339,10 +401,15 @@ describe("ResourceManager", () => {
     await expect(projectPack.all("skills")).resolves.toEqual(
       new Map([[join(projectDir, skill), false]])
     )
-    await projectPack.updateFilter({ include: [skill] })
-    expect(user.$set).toHaveBeenCalledWith(["resources", projectPack.id], { include: [skill] })
+    await projectPack.updateFilter({ skills: ["project/SKILL.md"] })
+    await expect(projectPack.skills()).resolves.toEqual([])
+    await projectPack.updateFilter({ enabled: true, skills: ["project/SKILL.md"] })
+    expect(user.$set).toHaveBeenLastCalledWith(["resources", projectPack.id], {
+      enabled: true,
+      skills: ["project/SKILL.md"],
+    })
     expect(project.$set).not.toHaveBeenCalled()
-    await agentsPack.updateFilter({ include: ["skills/agent/SKILL.md"] })
+    await agentsPack.updateFilter({ enabled: true, skills: ["agent/SKILL.md"] })
 
     touch(join(projectDir, "skills/new/SKILL.md"))
     manager.refresh()
@@ -353,4 +420,23 @@ describe("ResourceManager", () => {
     await expect(manager.commands()).resolves.toEqual([join(userDir, "commands/user.md")])
     await expect(manager.themes()).resolves.toEqual([])
   })
+})
+
+test("resource ownership resolves roots and nested packs with directory boundaries", () => {
+  const root = tmp()
+  const userDir = join(root, "user")
+  const projectDir = join(root, "project")
+  const projectPack = join(userDir, "packs", "project-pack")
+  const userPack = join(projectDir, "packs", "user-pack")
+  const manager = new ResourceManager({
+    paths: { dotAgents: [], env: { data: join(root, "data") } },
+    project: config(projectDir, "project", { packs: [projectPack] }),
+    trusted: true,
+    user: config(userDir, "user", { packs: [userPack] }),
+  } as never)
+  expect(manager.owner(join(projectPack, "plugins", "entry.ts"))?.scope).toBe("project")
+  expect(manager.owner(join(userPack, "plugins", "index.ts"))?.scope).toBe("user")
+  expect(manager.owner(join(userDir, "plugins", "entry.ts"))?.scope).toBe("user")
+  expect(manager.owner(join(projectDir, "plugins", "entry.ts"))?.scope).toBe("project")
+  expect(manager.owner(join(`${userDir}-other`, "plugins", "entry.ts"))).toBeUndefined()
 })

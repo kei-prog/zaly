@@ -2,18 +2,17 @@
 import type {
   AssistantMessage,
   Content,
-  Context,
   Message,
-  ResultOf,
   MetaPart,
   Model,
   ModelStreamOptions,
   ParamsOf,
-  ToolResult,
+  ResultOf,
   TokenCount,
   Tool,
   ToolCallPart,
   ToolContext,
+  ToolResult,
   ToolResultPart,
 } from "@zaly/ai"
 import type { AgentContext } from "./ctx.ts"
@@ -23,7 +22,7 @@ import type { Session } from "./session/session.ts"
 import type { AgentOptions, ContextPressure, SendMode, StepResult, TurnResult } from "./types.ts"
 
 import { AiError, isContextOverflow, runTool } from "@zaly/ai"
-import { Emitter, toValue, toError } from "@zaly/shared"
+import { Emitter, toError, toValue } from "@zaly/shared"
 import { isDeepStrictEqual } from "node:util"
 import { StopPolicy } from "./stop.ts"
 import { Tasks, taskCompletionMessage, taskInfoPart } from "./tasks.ts"
@@ -178,6 +177,7 @@ export class Agent extends Emitter<AgentEvents> {
     this.#notifyQueue = []
     this.#wakeups.clear()
     this.#stop("natural")
+    this.#setStatus("idle")
   }
 
   /** Spawn a child agent that inherits this agent's runtime defaults —
@@ -262,6 +262,11 @@ export class Agent extends Emitter<AgentEvents> {
 
   get status(): AgentStatus {
     return this.#status
+  }
+
+  /** Disposal has started; this agent no longer accepts new work. */
+  get disposed(): boolean {
+    return this.#disposal !== undefined
   }
 
   get cwd(): string {
@@ -518,11 +523,27 @@ export class Agent extends Emitter<AgentEvents> {
           error
         )
       })
-      .finally(() => {
-        this.#abortController = undefined
-        this.#running = undefined
-      })
-      .then(running.resolve, running.reject)
+      .then(
+        (kind) => {
+          const event: AgentEvents["stop"] = {
+            ...this.#lastStop,
+            kind,
+            status: kind === "natural" ? "idle" : "paused",
+            usage: this.usage,
+          }
+          this.#abortController = undefined
+          this.#running = undefined
+          this.#setStatus(event.status)
+          // A stop listener may immediately send a reply and start a fresh run.
+          void this.emit("stop", event)
+          running.resolve(kind)
+        },
+        (error) => {
+          this.#abortController = undefined
+          this.#running = undefined
+          running.reject(error)
+        }
+      )
     return running.promise
   }
 
@@ -544,7 +565,7 @@ export class Agent extends Emitter<AgentEvents> {
       sessionId: this.ctx.session.id,
       signal,
       tools: await this.tools(),
-    } satisfies Context & { signal: AbortSignal }
+    }
 
     await this.emitSerial("context", context)
     ac.signal.throwIfAborted()
@@ -1033,12 +1054,6 @@ export class Agent extends Emitter<AgentEvents> {
       kind,
       reason: reason === undefined ? undefined : toError(reason).message,
     }
-    this.#setStatus(kind === "natural" ? "idle" : "paused")
-    void this.emit("stop", {
-      status: this.#status,
-      usage: this.usage,
-      ...this.#lastStop,
-    })
     return kind
   }
 

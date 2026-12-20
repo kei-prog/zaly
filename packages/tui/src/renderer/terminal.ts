@@ -60,14 +60,6 @@ type ResizeListener = (cols: number, rows: number) => void
 const CSI = "\x1b["
 const ST = "\x1b\\"
 
-/** How often an active OSC 9;4 progress state is re-sent.
- *
- * Terminals such as Ghostty drop a progress indicator that is not refreshed for
- * about 15 seconds, so the state has to be repeated. Each repeat is forwarded as
- * an event by terminal multiplexers, so repeating every 100ms kept their UI
- * threads busy while nothing on screen changed. */
-const PROGRESS_KEEPALIVE_MS = 2000
-
 /** @internal */
 export class Terminal {
   readonly #stdout: TerminalWriter
@@ -208,6 +200,22 @@ export class Terminal {
     }
   }
 
+  /** Suspend the process until SIGCONT (Unix only).
+   * Release the terminal first, for example with `Renderer.withTerminal()`. */
+  suspend(): Promise<void> {
+    if (process.platform === "win32") return Promise.resolve()
+    return new Promise<void>((resolve, reject) => {
+      const resume = () => resolve()
+      process.once("SIGCONT", resume)
+      try {
+        process.kill(process.pid, "SIGTSTP")
+      } catch (error) {
+        process.off("SIGCONT", resume)
+        reject(error)
+      }
+    })
+  }
+
   enableKittyKeyboard(): void {
     if (!this.#started || this.#keyboardMode) return
     this.write(`${CSI}>1u`)
@@ -290,7 +298,7 @@ export class Terminal {
       if (this.#progressInterval) clearInterval(this.#progressInterval)
       this.#progressInterval = undefined
     } else if (!this.#progressInterval) {
-      this.#progressInterval = setInterval(() => this.#writeProgress(), PROGRESS_KEEPALIVE_MS)
+      this.#progressInterval = setInterval(() => this.#writeProgress(), 250)
       this.#progressInterval.unref()
     }
   }

@@ -7,6 +7,7 @@ import type { App } from "./app.ts"
 import { toError } from "@zaly/shared"
 import { memo, signal } from "@zaly/tui"
 import { SIDE_BRANCH_SYSTEM_HINT } from "../acp/backend.ts"
+import { addMcpTools } from "../core/mcp.ts"
 import { REASONING_EFFORTS } from "../types.ts"
 import { normalizeCopyText } from "./copy-history.ts"
 
@@ -310,6 +311,7 @@ export async function createLocalBtwTransport(app: App): Promise<BtwTransport> {
             cwd: sideAgent.ctx.cwd,
             model,
             session: sideAgent.ctx.session,
+            trusted: ctx.config.trusted ?? false,
           })
         : []
       return [...rendered.map((p) => p.text), SIDE_BRANCH_SYSTEM_HINT]
@@ -321,8 +323,8 @@ export async function createLocalBtwTransport(app: App): Promise<BtwTransport> {
     session: sideSession,
     tools: async () => {
       const tools = await ctx.tools()
-      const base = await tools.load()
-      return [...base, ...ctx.mcp.tools()].filter((t) => !LOCAL_MUTATING_TOOLS.has(t.name))
+      const base = await addMcpTools(ctx, await tools.load())
+      return base.filter((t) => !LOCAL_MUTATING_TOOLS.has(t.name))
     },
   })
 

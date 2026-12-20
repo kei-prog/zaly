@@ -23,6 +23,7 @@ import { ListenerOpts } from '@zaly/shared';
 import { Logger } from '@zaly/shared/logger';
 import { LogMeta } from '@zaly/shared/logger';
 import { MaybePromise } from '@zaly/shared';
+import { McpServerConfig } from '@zaly/ai/mcp';
 import { Message } from '@zaly/ai';
 import { MetaOf } from '@zaly/ai';
 import { Model } from '@zaly/ai';
@@ -235,6 +236,8 @@ export class PluginApi {
     get models(): ModelsApi;
     onDispose(fn: () => MaybePromise): void;
     get prompts(): PromptsApi;
+    // (undocumented)
+    registerMcpServer(name: string, config: McpServerConfig): () => void;
     get search(): SearchApi;
     get session(): SessionApi;
     get signal(): AbortSignal;
@@ -242,6 +245,7 @@ export class PluginApi {
     get tasks(): TasksApi;
     get terminal(): TerminalApi;
     get tools(): ToolsApi;
+    get trusted(): boolean;
     get ui(): UiApi;
 }
 

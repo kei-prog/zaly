@@ -46,7 +46,7 @@ Send a message to an agent in your swarm, including peers or the root. The recip
 
 ## agent_spawn
 
-Spawn a subagent under your supervision. The new agent inherits your model, permissions, and tools (cwd, skill catalog, etc.). It runs in the background; its outward messages arrive in your queue as system messages tagged `&lt;agent&gt;` whenever it reaches a natural stop. Use `agent_send` to follow up.
+Spawn a subagent under your supervision. The new agent inherits your model, permissions, and tools (cwd, skill catalog, etc.). It runs in the background. When it stops, your queue receives its final response or an idle/paused status as a system message tagged `&lt;agent&gt;`, even if it produced no text. Use `agent_send` to follow up.
 
 ### Parameters
 
@@ -99,7 +99,7 @@ Run a bash command. Returns its output once the command exits, or a partial snap
     },
     "description": {
       "type": "string",
-      "description": "Short, human-readable description of what this command does. Shown to the user in the TUI alongside the command. Keep it under ~10 words. Don't restate the command itself — describe the intent (e.g. \"check the test suite passes\", not \"run bun test\")."
+      "description": "Short, human-readable description of what this command does. Shown to the user in the TUI alongside the command. Keep it under ~10 words."
     },
     "limit": {
       "type": "integer",
@@ -663,6 +663,13 @@ List active and recently-finished tasks (running shells, subagents, any other lo
       "type": "boolean",
       "default": false,
       "description": "When true, also include tasks that have already completed in this session."
+    },
+    "limit": {
+      "type": "integer",
+      "default": 20,
+      "description": "Maximum tasks to return. Unfinished tasks come first, then newest first.",
+      "maximum": 200,
+      "minimum": 1
     }
   }
 }

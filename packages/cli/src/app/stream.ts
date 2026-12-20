@@ -112,31 +112,23 @@ class AgentStream {
       type: "tool-call",
     }
     const cwd = this.#cwd()
-    const tasks = this.app.acp ? undefined : this.app.agent.tasks
     const history = getToolHistory(this.app)
     const hint = history?.reserve(entry.id)
-    const mode = toAccessor(() =>
-      this.app.state.mode === "preview" && this.app.$.ui.collapsedTools.includes(name)
-        ? "compact"
-        : this.app.state.mode
-    )
     entry.view = new ToolView({
       call: initial,
       cwd,
       join,
-      mode,
       pending: toAccessor(() => this.#toolsPending.get() && entry.view?.toolResult === undefined),
-      tasks,
     })
     if (hint !== undefined) history?.attach(hint, entry.view)
     this.app.renderer.stream.append(
       () => {
-        if (entry.view) return toolCall(entry.view, this.app.ctx.widgets)
+        if (entry.view) return toolCall(entry.view, this.app)
         if (!entry.snapshot) return []
-        const view = new ToolView({ ...entry.snapshot, cwd, join, mode, tasks })
+        const view = new ToolView({ ...entry.snapshot, cwd, join })
         view.close()
         if (hint !== undefined) history?.attach(hint, view)
-        return toolCall(view, this.app.ctx.widgets)
+        return toolCall(view, this.app)
       },
       { revive: true }
     )

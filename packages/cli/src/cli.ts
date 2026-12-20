@@ -179,15 +179,6 @@ export function mainCommand(cli = new Cli()) {
         type: "boolean",
         description: "Don't load any resource packs",
       },
-      "no-mcp": {
-        type: "boolean",
-        description: "Don't connect Remote MCP servers configured in config.json",
-      },
-      "forward-mcp": {
-        type: "boolean",
-        description:
-          "Forward configured Remote MCP servers to external ACP agents (by default only entries with `acp: true` are forwarded)",
-      },
       tools: {
         type: "string",
         description: "Tools to enable (comma-separated). Defaults to the standard tool list.",
@@ -205,6 +196,10 @@ export function mainCommand(cli = new Cli()) {
       theme: {
         type: "string",
         description: "Theme name (bundled) or path to a theme file",
+      },
+      trust: {
+        type: "boolean",
+        description: "Trust the project config, or --no-trust to ignore it",
       },
       yolo: {
         type: "boolean",
@@ -235,7 +230,6 @@ export function mainCommand(cli = new Cli()) {
     // each subcommand the shared `cli` so it can read `cli.config`.
     subCommands: {
       doctor: () => import("./commands/doctor.ts").then((m) => m.doctorCommand(cli)),
-      mcp: () => import("./commands/mcp.ts").then((m) => m.mcpCommand(cli)),
       models: () => import("./commands/models.ts").then((m) => m.modelsCommand(cli)),
       reopen: () => import("./commands/reopen.ts").then((m) => m.reopenCommand(cli)),
     },

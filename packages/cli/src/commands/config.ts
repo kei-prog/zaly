@@ -7,7 +7,7 @@ export async function run(ctx: CliContext): Promise<void> {
   const config = await ctx.loadConfig()
   const settings: Config = {
     ...config.$,
-    plugins: config.resources.list({ plugin: true }).map((p) => p.plugin.uri),
+    packs: config.resources.list({ plugin: true }).map((p) => p.plugin.uri),
   }
   const resources = {
     commands: await config.resources.commands(),
@@ -26,9 +26,10 @@ export async function run(ctx: CliContext): Promise<void> {
       env: Object.fromEntries(Object.keys(settings.bash.env).map((key) => [key, "[redacted]"])),
     }
   }
+  const safeSettings = settings.mcp ? { ...settings, mcp: "[redacted]" } : settings
   ctx.log(
     `- **user**: ${prettyPath(config.user.path)}\n- **project**: ${prettyPath(config.project.path)}`
   )
   ctx.log("")
-  ctx.log({ config: settings, env, resources })
+  ctx.log({ config: safeSettings, env, resources })
 }

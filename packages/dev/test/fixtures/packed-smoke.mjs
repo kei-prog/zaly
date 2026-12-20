@@ -9,6 +9,38 @@ import { dirname, join } from "node:path"
 const packages = ["shared", "ai", "tui", "config", "plugin", "agent"]
 for (const pkg of packages) await import(`@zaly/${pkg}`)
 
+const { createMcpTools } = await import("@zaly/agent/mcp")
+assert.equal(typeof createMcpTools, "function")
+
+const { McpManager, McpLogs } = await import("@zaly/ai/mcp")
+assert.equal(typeof McpManager, "function")
+assert.equal(typeof McpLogs, "function")
+const { ResourceMatcher } = await import("@zaly/config")
+const matcher = new ResourceMatcher(["fixture.get_*"])
+assert.equal(matcher.match("fixture.get_test"), true)
+assert.equal(matcher.match("fixture.write_test"), false)
+
+const { Secrets, resolveEnv, resolveSecret } = await import("@zaly/shared/secrets")
+assert.equal(typeof Secrets, "function")
+assert.equal(resolveEnv("$TOKEN", { variables: { TOKEN: "$LITERAL" } }), "$LITERAL")
+assert.equal(await resolveSecret("!printf '%s' '$LITERAL'"), "$LITERAL")
+
+const { bm25 } = await import("@zaly/shared/bm25")
+assert.ok(bm25([["search"], ["write"]])(["search"])[0] > 0)
+
+const { runQuickJS } = await import("@zaly/shared/quickjs")
+assert.deepEqual(
+  await runQuickJS("console.log(await fixture.lookup('packed'));", {
+    globals: { fixture: { lookup: ([key]) => Promise.resolve({ key, found: true }) } },
+  }),
+  {
+    logs: ['{"key":"packed","found":true}'],
+    output: [{ json: '{"key":"packed","found":true}' }],
+    truncated: false,
+  }
+)
+await assert.rejects(runQuickJS("while (true) {}", { timeout: 500 }), /QuickJS timed out/)
+
 const { loadCatalog, reasoningLevels, resolveReasoning } = await import("@zaly/ai")
 const catalog = await loadCatalog()
 assert(Object.keys(catalog.$).length > 0, "Catalog asset is empty")
@@ -170,6 +202,19 @@ assert.deepEqual(await patchDiff.render(editCtx), await fullDiff.render(editCtx)
 patchDiff.unmount()
 fullDiff.unmount()
 const { input } = await import("@zaly/tui/widgets/input")
+const undoDraft = input({ value: "draft" })
+undoDraft.replace("changed", 2)
+undoDraft.undo()
+assert.equal(undoDraft.state.value, "draft")
+assert.equal(undoDraft.state.cursor, 5)
+undoDraft.redo()
+assert.equal(undoDraft.state.value, "changed")
+assert.equal(undoDraft.state.cursor, 2)
+undoDraft.replace("")
+undoDraft.paste("long pasted content\n".repeat(6))
+undoDraft.actions["input.deleteCharBack"]()
+undoDraft.undo()
+assert.equal(undoDraft.consume().value, "long pasted content\n".repeat(6))
 const { Emitter } = await import("@zaly/shared")
 const { loadPlugin } = await import("@zaly/plugin/host")
 const pluginRequire = createRequire(import.meta.resolve("@zaly/plugin"))

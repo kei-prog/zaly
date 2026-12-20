@@ -1,7 +1,8 @@
 import type { Agent, AgentOptions } from "@zaly/agent"
 import type { Session } from "@zaly/agent/session"
 import type { ModelOpts } from "@zaly/ai"
-import type { ConfigManager } from "@zaly/config"
+import type { Config, ConfigManager } from "@zaly/config"
+import type { MaybePromise } from "@zaly/shared"
 import type { LogEntry, LogLevel } from "@zaly/shared/logger"
 import type { Node, Renderer } from "@zaly/tui"
 import type { Dialog } from "@zaly/tui/services/dialog"
@@ -25,7 +26,6 @@ import { dotenv, zalyPaths } from "@zaly/shared/paths"
 import { text } from "@zaly/tui/widgets/text"
 import { join } from "pathe"
 import { resolveAcpBridgeTools } from "../acp/mcp-server.ts"
-import { RemoteMcpManager } from "../mcp/manager.ts"
 import { PluginManager } from "./plugins.ts"
 import { createTimings } from "./timings.ts"
 
@@ -35,7 +35,7 @@ export class CliContext extends BaseLogger {
   #logger: Logger
   #cache = new LazyCache<CliSlots>()
   #flush: (() => Promise<void>)[] = []
-  #dispose: (() => Promise<void> | void)[] = []
+  #dispose: (() => MaybePromise)[] = []
   #afterCleanup: (() => void)[] = []
   #config?: ConfigManager
   #startedWithAcp = false
@@ -51,8 +51,8 @@ export class CliContext extends BaseLogger {
   #exitCode?: number
   #plugins?: PluginManager
   #widgets?: WidgetCollection
-  #mcp?: RemoteMcpManager
   #dialog?: Dialog
+  #ac = new AbortController()
 
   constructor(
     public flags: Flags = {},
@@ -74,11 +74,16 @@ export class CliContext extends BaseLogger {
       }
     )
     this.#dispose.push(installLogger(this.#logger))
+    this.#dispose.push(() => this.#ac.abort())
     this.#logger.attach("cli", (entry) => {
       if (this.#logger.sinks.has("tui")) return
       this.#startupLogs.push(entry)
       void this.reporter().then((c) => c.$log(entry))
     })
+  }
+
+  get signal(): AbortSignal {
+    return this.#ac.signal
   }
 
   waitExit(): Promise<number> {
@@ -162,15 +167,6 @@ export class CliContext extends BaseLogger {
 
   get widgets(): WidgetCollection {
     return (this.#widgets ??= new WidgetCollection())
-  }
-
-  get mcp(): RemoteMcpManager {
-    return (this.#mcp ??= new RemoteMcpManager({
-      env: this.systemEnv,
-      getServers: () => this.#config?.$.mcpServers,
-      logger: this.logger.child("mcp"),
-      version: typeof __VERSION__ === "string" ? __VERSION__ : "0.5.0",
-    }))
   }
 
   get effectiveAgent(): string | undefined {
@@ -313,6 +309,8 @@ export class CliContext extends BaseLogger {
     }
     await this.dotenv()
     const { loadConfig } = await import("@zaly/config")
+    let trust: Config["trust"] = undefined
+    if (this.flags.trust !== undefined) trust = this.flags.trust ? "always" : "never"
     this.#config = await this.timings.span("config", () =>
       loadConfig({
         ...(this.#btwPayload?.cwd ? { cwd: this.#btwPayload.cwd } : {}),
@@ -322,6 +320,7 @@ export class CliContext extends BaseLogger {
         logger: this.logger.child("config"),
         settings: {
           tools: this.flags.tools,
+          trust,
           ui: {
             theme: this.flags.theme,
           },
@@ -423,6 +422,13 @@ export class CliContext extends BaseLogger {
     })
   }
 
+  mcp() {
+    return this.#cache.need("mcp", async () => {
+      const { loadMcp } = await import("./mcp.ts")
+      return loadMcp(this)
+    })
+  }
+
   models() {
     return this.#cache.need("models", async () => {
       const auth = await this.auth()
@@ -507,9 +513,12 @@ export class CliContext extends BaseLogger {
     this.logger.detach("tui")
     await attempt(() => this.#agent?.stop({ reason: "CLI exiting" }))
     await this.#plugins?.loading.catch(() => {})
-    await attempt(() => this.#mcp?.close())
     const preserveRestore = this.#exitCode === 143 || this.#exitCode === 129
     await attempt(() => this.#acp?.dispose({ preserveRestore }))
+    await attempt(async () => {
+      const mcp = await this.#cache.get("mcp")?.catch(() => undefined)
+      await mcp?.close()
+    })
     await attempt(() => this.#agent?.dispose())
     await attempt(async () => {
       const session = this.#agent?.session ?? (await this.#cache.get("session"))

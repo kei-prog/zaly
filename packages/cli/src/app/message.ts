@@ -91,7 +91,6 @@ export function messageWidgets(
   let joinPrevious = opts.joinPrevious ?? false
   const ret: MessageWidgets[] = []
   const results = opts.results ?? indexToolResults(messages)
-  const collapsedTools = new Set(app.$.ui.collapsedTools)
 
   for (const m of messages) {
     if (m.meta?.visible === false) continue
@@ -198,16 +197,11 @@ export function messageWidgets(
                 call: part,
                 cwd: cwd ?? process.cwd(),
                 join,
-                mode: memo(() =>
-                  app.state.mode === "preview" && collapsedTools.has(part.name)
-                    ? "compact"
-                    : app.state.mode
-                ),
                 pending,
                 result: results.get(part.id),
               })
               if (hint !== undefined) history?.attach(hint, view)
-              return toolCall(view, app.ctx.widgets)
+              return toolCall(view, app)
             }
           }
         })

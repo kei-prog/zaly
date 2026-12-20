@@ -1,6 +1,6 @@
 {
   "name": "zaly",
-  "version": "0.10.0",
+  "version": "0.13.0",
   "private": true,
   "description": "Terminal coding agent with instant resume and TypeScript plugins.",
   "homepage": "https://zaly.dev",
@@ -62,8 +62,8 @@
     "bun": ">=1.4.5",
     "node": ">=22.18.0"
   },
+  "packageManager": "bun@1.4.5",
   "patchedDependencies": {
     "@microsoft/api-extractor@7.61.0": "patches/@microsoft%2Fapi-extractor@7.61.0.patch"
-  },
-  "packageManager": "bun@1.4.5"
+  }
 }

@@ -11,6 +11,7 @@ export const defaultSettings = {
     preset: "permissive",
   },
   reasoning: "medium",
+  trust: "ask",
   ui: {
     collapsedTools: ["bash", "read", "grep", "find"],
     copyOnSelect: true,

@@ -18,6 +18,14 @@ config: ResolvedConfig
 
 Detached snapshot of the current resolved configuration; changes do not affect the host.
 
+### api.trusted
+
+```ts
+trusted: boolean
+```
+
+Whether this project is trusted
+
 ### api.log
 
 ```ts
@@ -58,6 +66,12 @@ healthCheck(check: (logger: Logger) => MaybePromise): void
 ```
 
 Register a health check to be run by the host's doctor command.
+
+### api.registerMcpServer
+
+```ts
+registerMcpServer(name: string, config: McpServerConfig): () => void
+```
 
 ## api.agent
 
@@ -709,7 +723,7 @@ Without a terminal renderer, this is a no-op.
 ### api.ui.notify
 
 ```ts
-notify(msg: string, opts?: NotifProps): Overlay | void
+notify(msg: TextContent, opts?: NotifProps): Overlay | void
 ```
 
 Send a notification titled `Plugin <name>` unless a title is supplied.

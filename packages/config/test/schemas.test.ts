@@ -1,6 +1,7 @@
 import { shikiThemes } from "@zaly/tui"
 import { expect, test } from "vitest"
 import configSchema from "../assets/schemas/config.schema.json" with { type: "json" }
+import { resolvePermissions } from "../src/permissions.ts"
 import { validateConfig } from "../src/schemas/config.ts"
 import { validateModels } from "../src/schemas/models.ts"
 import { validateState } from "../src/schemas/state.ts"
@@ -14,6 +15,56 @@ test("config accepts partial settings and normalizes keymaps without mutating th
   expect(input.keymap.one).toBe("A")
   expect(input.keymap.many).toEqual(["B", "ctrl- "])
   expect(validateConfig({})).toEqual({ keymap: {} })
+})
+
+test("config reads legacy plugins and resource hashes without granting project trust", () => {
+  const resources = { project: { configHash: "legacy-revision", include: ["commands"] } }
+  expect(validateConfig({ plugins: ["npm:example"], resources })).toEqual({
+    keymap: {},
+    packs: ["npm:example"],
+    resources: { project: { commands: ["**"], plugins: [], skills: [], themes: [] } },
+  })
+  expect(validateConfig({ packs: [], plugins: ["npm:example"] }).packs).toEqual([])
+  expect(() => validateConfig({ plugins: [false] })).toThrow(/Invalid config/)
+})
+
+test("config validates MCP server definitions without making transport settings optional", () => {
+  const mcp = {
+    local: {
+      args: ["--stdio"],
+      command: "docs-mcp",
+      type: "stdio",
+    },
+    remote: {
+      headers: { Authorization: `Bearer \${TOKEN}` },
+      type: "http",
+      url: "https://example.com/mcp",
+    },
+  }
+  const resources = {
+    ".": {
+      mcp: { servers: ["local"], tools: ["local.get_*", "!local.get_private"] },
+    },
+  }
+  expect(validateConfig({ mcp, resources })).toMatchObject({ mcp, resources })
+  expect(validateConfig({}).mcp).toBeUndefined()
+  expect(() => validateConfig({ mcp: { local: { type: "stdio" } } })).toThrow()
+  expect(() => validateConfig({ mcp: { remote: { type: "http", command: "docs-mcp" } } })).toThrow()
+})
+
+test("config validates and combines MCP action rules across scopes", () => {
+  const user = {
+    mcp: { tools: { allow: ["home_assistant.ha_get_*"], deny: ["home_assistant.ha_restart"] } },
+  }
+  const project = { mcp: { tools: { allow: ["home_assistant.ha_get_state"], deny: [] } } }
+  expect(validateConfig({ permissions: user }).permissions).toEqual(user)
+  expect(resolvePermissions({ ...project, preset: "permissive" }, project, user).mcp).toEqual({
+    tools: {
+      allow: ["home_assistant.ha_get_state", "home_assistant.ha_get_*"],
+      deny: ["home_assistant.ha_restart"],
+    },
+  })
+  expect(() => validateConfig({ permissions: { mcp: { tools: { ask: ["*"] } } } })).toThrow()
 })
 
 test("config accepts independently configurable background and blocking compaction", () => {
@@ -115,4 +166,69 @@ test("config validates permission path lists and rejects the legacy grammar", ()
   expect(() => validateConfig({ permissions: { read: { deny: [42] } } })).toThrow(
     /permissions\/read\/deny\/0/
   )
+})
+
+test("migrates only category-prefixed resource rules, with exclusions last", () => {
+  const resources = {
+    ".": {
+      enabled: true,
+      include: ["skills/**", "commands/*.md", "plugins", "**", "{skills,themes}/**"],
+      exclude: ["skills/private/**", "commands/delete.md", "themes"],
+    },
+  }
+  expect(validateConfig({ resources }).resources).toEqual({
+    ".": {
+      enabled: true,
+      skills: ["**", "!private/**"],
+      commands: ["*.md", "!delete.md"],
+      plugins: ["**"],
+      themes: [],
+    },
+  })
+})
+
+test("migrates exclusion-only rules and empty lists without changing default-off selections", () => {
+  expect(
+    validateConfig({
+      resources: {
+        ".": { exclude: ["plugins/hello.ts", "skills/private/**"] },
+        "/repo/.zaly": { enabled: true, exclude: ["skills/private/**"] },
+        "npm:pack": { include: [] },
+      },
+    }).resources
+  ).toEqual({
+    ".": { plugins: ["!hello.ts"], skills: ["!private/**"] },
+    "/repo/.zaly": { enabled: true },
+    "npm:pack": { plugins: [], skills: [], commands: [], themes: [] },
+  })
+})
+
+test("resource migration is idempotent and leaves new categories intact", () => {
+  const first = validateConfig({
+    resources: {
+      ".": {
+        include: ["commands/**"],
+        commands: ["review.md"],
+        mcp: { servers: ["ha"], tools: ["ha.get_*", "!ha.get_private"] },
+      },
+    },
+  })
+  expect(first.resources?.["."]?.commands).toEqual(["review.md"])
+  expect(validateConfig(structuredClone(first))).toEqual(first)
+})
+
+test("omits redundant empty categories from loose project resource entries", () => {
+  expect(
+    validateConfig({
+      resources: {
+        "/repo/.zaly": { enabled: true, commands: [], plugins: [], skills: [], themes: [] },
+        ".": { plugins: [] },
+        "npm:pack": { plugins: [] },
+      },
+    }).resources
+  ).toEqual({
+    "/repo/.zaly": { enabled: true },
+    ".": { plugins: [] },
+    "npm:pack": { plugins: [] },
+  })
 })

@@ -12,7 +12,6 @@ import { join } from "pathe"
 export type ResourceType = (typeof RESOURCE_TYPES)[number]
 
 export const RESOURCE_TYPES = ["plugins", "skills", "commands", "themes"] as const
-const types = new Set<string>(RESOURCE_TYPES)
 
 const globs = {
   commands: "*.md",
@@ -62,43 +61,25 @@ export abstract class ResourceProvider {
 }
 
 export class ResourceMatcher {
-  #dir: string
-  #include?: Globber
-  #exclude?: Globber
-  #types = new Set<ResourceType>()
-  #enabled: boolean
-  #default: boolean
+  #rules: { match: Globber; enabled: boolean }[]
+  #initial: boolean
 
-  constructor(dir: string, opts: ResourceFilter = {}) {
-    this.#dir = dir
-    this.#enabled = opts.enabled ?? true
-    this.#default = opts.default ?? true
-    for (const type of RESOURCE_TYPES) {
-      if (!opts.exclude?.includes(type)) this.#types.add(type)
-    }
-    this.#include = opts.include
-      ? globber(opts.include.map((t) => (types.has(t) ? `${t}/**` : t)))
-      : undefined
-    this.#exclude = opts.exclude ? globber(opts.exclude) : undefined
+  constructor(rules?: readonly string[], opts: { default?: boolean } = {}) {
+    this.#initial =
+      rules === undefined ? (opts.default ?? true) : (rules[0]?.startsWith("!") ?? false)
+    this.#rules = (rules ?? []).map((rule) => ({
+      enabled: !rule.startsWith("!"),
+      match: globber([rule.startsWith("!") ? rule.slice(1) : rule]),
+    }))
   }
 
-  get enabled() {
-    return this.#enabled
-  }
-
-  use(type: ResourceType) {
-    if (!this.#enabled) return false
-    return this.#types.has(type)
-  }
-
-  match(path: string) {
-    if (!this.#enabled) return false
-    const prefix = `${this.#dir}/`
-    if (!path.startsWith(prefix)) return false
-    const rel = path.slice(prefix.length)
-    if (this.#exclude?.(rel)) return false
-    if (this.#include) return this.#include(rel)
-    return this.#default
+  match(path: string): boolean {
+    const paths = [path]
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1))
+      paths.push(path.slice(0, slash))
+    let enabled = this.#initial
+    for (const rule of this.#rules) if (paths.some(rule.match)) enabled = rule.enabled
+    return enabled
   }
 }
 
@@ -115,7 +96,7 @@ export class ResourcePack extends ResourceProvider {
   #dir: string
   #stat?: Stats | false
   #resources = new Map<ResourceType, string[]>()
-  #matcher?: ResourceMatcher
+  #matchers = new Map<ResourceType, ResourceMatcher>()
   #plugin?: PluginRef
   #disabled: Set<ResourceType>
   #scope: ConfigScope
@@ -136,28 +117,36 @@ export class ResourcePack extends ResourceProvider {
 
   get filter(): ResourceFilter {
     const ret = this.#config.$.resources?.[this.id] ?? {}
-    return this.scope === "user" ? ret : { ...ret, default: false }
+    if (this.scope === "user") return ret
+    const filter = { ...ret, enabled: ret.enabled ?? false }
+    return filter
   }
 
-  get matcher() {
-    return (this.#matcher ??= new ResourceMatcher(this.dir, this.filter))
+  matcher(type: ResourceType) {
+    let matcher = this.#matchers.get(type)
+    if (!matcher) {
+      matcher = new ResourceMatcher(this.filter[type], {
+        default: this.scope === "user" || this.isPlugin(),
+      })
+      this.#matchers.set(type, matcher)
+    }
+    return matcher
   }
 
   async updateFilter(filter: ResourceFilter) {
     await this.#config.set(["resources", this.id], filter)
-    this.#matcher = undefined
     this.refresh()
   }
 
   get id() {
     const dir = homePath(this.#dir)
-    if (this.#plugin) return this.scope === "user" ? this.#plugin.uri : `${dir}|${this.#plugin.uri}`
+    if (this.#plugin && this.scope === "user") return this.#plugin.uri
     if (this.scope === "user" && this.#dir === this.#config.dir) return "."
     return dir
   }
 
   get enabled() {
-    return this.matcher.enabled
+    return this.filter.enabled ?? true
   }
 
   get plugin(): PluginRef | undefined {
@@ -180,16 +169,23 @@ export class ResourcePack extends ResourceProvider {
 
   async all(type: ResourceType): Promise<Map<string, boolean>> {
     const all = await this.#get(type, false)
-    return new Map(all.map((path) => [path, this.matcher.match(path)]))
+    return new Map(
+      all.map((path) => [
+        path,
+        this.matcher(type).match(path.slice(this.dir.length + type.length + 2)),
+      ])
+    )
   }
 
   async #get(type: ResourceType, filter = true) {
     if (this.#disabled.has(type)) return []
-    if (filter && !this.matcher.use(type)) return []
+    if (filter && !this.enabled) return []
     if (!(await this.exists())) return []
     const ret = await expand(join(this.dir, type), type)
     if (!filter) return ret
-    return ret.filter((path) => this.matcher.match(path))
+    return ret.filter((path) =>
+      this.matcher(type).match(path.slice(this.dir.length + type.length + 2))
+    )
   }
 
   async exists() {
@@ -200,6 +196,7 @@ export class ResourcePack extends ResourceProvider {
   refresh() {
     this.#stat = undefined
     this.#resources.clear()
+    this.#matchers.clear()
   }
 
   isPlugin() {

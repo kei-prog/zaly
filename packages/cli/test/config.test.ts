@@ -57,24 +57,21 @@ describe("resolveConfig", () => {
     expect(cfg.prompt).toBe("Test prompt")
   })
 
-  test("--agent, --agent-cmd, --agent-mode, --agent-tools, --local, --no-mcp, and --forward-mcp parse flags", async () => {
+  test("--agent, --agent-cmd, --agent-mode, --agent-tools, and --local parse flags", async () => {
     const a = await resolveConfig([
       "--agent",
       "agy",
       "--agent-mode",
       "auto",
       "--agent-tools",
-      "--forward-mcp",
     ])
-    const b = await resolveConfig(["--agent-cmd", "opencode acp", "--no-agent-tools", "--no-mcp"])
+    const b = await resolveConfig(["--agent-cmd", "opencode acp", "--no-agent-tools"])
     const c = await resolveConfig(["--local"])
     expect(a.agent).toBe("agy")
     expect(a.agentMode).toBe("auto")
     expect(a.agentTools).toBe(true)
-    expect(a.forwardMcp).toBe(true)
     expect(b.agentCmd).toBe("opencode acp")
     expect(b.agentTools).toBe(false)
-    expect(b.mcp).toBe(false)
     expect(c.local).toBe(true)
   })
 })

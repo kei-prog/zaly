@@ -1,24 +1,26 @@
-import type { PathRules, PermissionPresetName, SearchOptions } from "@zaly/agent"
+import type { McpRules, PathRules, PermissionPresetName, SearchOptions } from "@zaly/agent"
 import type { ReasoningEffort } from "@zaly/ai"
+import type { McpServerConfig } from "@zaly/ai/mcp"
 import type { DeepPartial, Simplify } from "@zaly/shared"
 import type { JsonObject } from "@zaly/shared/json"
 import type { KeyPatterns, ShikiSelection } from "@zaly/tui"
 
+/** Ordered globs: last matching rule wins; a leading ! excludes. */
+export type ResourceRules = string[]
+
 export type ResourceFilter = {
-  /** Whether the plugin is enabled. Defaults to true. */
+  /** Whether the pack is active. User packs default on; project packs default off. */
   enabled?: boolean
-  /** When set, only include the resources, matching these paths/globs from the plugin. */
-  include?: string[]
-  /** When set, exclude the resources, matching these paths/globs from the plugin.
-   * Add a resource type to the exclude list to disable that resource type. For example,
-   * `["skills"]` will disable all skills from the plugin.
-   * Exclude is applied after include. */
-  exclude?: string[]
-  /** When no include list is set, whether to load resources that are not excluded.
-   * Defaults to true for user resources. Project resources require an include list. */
-  default?: boolean
-  /** Approved revision of a project config. Managed by the resource picker. */
-  configHash?: string
+  plugins?: ResourceRules
+  skills?: ResourceRules
+  commands?: ResourceRules
+  themes?: ResourceRules
+  mcp?: {
+    /** Match configured server IDs, independently of tool selection. */
+    servers?: ResourceRules
+    /** Match callable namespace.functionName actions, as in MCP permissions. */
+    tools?: ResourceRules
+  }
 }
 
 export type FooterConfig = {
@@ -35,31 +37,6 @@ export type AcpAgentConfig = {
   label?: string
 }
 
-export type McpOAuthConfig = {
-  /** Pre-registered OAuth client ID (Dynamic Client Registration is used when omitted). */
-  clientId?: string
-  /** Optional OAuth client secret (supports `${ENV_VAR}` expansion). */
-  clientSecret?: string
-  /** Space-separated OAuth scopes to request (discovered automatically when omitted). */
-  scope?: string
-}
-
-export type McpServerConfig = {
-  /** Forward this remote MCP server to external ACP agents (e.g. `agy`).
-   *  Defaults to `false` to avoid duplicating servers already configured in the ACP agent. */
-  acp?: boolean
-  /** Set to `false` to disable this MCP server without removing it. Defaults to `true`. */
-  enabled?: boolean
-  /** Optional HTTP headers sent with every request (values support `${ENV_VAR}` expansion). */
-  headers?: Record<string, string>
-  /** Enable OAuth 2.1 browser authentication (also auto-detected when the server responds with HTTP 401). */
-  oauth?: boolean | McpOAuthConfig
-  /** Per-request timeout in milliseconds (defaults to 30000). */
-  timeoutMs?: number
-  /** Remote MCP Streamable HTTP endpoint URL (e.g. `https://mcp.example.com/mcp`). */
-  url: string
-}
-
 export type ResolvedConfig = {
   /** Default external ACP agent name (e.g. "agy", "opencode"), or "local" for zaly's built-in agent. */
   agent?: string
@@ -68,11 +45,10 @@ export type ResolvedConfig = {
   /** Expose selected built-in Zaly tools (default: grep, find, fetch) to ACP agents via local HTTP MCP.
    *  Set to `false` to run the ACP agent in pure standard mode without Zaly tools or prompt hints. */
   agentTools?: boolean | string[]
+  /** Whether to trust the project config. Defaults to "ask". */
+  trust?: "always" | "never" | "ask"
   /** External editor command for Ctrl+G. Set in user config; defaults to $EDITOR, then $VISUAL. */
   editor?: string
-  /** Remote MCP (Streamable HTTP) servers available to Zaly's built-in agent.
-   *  Not forwarded to ACP agents unless an entry sets `acp: true`. */
-  mcpServers?: Record<string, McpServerConfig>
   /** Default model to use for the agent. */
   model?: string
   /** Default reasoning effort. */
@@ -80,6 +56,8 @@ export type ResolvedConfig = {
   tools: string[]
   /** Backend configuration for the web search tool. */
   search?: SearchOptions
+  /** MCP server definitions. A higher-priority config replaces the entire definition of a server with the same name. */
+  mcp?: Record<string, McpServerConfig>
   ui: {
     /** Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer. */
     mode: "scrollback" | "fullscreen"
@@ -162,11 +140,14 @@ export type ResolvedConfig = {
     /** Permissions preset to use. Defaults to "permissive". */
     preset: PermissionPresetName
     bash?: PathRules
+    /** Allow or deny MCP actions by their namespace.functionName. */
+    mcp?: McpRules
     network?: PathRules
     read?: PathRules
     write?: PathRules
   }
-  plugins?: string[]
+  /** Resource packs declared by this config. */
+  packs?: string[]
   keymap?: Record<string, KeyPatterns>
   /** Resource configuration for zaly. */
   resources?: Record<string, ResourceFilter>
@@ -185,7 +166,9 @@ export type ResolvedConfig = {
   }
 }
 
-export type Config = Simplify<DeepPartial<ResolvedConfig>>
+export type Config = Simplify<
+  DeepPartial<Omit<ResolvedConfig, "mcp">> & Pick<ResolvedConfig, "mcp">
+>
 
 export type ConfigInput = Omit<Config, "keymap"> & {
   keymap?: Record<string, string | string[]>
@@ -194,6 +177,8 @@ export type ConfigInput = Omit<Config, "keymap"> & {
 export type ConfigScope = "user" | "project"
 
 export type State = {
+  /** Cached update checks, keyed by "zaly" or an installed pack directory. */
+  updates?: Record<string, { since: number; available?: boolean; version?: string }>
   lastModel?: string
   inputHistory?: string[]
   custom?: Record<string, JsonObject>

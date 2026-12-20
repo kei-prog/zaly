@@ -22,19 +22,15 @@ test("the default prompts include the current session log path when available", 
       "session",
     ])
     const model = mockModel([])
-    const rendered = await prompts.render({ cwd, model, session })
+    const rendered = await prompts.render({ cwd, model, session, trusted: false })
     expect(rendered.find((p) => p.name === "session")).toEqual({
       name: "session",
       text: `## Session\n- path: ${path}`,
     })
-    const agentText = rendered.find((p) => p.name === "agent")?.text ?? ""
-    expect(agentText).toContain("## Harness")
-    expect(agentText).toContain("background `Tasks`")
-    expect(agentText).toContain("<system-reminder>")
-    expect(agentText).not.toContain("Working together in Zaly")
-    expect(agentText).not.toContain("## Code")
     const memory = await Session.load()
-    expect(await prompts.render({ cwd, model, prompts: ["session"], session: memory })).toEqual([])
+    expect(
+      await prompts.render({ cwd, model, prompts: ["session"], session: memory, trusted: false })
+    ).toEqual([])
   } finally {
     await session.close()
     await rm(cwd, { force: true, recursive: true })

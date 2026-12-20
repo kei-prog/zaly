@@ -3,6 +3,7 @@ import type { Session } from "@zaly/agent/session"
 import type { AuthManager, ModelCollection, ReasoningEffort } from "@zaly/ai"
 import type { ResolvedConfig } from "@zaly/config"
 import type { AgentState as PluginAgentState, AppState as PluginAppState } from "@zaly/plugin"
+import type { McpManager } from "@zaly/ai/mcp"
 import type { Plugin } from "@zaly/plugin/host"
 import type { Simplify } from "@zaly/shared"
 import type { ThemeCollection } from "@zaly/tui/themes"
@@ -42,6 +43,7 @@ export type AppState = PluginAppState &
 export type CliEvents = {
   exit: { code: number }
   plugins: { plugins: Plugin[] }
+  "mcp-change": Record<never, never>
   agent: { agent: Agent }
 }
 
@@ -59,6 +61,7 @@ export type CliSlots = {
   console: CliReporter
   session: Session
   dotenv: string[]
+  mcp: McpManager
   tools: ToolCollection
   models: ModelCollection
   prompts: PromptCollection

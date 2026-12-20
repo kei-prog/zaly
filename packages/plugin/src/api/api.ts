@@ -1,3 +1,4 @@
+import type { McpServerConfig } from "@zaly/ai/mcp"
 import type { ResolvedConfig } from "@zaly/config"
 import type { MaybePromise } from "@zaly/shared"
 import type { Logger } from "@zaly/shared/logger"
@@ -39,6 +40,12 @@ export class PluginApi {
   get config(): ResolvedConfig {
     this.#plugin.assertLoaded()
     return structuredClone(this.#plugin.config.$)
+  }
+
+  /** Whether this project is trusted */
+  get trusted(): boolean {
+    this.#plugin.assertLoaded()
+    return this.#plugin.config.trusted ?? false
   }
 
   /** Inspect and navigate the current session. A cached facade follows session changes. */
@@ -136,5 +143,17 @@ export class PluginApi {
   healthCheck(check: (logger: Logger) => MaybePromise): void {
     this.#plugin.assertActive()
     this.#plugin.checks.push(check)
+  }
+
+  registerMcpServer(name: string, config: McpServerConfig): () => void {
+    this.#plugin.assertActive()
+    return this.#plugin.cleanup(
+      this.#plugin.host.registerMcpServer({
+        config,
+        id: name,
+        plugin: this.#plugin.path,
+        source: this.#plugin.name,
+      })
+    )
   }
 }

@@ -606,6 +606,14 @@ export function appActions({ app }: { app: App }) {
         else await listProviders(app)
       },
     }),
+    "app.mcp": {
+      cmd: "mcp",
+      desc: "Connect to MCP servers and select tools.",
+      fn: async () => {
+        const { pickMcp } = await import("./mcp.ts")
+        await pickMcp(app)
+      },
+    },
     "app.pwd": {
       cmd: "pwd",
       desc: "Show the workspace directory the agent is running in.",
@@ -714,6 +722,14 @@ export function appActions({ app }: { app: App }) {
       },
       keys: ["alt-s"],
     }),
+    "app.suspend": {
+      desc: "Suspend zaly to the shell; run fg to resume (Unix only).",
+      fn: async () => {
+        if (process.platform === "win32") return
+        await app.renderer.withTerminal(() => app.renderer.terminal.suspend())
+      },
+      keys: process.platform === "win32" ? [] : ["ctrl-z"],
+    },
     "app.theme": {
       cmd: "theme",
       desc: "Choose a color theme for the current TUI session.",
@@ -819,172 +835,56 @@ export function appActions({ app }: { app: App }) {
       fn: () => app.ctx.exit(),
       keys: [],
     },
-    "mcp.manage": defineAction({
+    "packs.install": defineAction({
       args: {
-        action: {
-          desc: "list, login, logout, or reload",
-          positional: true,
-          type: "string",
-        },
-        name: {
-          desc: "Configured Remote MCP server name",
-          positional: true,
-          type: "string",
-        },
-      },
-      cmd: "mcp",
-      desc: "Inspect, authenticate (OAuth 2.1), or reload Remote MCP servers.",
-      fn: async ({ args }) => {
-        const rawAction = args?.action?.trim().toLowerCase()
-        const targetName = args?.name?.trim()
-
-        if (rawAction === "reload") {
-          if (app.acp) {
-            app.notify(
-              "Remote MCP servers are not forwarded to ACP by default (`acp: false`). Use `zaly --local` or set `acp: true` and restart.",
-              { level: "info" }
-            )
-            return
-          }
-          const list = await app.withLoading(() => app.ctx.mcp.connectAll())
-          const ok = list.filter((s) => s.state === "connected").length
-          app.notify(`Reloaded Remote MCP servers (${ok}/${list.length} connected).`, {
-            level: "info",
-          })
-          return
-        }
-
-        if (rawAction === "login") {
-          const names = app.ctx.mcp.configuredNames()
-          if (names.length === 0) {
-            app.notify("No `mcpServers` configured in `~/.config/zaly/config.json`.", {
-              level: "info",
-            })
-            return
-          }
-          let name = targetName
-          if (!name) {
-            const picked = await app.pick({
-              items: names.map((n) => ({ id: n, name: n, text: n })),
-              title: "Select Remote MCP server to log in",
-            })
-            if (!picked) return
-            name = picked.id
-          }
-          const summary = await app.withLoading(() =>
-            app.ctx.mcp.login(name, {
-              notify: (msg) => {
-                app.ctx.info(msg)
-              },
-            })
-          )
-          if (summary.state === "connected") {
-            app.notify(
-              `Connected Remote MCP **${summary.name}** (${summary.tools.length} tools).`,
-              { level: "info" }
-            )
-          } else {
-            app.notify(summary.error ?? `Failed to connect **${summary.name}**.`, {
-              level: "error",
-            })
-          }
-          return
-        }
-
-        if (rawAction === "logout") {
-          const names = app.ctx.mcp.configuredNames()
-          let name = targetName
-          if (!name && names.length > 0) {
-            const picked = await app.pick({
-              items: names.map((n) => ({ id: n, name: n, text: n })),
-              title: "Select Remote MCP server to log out",
-            })
-            if (!picked) return
-            name = picked.id
-          }
-          if (!name) {
-            app.notify("No `mcpServers` configured.", { level: "info" })
-            return
-          }
-          const removed = await app.ctx.mcp.logout(name)
-          app.notify(
-            removed
-              ? `Cleared OAuth token for Remote MCP **${name}**.`
-              : `No stored OAuth token for **${name}**.`,
-            { level: "info" }
-          )
-          return
-        }
-
-        const summaries = app.ctx.mcp.list()
-        if (summaries.length === 0) {
-          app.ctx.info(
-            "No Remote MCP servers configured. Add `mcpServers` to `~/.config/zaly/config.json`.\n"
-          )
-          return
-        }
-        const rows = [
-          "## Remote MCP Servers",
-          "| Server | State | Tools | ACP Forward | URL |",
-          "|-|-|-:|-|-|",
-          ...summaries.map(
-            (s) =>
-              `| **${s.name}** | \`${s.state}\` | ${s.tools.length} | ${s.acp ? "yes" : "no (default)"} | \`${s.url}\` |`
-          ),
-        ]
-        app.ctx.info(`${rows.join("\n")}\n`)
-      },
-    }),
-    "plugins.install": defineAction({
-      args: {
-        plugins: {
-          desc: "The plugin URI(s) to install.",
+        packs: {
+          desc: "The pack URI(s) to install.",
           multiple: true,
           positional: true,
           type: "string",
         },
         project: {
-          desc: "Install a plugin in the current project.",
+          desc: "Install a pack in the current project.",
           short: "p",
           type: "boolean",
         },
         user: {
-          desc: "Install a plugin in the user config.",
+          desc: "Install a pack in the user config.",
           short: "u",
           type: "boolean",
         },
       },
       cmd: "install",
-      desc: "Install one or more plugins",
+      desc: "Install one or more packs.",
       fn: async ({ args }) => {
-        const { installPlugins } = await import("./plugins.ts")
-        await installPlugins(app, {
-          plugins: args?.plugins,
+        const { installPacks } = await import("./packs.ts")
+        await installPacks(app, {
+          packs: args?.packs,
           // oxlint-disable-next-line no-nested-ternary
           scope: args?.project ? "project" : args?.user ? "user" : undefined,
         })
       },
     }),
-    "plugins.manage": {
-      cmd: "plugins",
-      desc: "Manage installed plugins.",
+    "packs.manage": {
+      cmd: "packs",
+      desc: "Manage packs that provide plugins, skills, commands, or themes.",
       fn: async () => {
-        const { managePlugins } = await import("./plugins.ts")
-        await managePlugins(app)
+        const { managePacks } = await import("./packs.ts")
+        await managePacks(app)
       },
     },
-    "plugins.update": {
+    "packs.update": {
       cmd: "update",
-      desc: "Update all installed plugins.",
+      desc: "Update enabled packs.",
       fn: async () => {
-        const { updatePlugins: pluginUpdate } = await import("./plugins.ts")
-        await pluginUpdate(app)
+        const { updatePacks } = await import("./packs.ts")
+        await updatePacks(app)
       },
     },
     "resources.pick": defineAction({
       args: {
         plugin: {
-          desc: "Configure plugin resources only.",
+          desc: "Configure resources from packs only.",
           type: "boolean",
         },
         project: {

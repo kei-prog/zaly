@@ -2,17 +2,16 @@ import type {
   ContentPart,
   Message,
   MetaPart,
-  TextPart,
   Tool,
   ToolCallPart,
   ToolContext,
   ToolResult,
   ToolResultPart,
-  ToolUpdate,
   ToolReturn,
+  ToolUpdate,
 } from "@zaly/ai"
 
-import { AiError, runTool, stringifyContent, toErrorResult, toToolResult } from "@zaly/ai"
+import { AiError, runTool, toErrorResult, toParts, toToolResult } from "@zaly/ai"
 import { Emitter, safeStringify, toError } from "@zaly/shared"
 import { isDeepStrictEqual } from "node:util"
 import { uuidv7 } from "./utils/uuid.ts"
@@ -204,9 +203,16 @@ export class Tasks extends Emitter<TasksEvents> {
     return t ? toTaskInfo(t) : undefined
   }
 
-  /** Snapshot of every task in the registry — running, pending, and done. */
-  info(): readonly TaskInfo[] {
-    return [...this.#map.values()].map((task) => toTaskInfo(task))
+  /** Snapshot of every task. Optional sorting puts unfinished tasks first, newest first. */
+  info(opts: { sort?: boolean } = {}): readonly TaskInfo[] {
+    const tasks = [...this.#map.values()]
+    if (opts.sort)
+      tasks.sort(
+        (a, b) =>
+          Number(a.status === "done") - Number(b.status === "done") ||
+          (b.finishedAt ?? b.startedAt ?? b.queuedAt) - (a.finishedAt ?? a.startedAt ?? a.queuedAt)
+      )
+    return tasks.map((task) => toTaskInfo(task))
   }
 
   async tools(): Promise<readonly Tool[]> {
@@ -963,16 +969,15 @@ function toTaskInfo(task: InternalTask, includeResult = true): TaskInfo {
  *  errors — the structured tag and human body ride along with the
  *  result content for any tool failure, anywhere.
  *
- *  System messages can't carry attachments, so any image/pdf/etc. in
- *  the result degrades to a `[image]` placeholder via
- *  `stringifyContent` — best-effort, model still sees *something* was
- *  there. */
-function formatTaskCompletion(task: DoneTaskInfo, result: ToolResult): (TextPart | MetaPart)[] {
+ *  Preserve attachments as content parts so provider adapters can deliver
+ *  them through their supported multimodal message format. */
+function formatTaskCompletion(task: DoneTaskInfo, result: ToolResult): ContentPart[] {
   const { result: _canonical, ...header } = task
-  const parts: (TextPart | MetaPart)[] = [{ data: header, tag: "task", type: "meta" }]
-  const bodyText = stringifyContent(result.content)
-  if (bodyText !== "") parts.push({ text: bodyText, type: "text" })
-  return parts
+  const parts: ContentPart[] = [
+    { data: header, tag: "task", type: "meta" },
+    ...toParts(result.content),
+  ]
+  return parts.filter((p) => !(p.type === "text" && p.text === ""))
 }
 
 /** Build an `inject`-ready system message for a finished task. */

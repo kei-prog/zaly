@@ -226,10 +226,11 @@ class AgentStream {
     }
   }
 
-  onMessage(message: Message): void {
+  onMessage(message: Message, steering = false): void {
     const pending = message.id ? this.#pending.get(message.id) : undefined
     if (pending && message.id) {
-      this.#flushActive()
+      // A steering acknowledgement may arrive between two chunks of one reply.
+      if (!steering) this.#flushActive()
       pending.setMessage?.(message)
       pending.setPending(false)
       this.#pending.delete(message.id)
@@ -255,12 +256,13 @@ class AgentStream {
     )
   }
 
-  onPendingDiscard(messages?: readonly Message[]): void {
+  onPendingDiscard(messages?: readonly Message[], unconfirmed = false): void {
     if (!messages) {
       for (const pending of this.#pending.values()) pending.setPending(false)
       this.#pending.clear()
       return
     }
+    const suffix = unconfirmed ? " [delivery unconfirmed]" : " [cancelled]"
     for (const message of messages) {
       if (!message.id) continue
       const pending = this.#pending.get(message.id)
@@ -268,8 +270,8 @@ class AgentStream {
       if (message.role === "user" && pending.setMessage) {
         const content =
           typeof message.content === "string"
-            ? `${message.content} [cancelled]`
-            : [...message.content, { text: " [cancelled]", type: "text" as const }]
+            ? message.content + suffix
+            : [...message.content, { text: suffix, type: "text" as const }]
         pending.setMessage({ ...message, content })
       }
       pending.setPending(false)
@@ -308,9 +310,21 @@ class AgentStream {
         },
         opts
       )
-      acp.on("pending", ({ messages }) => this.onPending(messages), opts)
-      acp.on("pending-discard", ({ messages }) => this.onPendingDiscard(messages), opts)
-      acp.on("message", ({ message }) => this.onMessage(message), opts)
+      acp.on(
+        "pending",
+        ({ messages, steering }) => {
+          // Pin the preceding reply in place before appending mid-turn input.
+          if (steering) this.#flushActive()
+          this.onPending(messages)
+        },
+        opts
+      )
+      acp.on(
+        "pending-discard",
+        ({ messages, unconfirmed }) => this.onPendingDiscard(messages, unconfirmed),
+        opts
+      )
+      acp.on("message", ({ message, steering }) => this.onMessage(message, steering), opts)
       acp.on(
         "stream-event",
         ({ event }) => {

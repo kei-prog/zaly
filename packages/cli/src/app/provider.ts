@@ -32,7 +32,9 @@ export async function listProviders(app: App): Promise<void> {
     if (!p.oauth && !p.env?.length && !p.apiKey) return { source: "no-auth" }
     const a = await auth.getAuth(p, { verify: false })
     if (!a) return undefined
+    const accountCount = a.source === "oauth" ? auth.listAccounts(p.id).length : undefined
     return {
+      ...(accountCount && accountCount > 1 ? { accountCount } : {}),
       details: a.details,
       source: a.source,
     }

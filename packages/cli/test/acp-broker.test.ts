@@ -400,12 +400,26 @@ test("computeAgyBrokerFingerprint detects auth and settings changes via stat met
       REX_BLOCK: "block:other",
       SHLVL: "4",
       STARSHIP_SESSION_KEY: "starship-2",
+      TERN_PANE: "68719476741",
+      TERN_WINDOW_KEY: "win-2",
       __MISE_SESSION: "mise-2",
     },
   })
   expect(samePaneSocket).toBe(socketPath)
-  expect(computeBrokerEnvDigest({ ...env, REX_BLOCK: "block:a", STARSHIP_SESSION_KEY: "k1" })).toBe(
-    computeBrokerEnvDigest({ ...env, REX_BLOCK: "block:b", STARSHIP_SESSION_KEY: "k2" })
+  expect(
+    computeBrokerEnvDigest({
+      ...env,
+      REX_BLOCK: "block:a",
+      STARSHIP_SESSION_KEY: "k1",
+      TERN_PANE: "101",
+    })
+  ).toBe(
+    computeBrokerEnvDigest({
+      ...env,
+      REX_BLOCK: "block:b",
+      STARSHIP_SESSION_KEY: "k2",
+      TERN_PANE: "202",
+    })
   )
 
   // Any execution- or credential-bearing env difference isolates to a separate socket & digest.

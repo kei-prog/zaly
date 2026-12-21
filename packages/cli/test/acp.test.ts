@@ -33,6 +33,7 @@ import {
   splitCommand,
 } from "../src/acp/presets.ts"
 import {
+  hasQuotaResumeMux,
   isQuotaErrorText,
   isQuotaRpcError,
   rexRestoreStatePath,
@@ -759,7 +760,89 @@ rl.on("line", (line) => {
   expect(isQuotaRpcError(new Error("You've hit your limit · resets 3pm"))).toBe(true)
   expect(supportsQuotaResumeAgent("agy")).toBe(true)
   expect(supportsQuotaResumeAgent("claude")).toBe(true)
+  expect(supportsQuotaResumeAgent("codex")).toBe(true)
   expect(supportsQuotaResumeAgent("opencode")).toBe(false)
+  expect(hasQuotaResumeMux({ REX_BLOCK: "block:1" })).toBe(true)
+  expect(hasQuotaResumeMux({ TERN_PANE: "68719476741" })).toBe(true)
+  expect(hasQuotaResumeMux({ REX_BLOCK: "", TERN_PANE: "  " })).toBe(false)
+})
+
+test("AcpBackend marks quotaStuck on codex usage-limit RPC error and persists Tern pane metadata", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zaly-acp-codex-tern-quota-"))
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }))
+
+  const statePath = join(dir, "codex-live.json")
+  const fakeServer = join(dir, "codex-quota-acp.mjs")
+  writeFileSync(
+    fakeServer,
+    `
+import { createInterface } from "node:readline"
+const rl = createInterface({ input: process.stdin })
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")
+let count = 0
+rl.on("line", (line) => {
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-codex-1" } })
+  } else if (msg.method === "session/prompt") {
+    count += 1
+    if (count === 1) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: {
+          code: -32003,
+          message: "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 27th, 2026 3:17 PM.",
+        },
+      })
+    } else {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32003, message: "connection reset by peer" },
+      })
+    }
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} })
+  }
+})
+`
+  )
+
+  const env = { ...process.env }
+  delete env.REX_BLOCK
+  delete env.REX_SESSION
+  env.TERN_PANE = "68719476741"
+  env.TERN_WINDOW_KEY = "win-2"
+  env.TERN_DAEMON_SOCKET = "/tmp/tern-test.sock"
+
+  const backend = new AcpBackend({
+    agent: { command: [process.execPath, fakeServer], id: "codex", label: "Codex" },
+    cwd: dir,
+    env,
+    stateFile: statePath,
+    triggerQuotaResume: false,
+  })
+  cleanups.push(() => backend.dispose())
+
+  await backend.start()
+  backend.send({ content: "first prompt", role: "user" })
+  await backend.waitIdle()
+
+  expect(backend.quotaStuck).toBe(true)
+  const stuck = JSON.parse(readFileSync(statePath, "utf8"))
+  expect(stuck.agent).toBe("codex")
+  expect(stuck.quotaStuck).toBe(true)
+  expect(stuck.ternPane).toBe("68719476741")
+  expect(stuck.ternWindowKey).toBe("win-2")
+  expect(stuck.ternDaemonSocket).toBe("/tmp/tern-test.sock")
+  expect(stuck.rexBlock).toBeUndefined()
+
+  backend.send({ content: "second prompt (non-quota error)", role: "user" })
+  await backend.waitIdle()
+  expect(backend.quotaStuck).toBe(false)
 })
 
 test("CliContext respects config.agent default and allows --agent local override", async () => {

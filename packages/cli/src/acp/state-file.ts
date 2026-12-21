@@ -19,15 +19,18 @@ export type AcpLiveState = {
   rexSession?: string
   sessionId: string
   status: AgentStatus | "starting"
+  ternDaemonSocket?: string
+  ternPane?: string
+  ternWindowKey?: string
   title?: string
   updatedAt: number
 }
 
 export const QUOTA_ERROR_RE =
-  /RESOURCE_EXHAUSTED|Individual quota reached|quota reached|usage limit reached|usage_limit_reached|hit your limit|out of extra usage|quota_exhausted/i
+  /RESOURCE_EXHAUSTED|Individual quota reached|quota reached|usage limit reached|usage_limit_reached|hit your(?: usage)? limit|out of extra usage|quota_exhausted/i
 
 const QUOTA_RPC_ERROR_KINDS = new Set(["billing_error", "quota_exhausted", "rate_limit"])
-const QUOTA_RESUME_AGENTS = new Set(["agy", "claude"])
+const QUOTA_RESUME_AGENTS = new Set(["agy", "claude", "codex"])
 
 export function isQuotaErrorText(text?: string): boolean {
   return typeof text === "string" && QUOTA_ERROR_RE.test(text)
@@ -173,12 +176,16 @@ export class AcpStateFile {
   }
 }
 
+export function hasQuotaResumeMux(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (env.REX_BLOCK?.trim().length ?? 0) > 0 || (env.TERN_PANE?.trim().length ?? 0) > 0
+}
+
 /**
  * Trigger the user-level `agy-quota-resume` service when a supported ACP turn
- * (`agy` / `claude`) stops on a quota limit inside a Rex pane (`REX_BLOCK` is set).
+ * (`agy` / `claude` / `codex`) stops on a quota limit inside a Rex or Tern pane.
  */
 export function triggerQuotaResumeService(env: NodeJS.ProcessEnv = process.env): void {
-  if (!env.REX_BLOCK) return
+  if (!hasQuotaResumeMux(env)) return
   try {
     const cmd =
       process.platform === "darwin"

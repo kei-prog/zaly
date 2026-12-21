@@ -51,6 +51,11 @@ import {
   triggerQuotaResumeService,
 } from "./state-file.ts"
 
+function nonEmptyEnv(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed && trimmed.length > 0 ? trimmed : undefined
+}
+
 export type AcpSelectChoice = {
   description?: string
   id: string
@@ -951,6 +956,12 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
 
   #persistState(statusOverride?: AgentStatus | "starting"): void {
     if (!this.#stateFile || this.#disposed || !this.#sessionId) return
+    const env = this.#opts.env ?? process.env
+    const rexBlock = nonEmptyEnv(env.REX_BLOCK)
+    const rexSession = nonEmptyEnv(env.REX_SESSION)
+    const ternPane = nonEmptyEnv(env.TERN_PANE)
+    const ternWindowKey = nonEmptyEnv(env.TERN_WINDOW_KEY)
+    const ternDaemonSocket = nonEmptyEnv(env.TERN_DAEMON_SOCKET)
     this.#stateFile.write({
       agent: this.agent.id,
       agentTools: [...this.#bridgeTools],
@@ -961,14 +972,13 @@ export class AcpBackend extends Emitter<AcpBackendEvents> {
       ...(this.#quotaError ? { quotaError: this.#quotaError } : {}),
       quotaStuck: this.#quotaStuck,
       ...(this.currentReasoning ? { reasoning: this.currentReasoning } : {}),
-      ...((this.#opts.env?.REX_BLOCK ?? process.env.REX_BLOCK)
-        ? { rexBlock: this.#opts.env?.REX_BLOCK ?? process.env.REX_BLOCK }
-        : {}),
-      ...((this.#opts.env?.REX_SESSION ?? process.env.REX_SESSION)
-        ? { rexSession: this.#opts.env?.REX_SESSION ?? process.env.REX_SESSION }
-        : {}),
+      ...(rexBlock ? { rexBlock } : {}),
+      ...(rexSession ? { rexSession } : {}),
       sessionId: this.#sessionId,
       status: statusOverride ?? this.#status,
+      ...(ternDaemonSocket ? { ternDaemonSocket } : {}),
+      ...(ternPane ? { ternPane } : {}),
+      ...(ternWindowKey ? { ternWindowKey } : {}),
       ...(this.#sessionTitle ? { title: this.#sessionTitle } : {}),
       updatedAt: Math.floor(Date.now() / 1000),
     })

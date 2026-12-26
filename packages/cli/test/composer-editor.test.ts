@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test, vi } from "vitest"
 import { editDraft } from "../src/app/composer/editor.ts"
+import { CopyHistory } from "../src/app/copy-history.ts"
 
 function setup(editor: string | undefined, env: NodeJS.ProcessEnv = {}, messages: Message[] = []) {
   const notify = vi.fn()
@@ -122,6 +123,54 @@ process.exit(Number(status));`
     expect(configured.notify).toHaveBeenCalledWith(expect.stringContaining("status 1"), {
       level: "warn",
     })
+  } finally {
+    await rm(dir, { force: true, recursive: true })
+  }
+})
+
+test("opens external editor in ACP mode using copyHistory without touching app.agent", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "zaly-editor-acp-test-"))
+  try {
+    const script = join(dir, "fake-editor.mjs")
+    const saved = join(dir, "saved.md")
+    const marker =
+      "# ------------------------ Anything below this line is for reference only ------------------------"
+    await writeFile(
+      script,
+      `import { readFileSync, writeFileSync } from "node:fs";
+const [saved, path] = process.argv.slice(2);
+const file = readFileSync(path, "utf8");
+writeFileSync(saved, file);
+writeFileSync(path, file.replace(/^draft/, "edited in acp"));`
+    )
+    const command = await shellQuote([process.execPath, script, saved])
+    const notify = vi.fn()
+    const withTerminal = vi.fn(async (fn: () => Promise<void>) => fn())
+    const copyHistory = new CopyHistory()
+    const acpApp = {
+      acp: { agent: { id: "agy", label: "agy" } },
+      get agent(): never {
+        throw new Error("Agent not initialized")
+      },
+      config: { $: {}, user: { $: { editor: command } } },
+      copyHistory,
+      ctx: { systemEnv: process.env },
+      notify,
+      renderer: { stream: { getSpans: () => [] }, withTerminal },
+    } as unknown as App
+
+    // Empty ACP history: opens cleanly with just the draft.
+    await expect(editDraft(acpApp, "draft")).resolves.toBe("edited in acp")
+    expect(await readFile(saved, "utf8")).toBe("draft")
+    expect(notify).not.toHaveBeenCalled()
+
+    // Populated ACP history: includes recent user/assistant conversation as reference.
+    copyHistory.record("user", () => "first question")
+    copyHistory.record("assistant", () => "first answer")
+    await expect(editDraft(acpApp, "draft")).resolves.toBe("edited in acp")
+    const content = await readFile(saved, "utf8")
+    expect(content).toContain(`draft\n\n${marker}\n\n## Assistant\n\nfirst answer\n\n## User\n\nfirst question`)
+    expect(notify).not.toHaveBeenCalled()
   } finally {
     await rm(dir, { force: true, recursive: true })
   }

@@ -1,4 +1,5 @@
 import type { Message } from "@zaly/ai"
+import type { StreamSpan } from "@zaly/tui"
 import type { App } from "../app.ts"
 
 import { defaultEditor } from "@zaly/config"
@@ -8,6 +9,7 @@ import { spawn } from "node:child_process"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join } from "pathe"
+import { getCopyHistory, normalizeCopyText } from "../copy-history.ts"
 
 export async function editDraft(app: App, draft: string): Promise<string | undefined> {
   const configured = app.config.user.$.editor?.trim()
@@ -34,7 +36,7 @@ export async function editDraft(app: App, draft: string): Promise<string | undef
       args.unshift("--wait")
     dir = await mkdtemp(join(tmpdir(), "zaly-edit-"))
     const path = join(dir, "draft.md")
-    const reference = recentConversation(app.agent.messages)
+    const reference = recentConversation(referenceMessages(app))
     const includeReference = reference !== "" && !REFERENCE_MARKER.test(draft)
     const contents = includeReference ? `${draft.trimEnd()}\n\n${MARKER}\n\n${reference}\n` : draft
     await writeFile(path, contents, { mode: 0o600 })
@@ -53,6 +55,26 @@ const MARKER =
 const REFERENCE_MARKER = new RegExp(`(?:^|\\r?\\n)${MARKER}(?=\\r?\\n|$)`)
 const MAX_MESSAGES = 6
 const MAX_REFERENCE_CHARS = 12_000
+
+function referenceMessages(app: App): readonly Message[] {
+  if (!app.acp) {
+    try {
+      return app.agent.messages
+    } catch {
+      // Local agent may not be initialized yet (e.g. during startup).
+    }
+  }
+  const history = getCopyHistory(app)
+  if (!history) return []
+  const stream = app.renderer.stream as { getSpans?: () => StreamSpan[] } | undefined
+  const spans = stream?.getSpans?.()
+  return history.listTargets(spans).map(
+    (entry): Message => ({
+      content: normalizeCopyText(entry.getText()),
+      role: entry.kind,
+    })
+  )
+}
 
 function recentConversation(messages: readonly Message[]): string {
   const sections: string[] = []

@@ -12,16 +12,13 @@ import { text } from "@zaly/tui/widgets/text"
 import { fileCall } from "./default.ts"
 import { toolImages } from "./images.ts"
 
-const PREVIEW_LINE_LIMIT = 5
+const PREVIEW_LINE_LIMIT = 10
 
 /** Show requested/resolved line ranges in the call preview and render
  *  text results as numbered, syntax-highlighted code blocks. */
 export const readRenderer: ToolRenderer<ReadTool> = {
   call(props) {
     const path = fileCall(props)
-    // Let flex shrink the path; toolPreview truncates it to the allocated width.
-    path.state.wrap = "char"
-
     const range = memo(() => {
       const result = props.result
       const meta = result?.meta
@@ -56,7 +53,6 @@ export const readRenderer: ToolRenderer<ReadTool> = {
     })
 
     const unchanged = memo(() => props.result?.meta?.unchanged === true)
-    const title = memo(() => (props.result?.isError === true ? `${path()}  (error)` : path()))
     const content = memo(() => (unchanged() ? "" : justText(props.result?.content ?? "")))
     const numberOffset = memo(() => props.result?.meta?.offset ?? props.params.offset)
 
@@ -79,7 +75,7 @@ export const readRenderer: ToolRenderer<ReadTool> = {
             numberOffset,
             numbered: true,
             path,
-            title,
+            title: "",
           }),
         when: content,
       },

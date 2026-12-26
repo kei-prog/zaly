@@ -1,5 +1,5 @@
 import type { Agent } from "@zaly/agent"
-import type { ConfigManager } from "@zaly/config"
+import type { ConfigManager, StreamMode, StreamView } from "@zaly/config"
 import type { AppStartup } from "@zaly/plugin"
 import type { ActionDef, Actions, Node, Renderer, SignalStore } from "@zaly/tui"
 import type { InputValue } from "@zaly/tui/widgets/input"
@@ -9,9 +9,11 @@ import type { Span } from "../core/timings.ts"
 import type { AppState as InternalAppState } from "../types.ts"
 import type { attachAcpCommands } from "./acp-commands.ts"
 import type { Composer } from "./composer.ts"
+import type { AppInput } from "./input.ts"
 import type { BlockedStatus, Osc7501BlockedKind } from "./program-status.ts"
 import type { attachStream } from "./stream.ts"
 
+import { defaultSettings, resolveStreamMode } from "@zaly/config"
 import { Spawn, TextStream } from "@zaly/shared/process"
 import { createRenderer, createStore, effect, memo, signal, toAccessor, untrack } from "@zaly/tui"
 import { Dialog } from "@zaly/tui/services/dialog"
@@ -22,7 +24,6 @@ import { shouldResumeLatest } from "../core/session.ts"
 import { CopyHistory } from "./copy-history.ts"
 import { attachLocalSessionTitle } from "./local-session-title.ts"
 import { attachProgramStatus } from "./program-status.ts"
-import { createReasoningVisibility } from "./widgets/reasoning.ts"
 import { appUi, autocompleteOverlay } from "./widgets/ui.ts"
 
 export type { AppState as InternalAppState } from "../types.ts"
@@ -52,6 +53,7 @@ export class App {
   #renderer!: Renderer
   #notifier!: Notifier
   #picker!: Picker
+  #inputs?: AppInput
   #composer!: Composer
   switching = false
   #loading = true
@@ -65,7 +67,6 @@ export class App {
   #blocked = signal<BlockedStatus | undefined>(undefined)
   #startupQueue: InputValue[] = []
   #startupQueueSignal = signal<readonly InputValue[]>([])
-  #reasoningVisibility: ReturnType<typeof createReasoningVisibility>
   #programStatus?: { dispose: () => void }
   #localSessionTitle?: { dispose: () => void }
   #acpCleanup?: () => void
@@ -85,15 +86,15 @@ export class App {
         cwd: ctx.config.paths.cwd,
         footer: structuredClone(ctx.config.$.ui.footer),
         header: structuredClone(ctx.config.$.ui.header),
-        mode: "preview",
         scroll: { below: 0, offset: 0, total: 0 },
         startup: { ready: {} },
         status: "loading",
+        view: ctx.$.ui.viewCycle[0],
+        views: structuredClone(ctx.$.ui.views),
         working: true,
       },
       { equals: { usage: false } }
     )
-    this.#reasoningVisibility = createReasoningVisibility(this.ctx.config)
   }
 
   notify: Notifier["notify"] = (msg, opts) => this.#notifier.notify(msg, opts)
@@ -131,6 +132,10 @@ export class App {
     return this.#state
   }
 
+  get vim() {
+    return this.#inputs?.vim
+  }
+
   get composer(): Composer {
     return this.#composer
   }
@@ -151,12 +156,12 @@ export class App {
     return this.#blocked.get()
   }
 
-  get showReasoning(): boolean {
-    return this.#reasoningVisibility.get()
-  }
-
-  setShowReasoning(visible: boolean): void {
-    this.#reasoningVisibility.set(visible)
+  getMode(type?: Exclude<keyof StreamView, "mode">, key = ""): StreamMode {
+    const view =
+      this.state.views[this.state.view] ??
+      this.state.views[this.$.ui.viewCycle[0]] ??
+      defaultSettings.ui.views.preview
+    return resolveStreamMode(view, type, key)
   }
 
   track(k: Partial<AppStartup> | keyof AppStartup["ready"]): void {
@@ -283,9 +288,11 @@ export class App {
 
   #mirror = Promise.resolve()
 
-  async yank(text: string, opts?: { label?: string; mirror?: boolean }) {
-    const { clipboard } = await import("@zaly/tui/clipboard")
-    const ok = await this.ctx.logger.try(() => clipboard.write(text))
+  async yank(text: string, opts?: { label?: string; mirror?: boolean; notify?: boolean }) {
+    const ok = await this.ctx.logger.try(async () => {
+      const { clipboard } = await import("@zaly/tui/clipboard")
+      return clipboard.write(text)
+    })
     if (ok) {
       const mirror = process.env.ZALY_COPY_MIRROR?.trim()
       if (opts?.mirror && mirror && process.platform === "darwin") {
@@ -311,24 +318,27 @@ export class App {
           })
         })
       }
-      const what = opts?.label
-        ? `${opts.label} (${text.length} ${text.length === 1 ? "char" : "chars"})`
-        : `${text.length} characters`
-      this.notify(`Copied ${what} to clipboard`, {
-        level: "info",
-        timeout: 2000,
-        title: "Clipboard",
-      })
+      if (opts?.notify !== false) {
+        const what = opts?.label
+          ? `${opts.label} (${text.length} ${text.length === 1 ? "char" : "chars"})`
+          : `${text.length} characters`
+        this.notify(`Copied ${what} to clipboard`, {
+          level: "info",
+          timeout: 2000,
+          title: "Clipboard",
+        })
+      }
     }
   }
 
   /** Phase A — synchronous UI. No agent, no session. */
   async #initRenderer(): Promise<void> {
-    const [{ box }, { createComposer }] = await Promise.all([
+    const [{ box }, { createComposer }, { createAppInput }] = await Promise.all([
       import("@zaly/tui/widgets/box"),
       import("./composer.ts"),
+      import("./input.ts"),
     ])
-    const mode = this.ctx.flags.mode ?? this.$.ui.mode
+    const mode = this.ctx.flags.renderer ?? this.$.ui.renderer
 
     const themes = await this.#ctx.themes()
 
@@ -360,7 +370,14 @@ export class App {
       if (themes.active.id === theme.id) themes.active = theme
     })
 
-    this.ctx.config.on("refresh", () => (this.#renderer.transparent = this.$.ui.transparent))
+    const refresh = () => {
+      const ui = this.$.ui
+      this.#renderer.transparent = ui.transparent
+      if (!ui.views[this.state.view]) this.state.view = ui.viewCycle[0]
+      this.#state.views = structuredClone(this.$.ui.views)
+    }
+    this.ctx.config.on("refresh", refresh)
+    this.ctx.config.on("update", refresh)
 
     this.#renderer.selection.on("selection", async ({ text }) => {
       if (!this.$.ui.copyOnSelect) return
@@ -380,7 +397,8 @@ export class App {
     if (this.isExiting()) return
     this.#ctx.notify = this.notify
 
-    this.#composer = createComposer(this)
+    this.#inputs = await createAppInput(this)
+    this.#composer = await createComposer(this)
     this.#renderer.ui.add(() =>
       appUi({ app: this, composer: this.#composer, widgets: this.#ctx.widgets })
     )
@@ -438,8 +456,9 @@ export class App {
 
     const keymap: Record<string, ActionDef> = {}
     for (const [id, pattern] of Object.entries(this.#ctx.config.$.keymap ?? {})) {
-      const keys = typeof pattern === "string" ? [pattern] : pattern
-      keymap[id] = { keys }
+      if (typeof pattern === "string") keymap[id] = { keys: [pattern] }
+      else if (Array.isArray(pattern)) keymap[id] = { keys: pattern }
+      else keymap[id] = pattern as Exclude<typeof pattern, string | readonly string[]>
     }
     this.#renderer.actions.register(keymap, { default: false })
   }
@@ -496,6 +515,15 @@ export class App {
     })
   }
 
+  loadPlugins(span?: Span): Promise<number> {
+    const plugins = this.ctx.plugins
+    return plugins.load({
+      span,
+      state: this.#state,
+      vim: () => this.vim,
+    })
+  }
+
   /** Phase B — load session first (cheap), paint replay, then build
    *  the agent (heavy). The user sees their conversation history
    *  before model resolution finishes. */
@@ -539,9 +567,7 @@ export class App {
 
       const session = run("session", () => this.ctx.session())
       const plugins = run("plugins", (tt) =>
-        this.ctx.plugins
-          .load({ span: tt, state: this.#state })
-          .then((count) => this.track({ plugins: { count, ms: tt.duration } }))
+        this.loadPlugins(tt).then((count) => this.track({ plugins: { count, ms: tt.duration } }))
       )
 
       // Let both startup tasks finish before propagating either failure.
@@ -940,7 +966,7 @@ export class App {
 
   async reload(): Promise<void> {
     await this.#ctx.config.refresh()
-    await this.#ctx.plugins.load({ state: this.#state })
+    await this.loadPlugins()
     await this.loadResources()
     this.notify("Plugins & resources **reloaded**.")
   }

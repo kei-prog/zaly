@@ -369,10 +369,11 @@ rl.on("line", (line) => {
       cwd: dir,
       footer: structuredClone(defaultSettings.ui.footer),
       header: structuredClone(defaultSettings.ui.header),
-      mode: "preview",
       scroll: { below: 0, offset: 0, total: 0 },
       startup: { ready: {} },
       status: "ready",
+      view: "preview",
+      views: structuredClone(defaultSettings.ui.views),
       working: false,
     },
     { equals: { usage: false } }
@@ -388,9 +389,10 @@ rl.on("line", (line) => {
   })
 
   const app = {
-    $: { ui: { collapsedTools: [], reasoning: true } },
+    $: { ui: { viewCycle: ["preview"], views: { preview: { mode: "preview" } } } },
     acp: backend,
     ctx: { widgets },
+    getMode: () => "preview" as const,
     renderer: {
       stream: {
         append: (create: () => Node) => {
@@ -403,7 +405,7 @@ rl.on("line", (line) => {
         },
       },
     },
-    state: { mode: "preview" },
+    state: { view: "preview", views: { preview: { mode: "preview" } } },
   } as unknown as App
 
   const stream = attachStream(app)
@@ -1056,10 +1058,11 @@ rl.on("line", (line) => {
       cwd: dir,
       footer: structuredClone(defaultSettings.ui.footer),
       header: structuredClone(defaultSettings.ui.header),
-      mode: "preview",
       scroll: { below: 0, offset: 0, total: 0 },
       startup: { ready: {} },
       status: "ready",
+      view: "preview",
+      views: structuredClone(defaultSettings.ui.views),
       working: false,
     },
     { equals: { usage: false } }
@@ -1193,9 +1196,10 @@ rl.on("line", (line) => {
   const nodes: Node[] = []
   const widgets = new WidgetCollection()
   const app = {
-    $: { ui: { collapsedTools: [], reasoning: true } },
+    $: { ui: { viewCycle: ["preview"], views: { preview: { mode: "preview" } } } },
     acp: backend,
     ctx: { widgets },
+    getMode: () => "preview" as const,
     renderer: {
       stream: {
         append: (create: () => Node) => {
@@ -1208,7 +1212,7 @@ rl.on("line", (line) => {
         },
       },
     },
-    state: { mode: "preview" },
+    state: { view: "preview", views: { preview: { mode: "preview" } } },
   } as unknown as App
 
   const stream = attachStream(app)
@@ -1305,9 +1309,10 @@ rl.on("line", (line) => {
   const nodes: Node[] = []
   const widgets = new WidgetCollection()
   const app = {
-    $: { ui: { collapsedTools: [], reasoning: true } },
+    $: { ui: { viewCycle: ["preview"], views: { preview: { mode: "preview" } } } },
     acp: backend,
     ctx: { widgets },
+    getMode: () => "preview" as const,
     renderer: {
       stream: {
         append: (create: () => Node) => {
@@ -1320,7 +1325,7 @@ rl.on("line", (line) => {
         },
       },
     },
-    state: { mode: "preview" },
+    state: { view: "preview", views: { preview: { mode: "preview" } } },
   } as unknown as App
 
   const stream = attachStream(app)
@@ -1454,9 +1459,10 @@ rl.on("line", (line) => {
   })
   const widgets = new WidgetCollection()
   const app = {
-    $: { ui: { collapsedTools: [], reasoning: true } },
+    $: { ui: { viewCycle: ["preview"], views: { preview: { mode: "preview" } } } },
     acp: resumed,
     ctx: { widgets },
+    getMode: () => "preview" as const,
     renderer: {
       stream: {
         append: (create: () => Node) => {
@@ -1469,7 +1475,7 @@ rl.on("line", (line) => {
         },
       },
     },
-    state: { mode: "preview" },
+    state: { view: "preview", views: { preview: { mode: "preview" } } },
   } as unknown as App
   const stream = attachStream(app)
   cleanups.push(() => stream.reset())

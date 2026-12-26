@@ -444,16 +444,11 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
       },
     }),
     option({
-      desc: "Fullscreen mode enables mouse support and a fixed footer, but looses native scrollback and search. (requires restart)",
-      name: "Terminal mode",
-      notify: () => "Restart `zaly` for the new terminal mode to take effect.",
+      desc: "The fullscreen renderer enables mouse support and a fixed footer, but looses native scrollback and search. (requires restart)",
+      name: "Terminal Renderer",
+      notify: () => "Restart `zaly` for the new terminal renderer to take effect.",
       options: ["scrollback", "fullscreen"],
-      prop: ["ui", "mode"],
-    }),
-    toggle({
-      desc: "Show agent reasoning traces in the UI",
-      name: "Show Reasoning",
-      prop: ["ui", "reasoning"],
+      prop: ["ui", "renderer"],
     }),
     option({
       desc: "Visible sections in the session tree",
@@ -503,10 +498,26 @@ export async function editConfig(app: App, opts: { scope?: "user" | "project" } 
       options: [10, 20, 30, 40],
       prop: ["ui", "treeHeight"],
     }),
+    toggle({
+      desc: "Vim mode",
+      name: "Vim Mode",
+      prop: ["vim", "enabled"],
+    }),
+    toggle({
+      desc: "Vim mode: optional QOL mappings",
+      name: "Vim Extras",
+      prop: ["vim", "extras"],
+    }),
+    option({
+      desc: "Vim mode: default register policy",
+      name: "Vim Clipboard",
+      options: ["", "unnamedplus"],
+      prop: ["vim", "opt", "clipboard"],
+    }),
     option({
       desc: "Permissions preset to use",
       name: "Permissions Preset",
-      options: ["strict", "readonly", "permissive", "yolo"],
+      options: ["readonly", "permissive", "yolo"],
       prop: ["permissions", "preset"],
     }),
     toggle({

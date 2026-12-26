@@ -15,6 +15,9 @@ export class Cli {
   #ctx?: CliContext
   #errors = new Set<unknown>()
   #removeHandlers?: () => void
+  readonly #onError = (error: unknown): void => {
+    this.ctx.logger.error(error)
+  }
 
   async setup(args: CliArgsRaw) {
     if (this.#ctx) throw new Error("Cli.setup() called more than once")
@@ -30,6 +33,8 @@ export class Cli {
     this.#ctx = new CliContext(flags, createTimings({ parallel: flags.debug !== true }))
     const onWarning = (warning: Error) => this.ctx.warn(warning)
     process.on("warning", onWarning)
+    process.on("uncaughtException", this.#onError)
+    process.on("unhandledRejection", this.#onError)
     // Cover both TUI startup still unwinding and awaited resource cleanup.
     let deadline: ReturnType<typeof setTimeout> | undefined
     this.ctx.events.once("exit", ({ code }) => {
@@ -38,6 +43,8 @@ export class Cli {
     this.#removeHandlers = () => {
       clearTimeout(deadline)
       process.off("warning", onWarning)
+      process.off("uncaughtException", this.#onError)
+      process.off("unhandledRejection", this.#onError)
     }
     await this.run(() => this.ctx.loadConfig())
   }
@@ -53,7 +60,7 @@ export class Cli {
     } catch (error) {
       try {
         this.ctx.logger.detach("tui")
-        this.ctx.logger.error("Error:", error)
+        this.ctx.logger.error(error)
         this.#errors.add(error) // track errors that have been logged
       } catch {}
       throw error
@@ -205,13 +212,13 @@ export function mainCommand(cli = new Cli()) {
         type: "enum",
         options: [...PERMISSION_PRESETS],
         description:
-          "Permission preset (strict=ask for file access, readonly=allow reads anywhere, permissive=allow reads anywhere and workspace writes, yolo=allow all file access). Overrides `yolo` if both are present.",
+          "Permission preset (readonly=allow reads except protected credentials, permissive=also allow workspace/temp/cache writes, yolo=allow all file access). Overrides `yolo` if both are present.",
       },
       "print-config": {
         type: "boolean",
         description: "Print the resolved config and exit",
       },
-      mode: {
+      renderer: {
         type: "enum",
         options: ["scrollback", "fullscreen"],
         description: "Terminal mode",

@@ -9,7 +9,7 @@ import { MaybePromise } from '@zaly/shared';
 
 // @public
 export class Input extends Node<InputState, InputEvents> {
-    constructor(initial?: InputState);
+    constructor(initial?: InputInitial);
     actions: {
         "input.cursorDown": () => void;
         "input.cursorLeft": () => void;
@@ -28,8 +28,15 @@ export class Input extends Node<InputState, InputEvents> {
         "input.undo": () => void;
     };
     // (undocumented)
-    attach(att: InputAttachment | Paste): void;
+    attach(att: InputAttachment | EditingPaste): void;
+    // (undocumented)
+    readonly buffer: TextBuffer<InputObject>;
     consume(): InputValue;
+    // (undocumented)
+    get controller(): InputController;
+    set controller(controller: InputController | undefined);
+    // (undocumented)
+    get cursorStyle(): CursorStyle;
     edit(editor: (draft: string) => MaybePromise<string | undefined>): Promise<void>;
     // (undocumented)
     get history(): readonly string[];
@@ -39,21 +46,30 @@ export class Input extends Node<InputState, InputEvents> {
     // (undocumented)
     insert(text: string): void;
     // (undocumented)
+    get mode(): VimMode | undefined;
+    // (undocumented)
     paste(text: string): void;
+    readClipboard(opts?: {
+        collapseText?: boolean;
+    }): Promise<string | BufferFragment<InputObject> | undefined>;
     redo(): void;
     // (undocumented)
     protected _render(ctx: RenderCtx): Promise<string[]>;
     replace(text: string, cursor?: number): void;
+    // (undocumented)
+    get text(): string;
     static readonly type = "input";
     // (undocumented)
     readonly type = "input";
     undo(): void;
+    // (undocumented)
+    readonly view: BufferView<InputObject>;
 }
 
 // @public
-export function input(state?: InputState): Input;
+export function input(state?: InputInitial): Input;
 
-// @public
+// @public (undocumented)
 export type InputAttachment = DetectedFile & {
     path: string;
 };
@@ -69,15 +85,27 @@ export type InputEvents = BaseEvents & {
         attachments: InputAttachment[];
     };
     attach: {
-        attachment: InputAttachment | Paste;
+        attachment: InputAttachment | EditingPaste;
     };
 };
 
 // @public (undocumented)
+export type InputInitial = InputState & {
+    value?: string;
+    cursor?: number;
+    lines?: readonly BufferLine<InputObject>[];
+};
+
+// @public (undocumented)
+export type InputObject = InputAttachment | EditingPaste;
+
+// @public (undocumented)
 export interface InputState extends StyleState {
+    autoIndent?: boolean;
     // (undocumented)
     canAttach?: (file: InputAttachment) => boolean;
-    cursor?: number;
+    controller?: InputController;
+    expandTab?: boolean;
     // (undocumented)
     format?: (value: string, ctx: {
         style: StyleBuilder;
@@ -88,10 +116,13 @@ export interface InputState extends StyleState {
     pasteMaxChars?: number;
     pasteMaxLines?: number;
     placeholder?: Reactive<string | undefined>;
+    shiftRound?: boolean;
+    shiftWidth?: number;
+    tabWidth?: number;
     // (undocumented)
     validate?: (value: string) => boolean;
-    value?: string;
     width?: Size;
+    wrap?: WrapMode;
 }
 
 // @public (undocumented)

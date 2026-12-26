@@ -1,15 +1,28 @@
-import type { KeyPatterns } from "@zaly/tui"
-import type { Config, ConfigInput } from "../types.ts"
+// oxlint-disable no-console
+import type { ActionKeySpec, KeyPatterns } from "@zaly/tui"
+import type { Config } from "../types.ts"
 
 import { canonical } from "@zaly/tui/keys"
-import { validate } from "./gen/config.ts"
+import { validateVimOpt } from "@zaly/tui/vim/opt"
+import { validateViewCycle } from "../views.ts"
+import validator from "./gen/config.ts"
 
 export function validateConfig(input: unknown): Config {
   migrateConfig(input)
-  const ret = validate(input) as ConfigInput
-  const keymap: Record<string, KeyPatterns> = {}
+  const { result: ret, error } = validator.validate(input)
+  if (!ret) throw error
+  else if (error) console.warn(error)
+  validateViewCycle(ret.ui?.viewCycle)
+  if (ret.vim?.opt) validateVimOpt(ret.vim.opt)
+  const keymap: Record<string, KeyPatterns | ActionKeySpec> = {}
   for (const [action, pattern] of Object.entries(ret.keymap ?? {})) {
-    keymap[action] = typeof pattern === "string" ? canonical(pattern) : pattern.map(canonical)
+    if (typeof pattern === "string") keymap[action] = canonical(pattern)
+    else if (Array.isArray(pattern)) keymap[action] = pattern.map(canonical)
+    else {
+      const bindings = pattern as ActionKeySpec
+      const keys = bindings.keys
+      keymap[action] = { ...bindings, ...(keys === undefined ? {} : { keys: keys.map(canonical) }) }
+    }
   }
   return { ...ret, keymap }
 }
@@ -26,10 +39,43 @@ function validRules(value: unknown): value is string[] | undefined {
 
 export function migrateConfig(input: unknown): void {
   if (!isObj(input)) return
+
+  if (isObj(input.permissions) && input.permissions.preset === "strict") {
+    input.permissions.preset = "readonly"
+    console.warn(
+      'The "strict" permissions preset has been removed and migrated to "readonly". Reads are now allowed except for protected credentials and explicit read denies; writes still require approval.'
+    )
+  }
+
+  // Migrate `mode` to `renderer`
+  const ui = input.ui
+  if (isObj(ui)) {
+    const m = ui.mode
+    if (typeof m === "string" && ["fullscreen", "scrollback"].includes(m)) {
+      ui.renderer ??= m
+      delete ui.mode
+    }
+
+    if (typeof ui.reasoning === "boolean") {
+      delete ui.reasoning
+      console.warn(
+        "`config.ui.reasoning` is deprecated. Use `config.ui.views.*.reasoning` instead."
+      )
+    }
+
+    if (Array.isArray(ui.collapsedTools)) {
+      delete ui.collapsedTools
+      console.warn(
+        "`config.ui.collapsedTools` is deprecated. Use `config.ui.views.*.tool.*` instead."
+      )
+    }
+  }
+
   if (Object.hasOwn(input, "plugins")) {
     if (!Object.hasOwn(input, "packs")) input.packs = input.plugins
     delete input.plugins
   }
+
   if (isObj(input.resources)) {
     for (const [id, res] of Object.entries(input.resources)) {
       if (!isObj(res)) continue

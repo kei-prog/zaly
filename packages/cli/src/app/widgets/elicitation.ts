@@ -209,14 +209,14 @@ export function elicitationOverlay(
     const idx = step.get()
     if (!q || (q.kind !== "text" && q.kind !== "number")) return
     if (!activeDirectInput) return
-    const value = activeDirectInput.state.value ?? ""
+    const value = activeDirectInput.text
     updateDraft(idx, (d) => ({ ...d, textValue: value }))
   }
 
   const syncOtherInputDraft = (): void => {
     const idx = step.get()
     if (!activeOtherInput) return
-    const value = activeOtherInput.state.value ?? ""
+    const value = activeOtherInput.text
     updateDraft(idx, (d) => ({ ...d, otherText: value }))
   }
 
@@ -249,7 +249,7 @@ export function elicitationOverlay(
     const nextQ = clamped < questions.length ? questions[clamped] : undefined
     if (nextQ && (nextQ.kind === "text" || nextQ.kind === "number") && activeDirectInput) {
       const val = drafts.get()[clamped]?.textValue ?? ""
-      activeDirectInput.state.set({ cursor: val.length, value: val })
+      activeDirectInput.replace(val)
     }
     focusAppropriateControl()
   }
@@ -275,7 +275,7 @@ export function elicitationOverlay(
         const q = questions[i]
         if ((q.kind === "text" || q.kind === "number") && activeDirectInput) {
           const val = allDrafts[i]?.textValue ?? ""
-          activeDirectInput.state.set({ cursor: val.length, value: val })
+          activeDirectInput.replace(val)
         }
         focusAppropriateControl()
         return
@@ -319,7 +319,7 @@ export function elicitationOverlay(
   const commitOtherEditor = (): void => {
     const idx = step.get()
     const q = currentQuestion()
-    const value = (activeOtherInput?.state.value ?? "").trim()
+    const value = (activeOtherInput?.text ?? "").trim()
     editingOther.set(false)
     if (!q) {
       focusAppropriateControl()

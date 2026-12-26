@@ -12,8 +12,10 @@ Defaults for `system.npm` depend on the runtime: Bun under Bun, npm under Node. 
 ## `keymap`
 
 ```ts
-keymap?: Record<string, string | Array<string>>;
+keymap?: Record<string, string | Array<string> | ActionKeySpec>;
 ```
+
+Types: [`ActionKeySpec`](#type-actionkeyspec)
 
 ## `trust`
 
@@ -91,12 +93,12 @@ apiKey?: string | Record<string, string>;
 
 ```ts
 ui?: {
-  mode?: "scrollback" | "fullscreen";
+  renderer?: "scrollback" | "fullscreen";
+  views?: object;
+  viewCycle?: Array<string>;
   copyOnSelect?: boolean;
-  collapsedTools?: Array<string>;
   images?: boolean;
   listHeight?: number;
-  reasoning?: boolean;
   theme?: string;
   shiki?: ShikiSelection;
   sessionTree?: Array<"assistant" | "reasoning" | "tools" | "system">;
@@ -107,17 +109,35 @@ ui?: {
 };
 ```
 
-Types: [`ShikiSelection`](#type-shikiselection)
+Types: [`Simplify<DeepPartial<StreamView>>`](#type-simplify-deeppartial-streamview--), [`ShikiSelection`](#type-shikiselection)
 
-### `ui.mode`
+### `ui.renderer`
 
 ```ts
-mode?: "scrollback" | "fullscreen";
+renderer?: "scrollback" | "fullscreen";
 ```
 
 Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer.
 
 **Default:** `"fullscreen"`
+
+### `ui.views`
+
+```ts
+views?: Record<string, never>;
+```
+
+Types: [`Simplify<DeepPartial<StreamView>>`](#type-simplify-deeppartial-streamview--)
+
+### `ui.viewCycle`
+
+```ts
+viewCycle?: Array<string>;
+```
+
+Order of views cycled with Ctrl+o. The first view is the default
+
+**Default:** `["preview","full","compact"]`
 
 ### `ui.copyOnSelect`
 
@@ -126,16 +146,6 @@ copyOnSelect?: boolean;
 ```
 
 **Default:** `true`
-
-### `ui.collapsedTools`
-
-```ts
-collapsedTools?: Array<string>;
-```
-
-Tools whose result body should be hidden in the UI.
-
-**Default:** `["read"]`
 
 ### `ui.images`
 
@@ -156,16 +166,6 @@ listHeight?: number;
 Maximum number of visible rows in selection lists, like pickers and autocomplete.
 
 **Default:** `10`
-
-### `ui.reasoning`
-
-```ts
-reasoning?: boolean;
-```
-
-Whether to show the reasoning trace in the UI.
-
-**Default:** `true`
 
 ### `ui.theme`
 
@@ -230,7 +230,7 @@ footer?: {
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `ui.footer.left` | `Array<string>` | `["spinner zaly","status","scroll","tasks","cwd branch","context","usage","*"]` |  |
+| `ui.footer.left` | `Array<string>` | `["spinner vim zaly","status","scroll","tasks","cwd branch","context","usage","*"]` |  |
 | `ui.footer.right` | `Array<string>` | `["model reasoning"]` |  |
 
 ### `ui.header`
@@ -614,6 +614,70 @@ Package manager command used for npm packs.
 
 **Default:** runtime-dependent
 
+## `vim`
+
+```ts
+vim?: {
+  enabled?: boolean;
+  extras?: boolean;
+  opt?: object;
+};
+```
+
+### `vim.enabled`
+
+```ts
+enabled?: boolean;
+```
+
+Whether to enable Vim keybindings across inputs. Defaults to false.
+
+**Default:** `false`
+
+### `vim.extras`
+
+```ts
+extras?: boolean;
+```
+
+Enable optional QOL mappings. Defaults to true.
+
+**Default:** `true`
+
+### `vim.opt`
+
+```ts
+opt?: {
+  autoindent?: boolean;
+  leader?: string;
+  clipboard?: "" | "unnamedplus";
+  initialmode?: "normal" | "insert";
+  wrap?: boolean;
+  linebreak?: boolean;
+  tabwidth?: number;
+  shiftwidth?: number;
+  expandtab?: boolean;
+  shiftround?: boolean;
+  joinspaces?: boolean;
+  timeoutlen?: number;
+};
+```
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `vim.opt.autoindent` | `boolean` | `true` | Copy leading indentation for newlines and opened lines. |
+| `vim.opt.leader` | `string` | `" "` |  |
+| `vim.opt.clipboard` | `"" \| "unnamedplus"` | `"unnamedplus"` | Route unqualified register operations to the internal unnamed register or +. |
+| `vim.opt.initialmode` | `"normal" \| "insert"` | `"insert"` | Initial mode for newly attached views; changing this does not change existing modes. |
+| `vim.opt.wrap` | `boolean` | `true` |  |
+| `vim.opt.linebreak` | `boolean` | `true` | Prefer word boundaries when wrapping is enabled. |
+| `vim.opt.tabwidth` | `number` | `2` |  |
+| `vim.opt.shiftwidth` | `number` | `2` | Indentation columns; zero uses the target view's tab width. |
+| `vim.opt.expandtab` | `boolean` | `false` |  |
+| `vim.opt.shiftround` | `boolean` | `true` |  |
+| `vim.opt.joinspaces` | `boolean` | `false` |  |
+| `vim.opt.timeoutlen` | `number` | `300` |  |
+
 ## `mcp`
 
 ```ts
@@ -625,6 +689,26 @@ Types: [`McpServerConfig`](#type-mcpserverconfig)
 MCP server definitions. A higher-priority config replaces the entire definition of a server with the same name.
 
 ## Shared types
+
+### `ActionKeySpec` {#type-actionkeyspec}
+
+```ts
+type ActionKeySpec = {
+  normal?: Array<string>;
+  insert?: Array<string>;
+  visual?: Array<string>;
+  operator?: Array<string>;
+  keys?: Array<string>;
+};
+```
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `normal` | `Array<string>` | — |  |
+| `insert` | `Array<string>` | — |  |
+| `visual` | `Array<string>` | — |  |
+| `operator` | `Array<string>` | — |  |
+| `keys` | `Array<string>` | — |  |
 
 ### `ReasoningEffort` {#type-reasoningeffort}
 
@@ -646,6 +730,46 @@ type SearchOptions = {
 | `provider` | `string` | — | Name of a registered search provider. |
 | `apiKey` | `string \| Record<string, string>` | — |  |
 
+### `Simplify<DeepPartial<StreamView>>` {#type-simplify-deeppartial-streamview--}
+
+Simplify a type by flattening its properties.
+
+```ts
+type Simplify<DeepPartial<StreamView>> = {
+  mode?: WidgetMode;
+  reasoning?: StreamMode;
+  tool?: Record<string, StreamMode>;
+  message?: Record<string, StreamMode>;
+  "session:custom"?: Record<string, StreamMode>;
+  "session:state"?: Record<string, StreamMode>;
+};
+```
+
+Types: [`WidgetMode`](#type-widgetmode), [`StreamMode`](#type-streammode)
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mode` | [`WidgetMode`](#type-widgetmode) | — |  |
+| `reasoning` | [`StreamMode`](#type-streammode) | — |  |
+| `tool` | `Record<string, StreamMode>` | — |  |
+| `message` | `Record<string, StreamMode>` | — |  |
+| `session:custom` | `Record<string, StreamMode>` | — |  |
+| `session:state` | `Record<string, StreamMode>` | — |  |
+
+### `WidgetMode` {#type-widgetmode}
+
+```ts
+type WidgetMode = "compact" | "preview" | "full";
+```
+
+### `StreamMode` {#type-streammode}
+
+```ts
+type StreamMode = WidgetMode | "hidden";
+```
+
+Types: [`WidgetMode`](#type-widgetmode)
+
 ### `ShikiSelection` {#type-shikiselection}
 
 ```ts
@@ -663,7 +787,7 @@ type ShikiTheme = "andromeeda" | "aurora-x" | "ayu-dark" | "ayu-light" | "ayu-mi
 ### `PermissionPresetName` {#type-permissionpresetname}
 
 ```ts
-type PermissionPresetName = "strict" | "readonly" | "permissive" | "yolo";
+type PermissionPresetName = "readonly" | "permissive" | "yolo";
 ```
 
 ### `PathRules` {#type-pathrules}
@@ -745,42 +869,40 @@ type McpServerConfig = {
 
 ## Permission presets
 
-### strict
-
-Ask before reading or writing files.
-
-```json
-{}
-```
-
 ### readonly
 
 Allow reads except protected credentials. Ask before writes and unapproved network access.
 
 ```json
-{
-  "read": {
-    "allow": [
-      "*"
-    ]
-  }
-}
+{}
 ```
 
 ### permissive
 
-Allow reads except protected credentials and allow workspace writes. Ask before other writes and unapproved network access.
+Allow reads except protected credentials and allow writes to the workspace, temporary directories, and common cache/state directories. Ask before other writes and unapproved network access.
 
 ```json
 {
-  "read": {
-    "allow": [
-      "*"
-    ]
-  },
   "write": {
     "allow": [
-      "."
+      ".",
+      "~/.bun/install/cache",
+      "~/.cache",
+      "~/.cargo/registry",
+      "~/.cargo/git",
+      "~/go/pkg/mod",
+      "~/.gradle/caches",
+      "~/.gradle/wrapper/dists",
+      "~/.ivy2/cache",
+      "~/.m2/repository",
+      "~/.npm",
+      "~/.nuget/packages",
+      "~/.local/share/pnpm/store",
+      "~/.bundle/cache",
+      "~/.gem/specs",
+      "~/.local/state",
+      "/tmp",
+      "~/.yarn/berry/cache"
     ]
   }
 }
@@ -800,11 +922,6 @@ Allow any file access unless overridden by an explicit rule.
     }
   },
   "network": {
-    "allow": [
-      "*"
-    ]
-  },
-  "read": {
     "allow": [
       "*"
     ]

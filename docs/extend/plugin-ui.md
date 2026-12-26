@@ -1,5 +1,37 @@
 # Building terminal UI
 
+## Mode-aware shortcuts
+
+Actions declare ordinary shortcuts in `keys` and Vim mappings in mode fields:
+
+```ts
+api.ui.registerAction({
+  id: "example.next",
+  keys: ["down"],
+  normal: ["j", "<Down>"],
+  insert: ["<Down>"],
+  fn: () => {
+    /* ... */
+  },
+})
+```
+
+Mode fields are `normal`, `insert`, `visual`, and `operator`; their strings use
+Vim notation, including sequences and `<leader>`. Supplying any mode field fully
+defines the action's Vim bindings: omitted modes have no binding. Without mode
+fields, `keys` also supplies single-key mappings in every Vim mode. Empty arrays
+explicitly disable bindings.
+
+Vim resolves action mappings together with its other mappings. Node actions
+(bound widgets, then the focus chain) precede ordinary user/plugin Vim mappings,
+which precede non-node actions, fallback mappings such as extras, and built-ins. Literal input such as the
+character after `f` bypasses mappings. Handlers receive Vim's `ctx.count` and
+`ctx.explicitCount` when invoked through a Vim mapping.
+
+`api.ui.execAction()` remains available in every mode. `/help` shows Vim mappings
+and a mode column with Vim enabled; without Vim it shows ordinary `keys` and no
+mode column. Commands remain listed even without an applicable shortcut.
+
 ## Transcript widgets
 
 Register a renderer with `api.ui.registerWidget()`. Message renderers match
@@ -48,6 +80,13 @@ api.ui.registerWidget({
 
 When registering your own tool, you can pass `{ call, result }` as the second
 argument to `api.tools.register()` to infer renderer props from the tool definition.
+
+Stream widgets receive the resolved view mode in `props.mode`: `compact`,
+`preview`, `full`, or `hidden`. The host hides stream blocks configured as
+`hidden`; widget renderers do not need to implement hiding. Layout widgets
+receive the active view name through `props.view`, also available as
+`api.ui.state.view`. View rules match registered message kinds, not ordinary
+user messages or assistant replies.
 
 Live records and session replay use the same renderers. Replay currently uses
 renderers already registered when it starts; late plugin registration does not
@@ -102,6 +141,31 @@ should survive replay, write a custom session record and register its renderer.
 ```ts
 await api.ui.append({ render: () => "Build complete.", bubble: "success" })
 ```
+
+## In-app notifications
+
+`api.ui.notify()` accepts text or reactive text and returns a handle with
+`close()` when a terminal UI is available. Notifications are ordered by severity,
+highest first, then by append order within the same severity. Notifications that
+do not fit wait until space is available, and their timeout counts only while
+visible. A single oversized notification is clipped to the available height.
+
+Use an `id` to replace an existing notification, including a queued or closing
+one. Replacement preserves its handle and append order, applies the new options,
+and restarts its timeout. Changing its level updates its severity position.
+
+```ts
+const notice = api.ui.notify("Building…", { id: "build", timeout: 10_000 })
+api.ui.notify("Build complete", { id: "build", level: "success" })
+notice?.close()
+```
+
+Closing a notification removes its content immediately. If notifications below it
+need to move, its reserved space collapses briefly before `onClose` runs. Closing
+is idempotent. `keep` can defer expiry; reactive predicates are observed directly,
+and other predicates are checked periodically after the timeout expires.
+
+## Terminal notifications
 
 Use `api.ui.terminal` to set the terminal's window or tab title or request a
 notification from the terminal emulator. Both methods are no-ops in headless

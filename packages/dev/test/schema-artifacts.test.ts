@@ -51,7 +51,16 @@ test("published config and models schemas describe objects rather than tuples", 
   const config = readSchema("config", "config")
   const models = readSchema("config", "models")
   expect(config.type).toBe("object")
-  expect(config.properties.ui.properties.mode.enum.toSorted()).toEqual(["fullscreen", "scrollback"])
+  expect(config.properties.ui.properties.renderer.enum.toSorted()).toEqual([
+    "fullscreen",
+    "scrollback",
+  ])
+  const ref = config.properties.ui.properties.views.additionalProperties.$ref as string
+  const view = config.definitions[decodeURIComponent(ref.split("/").at(-1)!)]
+  const modeRef = view.properties.mode.$ref as string
+  expect(
+    config.definitions[decodeURIComponent(modeRef.split("/").at(-1)!)].enum.toSorted()
+  ).toEqual(["compact", "full", "preview"])
   expect(config.items).toBeUndefined()
   expect(models.type).toBe("object")
   expect(models.additionalProperties.type).toBe("object")

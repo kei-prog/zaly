@@ -56,7 +56,6 @@ project lets its configuration apply; it does not automatically approve tool cal
   "permissions": { "preset": "readonly" },
   "ui": {
     "theme": "tokyonight-moon",
-    "collapsedTools": ["read"],
     "images": true
   }
 }
@@ -75,6 +74,16 @@ default. Otherwise startup can reuse the resumed session's model or saved select
   regardless of the UI theme.
 
 Generated highlighting preserves terminal ANSI colors when RGB palette detection is unavailable.
+
+## Vim mode
+
+Enable modal editing across the composer, dialogs, and pickers through **Vim
+Mode** in `/config`, or set `"vim": { "enabled": true }`. Inputs start in Insert
+mode; press `Esc` for Normal mode and `i` to resume typing.
+
+See [Vim Mode](./vim.md) for motions, operators, registers and clipboard behavior,
+optional extras, mode-specific action bindings, all editor options, and a
+`~/.config/zaly/plugins/vim.ts` example.
 
 ## Verify the result
 

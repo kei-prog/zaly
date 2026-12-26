@@ -1,11 +1,13 @@
 import type { MaybePromise } from "@zaly/shared"
 import type { ArgsOpts, ArgsResult } from "@zaly/shared/args"
 import type { Node } from "../core/node.ts"
+import type { VimMode } from "../vim/types.ts"
 import type { KeyPattern } from "./keys.ts"
 import type { RoutedKey } from "./router.ts"
 
 import { Emitter } from "@zaly/shared"
 import { Logger } from "@zaly/shared/logger"
+import { vimKeys } from "../vim/core/keys.ts"
 import { canonical } from "./keys.ts"
 
 /**
@@ -27,6 +29,9 @@ export type ActionCtx<T extends ArgsOpts = ArgsOpts, N = void> = {
   readonly key?: RoutedKey
   /** Raw unparsed argument text after `/cmd ` when dispatched from the slash composer. */
   rawArgs?: string
+  /** Vim count; omitted for ordinary dispatch. */
+  readonly count?: number
+  readonly explicitCount?: boolean
   args?: ArgsResult<T>
 } & (N extends Node
   ? {
@@ -44,8 +49,19 @@ export type ActionFn<T extends ArgsOpts = ArgsOpts, N = void> = (
 export type KeyBinding = Omit<ActionDef, "fn" | "keys"> & {
   id: string
   fn: ActionFn
-  keys: string | readonly string[]
+  keys?: string | NonNullable<ActionDef["keys"]>
 }
+
+export type ActionKeySpec = {
+  keys?: readonly string[]
+} & Partial<Record<VimMode, readonly string[]>>
+
+export type ActionKey = {
+  keys?: readonly KeyPattern[]
+  vim?: Partial<Record<VimMode, readonly string[]>>
+}
+
+const vimModes: readonly VimMode[] = ["normal", "insert", "visual", "operator"]
 
 /**
  * Metadata + default bindings for a single action. Used as catalog
@@ -60,10 +76,9 @@ export type KeyBinding = Omit<ActionDef, "fn" | "keys"> & {
  *   widget instance). When absent, dispatch walks the focus chain
  *   looking for a node with `actions[id]`.
  */
-export interface ActionDef<T extends ArgsOpts = ArgsOpts, N = void> {
+export interface ActionDef<T extends ArgsOpts = ArgsOpts, N = void> extends ActionKeySpec {
   cmd?: string
   desc?: string
-  keys?: readonly string[]
   hidden?: boolean
   args?: T
   source?: string
@@ -73,9 +88,21 @@ export interface ActionDef<T extends ArgsOpts = ArgsOpts, N = void> {
   priority?: number
 }
 
-export type Action<T extends ArgsOpts = ArgsOpts, N = void> = ActionDef<T, N> & { id: string }
+/** Authored action definition including its registration id. */
+export type ActionSpec<T extends ArgsOpts = ArgsOpts, N = void> = ActionDef<T, N> & { id: string }
+
+export type Action<T extends ArgsOpts = ArgsOpts, N = void> = Omit<
+  ActionDef<T, N>,
+  keyof ActionKeySpec
+> &
+  ActionKey & {
+    id: string
+  }
 
 export type ActionMap = Record<string, ActionDef>
+
+/** Active ordinary or Vim bindings presented by which-key. */
+export type ActionHint = Omit<Action, "keys"> & { keys: readonly string[] }
 
 export type ActionFilter =
   | {
@@ -86,6 +113,32 @@ export type ActionFilter =
       filter?: (info: Action) => boolean
     }
   | ((info: Action) => boolean)
+
+function resolveKeys(action: ActionKeySpec): ActionKey {
+  const keys = action.keys?.map(canonical)
+  const explicit = vimModes.some((mode) => action[mode] !== undefined)
+  const resolved: ActionKey = {}
+  if (keys !== undefined) resolved.keys = keys
+  if (explicit) {
+    resolved.vim = {}
+    for (const mode of vimModes)
+      if (action[mode] !== undefined)
+        resolved.vim[mode] = action[mode].map((sequence) => {
+          vimKeys(sequence)
+          return sequence
+        })
+  } else if (keys !== undefined) {
+    const fallback = keys.map((key) => {
+      if (key.length === 1 && key !== "<") return key
+      let notation: string = key
+      if (key.endsWith("<")) notation = `${key.slice(0, -1)}lt`
+      else if (key.endsWith(">")) notation = `${key.slice(0, -1)}gt`
+      return `<${notation}>`
+    })
+    resolved.vim = Object.fromEntries(vimModes.map((mode) => [mode, [...fallback]]))
+  }
+  return resolved
+}
 
 function filterAction(action?: Action, filter?: ActionFilter): action is Action {
   if (!action) return false
@@ -168,7 +221,7 @@ export class Actions extends Emitter<ActionEvents> {
     return this.register({
       [id]: {
         ...info,
-        keys: (Array.isArray(keys) ? keys : [keys]).map((k) => canonical(k)),
+        ...(keys === undefined ? {} : { keys: typeof keys === "string" ? [keys] : keys }),
       },
     })
   }
@@ -185,21 +238,28 @@ export class Actions extends Emitter<ActionEvents> {
    *
    * Returns an unregister function that rolls this call back.
    */
-  register(actions: ActionMap | Action[], opts: { default?: boolean } = {}): () => void {
+  register(actions: ActionMap | ActionSpec[], opts: { default?: boolean } = {}): () => void {
     const entries = Array.isArray(actions)
       ? Object.fromEntries(actions.map((a) => [a.id, a]))
       : actions
     const isDefault = opts.default ?? false
-    const registered: { id: string; entry: ActionRegistration }[] = []
-    for (const [id, info] of Object.entries(entries)) {
-      const entry = {
-        action: { ...info, ...(info.keys ? { keys: info.keys.map((k) => canonical(k)) } : {}), id },
-        default: isDefault,
-      }
+    const registered = Object.entries(entries).map(([id, info]) => {
+      const {
+        keys: _keys,
+        normal: _normal,
+        insert: _insert,
+        visual: _visual,
+        operator: _operator,
+        ...metadata
+      } = info
+      const action: Action = { ...metadata, id, ...resolveKeys(info) }
+      const entry: ActionRegistration = { action, default: isDefault }
+      return { entry, id }
+    })
+    for (const { id, entry } of registered) {
       const layers = this.#registrations.get(id) ?? []
       layers.push(entry)
       this.#registrations.set(id, layers)
-      registered.push({ entry, id })
       this.#refresh(id)
     }
     void this.emit("change")
@@ -280,38 +340,83 @@ export class Actions extends Emitter<ActionEvents> {
       return true
     }
     for (let node: Node | undefined = target; node !== undefined; node = node.parent) {
-      if (!node.isVisible() || !node.mounted) continue
-      const entry = node.actions?.[id]
-      const fn = typeof entry === "function" ? entry : entry?.fn
-      if (typeof fn === "function") {
-        const ctx = { id, node, source, target, ...partial }
-        this.#logger.try(() => fn(ctx), { id, name: "dispatch", source })
-        return true
-      }
+      if (this.#dispatchNode(id, node, { source, target, ...partial })) return true
     }
     return false
   }
 
-  dispatchKey(routed: RoutedKey, opts: { node?: boolean; global?: boolean } = {}): boolean {
-    const actions = (this.#keymap.get(routed.pattern) ?? [])
+  #dispatchNode(id: string, node: Node, partial: Partial<ActionCtx>): boolean {
+    if (!node.isVisible() || !node.mounted) return false
+    const entry = node.actions?.[id]
+    const fn = typeof entry === "function" ? entry : entry?.fn
+    if (typeof fn !== "function") return false
+    const ctx = { id, node, source: "programmatic", ...partial }
+    this.#logger.try(() => fn(ctx), { id, name: "dispatch", source: ctx.source })
+    return true
+  }
+
+  /** Reachable bindings, highest precedence first. Shared by ordinary and Vim routing. */
+  bindings(
+    target = this.#getTarget()
+  ): { action: Action; node?: Node; dispatch: (ctx: Partial<ActionCtx>) => boolean }[] {
+    const actions = this.list().toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
+    const ret: { action: Action; node?: Node; dispatch: (ctx: Partial<ActionCtx>) => boolean }[] =
+      []
+    const nodes = [...(target?.actionTargets ?? [])]
+    for (let node = target; node; node = node.parent) nodes.push(node)
+    for (const node of new Set(nodes)) {
+      if (!node.isVisible() || !node.mounted) continue
+      for (const action of actions) {
+        if (action.fn || !node.actions?.[action.id]) continue
+        ret.push({
+          action,
+          dispatch: (ctx) =>
+            this.get(action.id) === action &&
+            this.#dispatchNode(action.id, node, { source: "key", target, ...ctx }),
+          node,
+        })
+      }
+    }
+    for (const action of actions) {
+      if (action.fn)
+        ret.push({
+          action,
+          dispatch: (ctx) =>
+            this.get(action.id) === action &&
+            this.dispatch(action, { source: "key", target, ...ctx }),
+        })
+    }
+    return ret
+  }
+
+  dispatchKey(
+    routed: RoutedKey,
+    opts: { targets?: boolean; node?: boolean; global?: boolean } = {}
+  ): boolean {
+    const target = this.#getTarget()
+    const candidates = this.#keymap.get(routed.pattern) ?? []
+
+    const actions = candidates
       .map((id) => this.get(id))
       .filter((a) => filterAction(a))
       .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
     if (!actions.length) return false
-    const nodeActions = (opts.node ?? true) ? actions.filter((a) => !a.fn) : []
+    const nodeActions = actions.filter((a) => !a.fn)
     const globalActions = (opts.global ?? true) ? actions.filter((a) => a.fn) : []
-    const target = this.#getTarget()
 
-    // Phase 1 - Node actions
-    // A node's action targets have higher precedence than the node itself
-    if (nodeActions.length) {
-      for (const t of target ? [...target.actionTargets, target] : []) {
+    // Explicit targets get first refusal, but do not bubble into ordinary input actions.
+    if (opts.targets ?? opts.node ?? true) {
+      for (const t of target?.actionTargets ?? []) {
         for (const a of nodeActions)
-          if (this.dispatch(a, { key: routed, source: "key", target: t })) return true
+          if (this.#dispatchNode(a.id, t, { key: routed, source: "key", target: t })) return true
       }
     }
+    if ((opts.node ?? true) && target) {
+      for (const a of nodeActions)
+        if (this.dispatch(a, { key: routed, source: "key", target })) return true
+    }
 
-    // Phase 2 - global actions
+    // Global actions
     for (const a of globalActions) if (this.dispatch(a, { key: routed, source: "key" })) return true
 
     return false
@@ -326,11 +431,11 @@ export class Actions extends Emitter<ActionEvents> {
    * wins. Registration order defines priority; later wins.
    */
   #updateKeymap(): void {
-    const out = new Map<KeyPattern, string[]>()
+    const out = new Map<string, string[]>()
     for (const [id, info] of this.#catalog) {
       if (!info.keys) continue
-      for (const pattern of info.keys) {
-        const c = canonical(pattern)
+      for (const key of info.keys) {
+        const c = key
         const list = out.get(c) ?? []
         list.push(id)
         out.set(c, list)
@@ -339,8 +444,8 @@ export class Actions extends Emitter<ActionEvents> {
     this.#keymap = out
   }
 
-  whichKey(opts: { filter?: ActionFilter; node?: Node } = {}): (Action & { keys: string[] })[] {
-    const ret: (Action & { keys: string[] })[] = []
+  whichKey(opts: { filter?: ActionFilter; node?: Node; mode?: VimMode } = {}): ActionHint[] {
+    const ret: ActionHint[] = []
     const actions = (
       opts.node
         ? Object.keys(opts.node.actions ?? {})
@@ -348,11 +453,17 @@ export class Actions extends Emitter<ActionEvents> {
             .filter((a) => filterAction(a, opts.filter))
         : this.list(opts.filter)
     ).toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0))
+    const mode = opts.mode ?? this.#getTarget()?.mode
     const used = new Set<string>()
     for (const action of actions) {
-      const keys = (action.keys ?? []).map((k) => canonical(k)).filter((k) => !used.has(k))
+      const keys: string[] = []
+      for (const key of (mode ? action.vim?.[mode] : action.keys) ?? []) {
+        const id = mode ? JSON.stringify(vimKeys(key)) : key
+        if (used.has(id)) continue
+        used.add(id)
+        keys.push(key)
+      }
       if (keys.length === 0) continue
-      keys.forEach((k) => used.add(k))
       ret.push({ ...action, keys })
     }
     return ret

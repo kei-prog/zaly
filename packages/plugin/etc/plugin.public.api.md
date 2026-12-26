@@ -4,13 +4,14 @@
 
 ```ts
 
-import { Action } from '@zaly/tui';
+import { ActionSpec } from '@zaly/tui';
 import { AgentStatus } from '@zaly/agent';
 import { AgentStop } from '@zaly/agent';
 import { AnyPrompt } from '@zaly/agent';
 import { AnyStyle } from '@zaly/tui';
 import { AnyTool } from '@zaly/agent';
 import { ArgsOpts } from '@zaly/shared/args';
+import { BufferView } from '@zaly/tui';
 import { Collection } from '@zaly/shared/collection';
 import { ConfirmProps } from '@zaly/tui/services/dialog';
 import { Content } from '@zaly/ai';
@@ -32,6 +33,7 @@ import { ModelOpts } from '@zaly/ai';
 import { ModelProvider } from '@zaly/ai';
 import { ModelSpec } from '@zaly/ai';
 import { NodeOf } from '@zaly/tui/widgets/widget';
+import { NotifHandle } from '@zaly/tui/services/notifier';
 import { NotifProps } from '@zaly/tui/services/notifier';
 import { Option } from '@zaly/tui/widgets/select';
 import { Overlay } from '@zaly/tui/widgets/overlay';
@@ -51,6 +53,8 @@ import { SessionNode } from '@zaly/agent/session';
 import { SessionNodesOpts } from '@zaly/agent/session';
 import { Simplify } from '@zaly/shared';
 import { Static } from 'typebox/type';
+import { StreamMode } from '@zaly/config';
+import { StreamView } from '@zaly/config';
 import { TaskInfo } from '@zaly/agent';
 import { TextContent } from '@zaly/tui/widgets/text';
 import { Theme } from '@zaly/tui';
@@ -60,7 +64,15 @@ import { Tool } from '@zaly/ai';
 import { ToolDef } from '@zaly/ai';
 import { ToolResult } from '@zaly/ai';
 import { ToolReturn } from '@zaly/ai';
+import { VimMap } from '@zaly/tui/vim';
+import { VimMapOptions } from '@zaly/tui/vim';
+import { VimMapping } from '@zaly/tui/vim';
+import { VimMode } from '@zaly/tui/vim';
+import { VimOpt } from '@zaly/tui/vim';
+import { VimRegister } from '@zaly/tui/vim';
+import { VimState } from '@zaly/tui/vim';
 import { WidgetFactory } from '@zaly/tui/widgets/widget';
+import { WidgetMode } from '@zaly/config';
 
 // @public (undocumented)
 export type AbortableEventType = { [K in BuiltinEventType]: (typeof events)[K] extends {
@@ -135,6 +147,8 @@ export type AppStartup = {
 
 // @public (undocumented)
 export type AppState = AgentState & {
+    view: string;
+    views: Partial<Record<string, StreamView>>;
     gitBranch?: string;
     working: boolean;
     scroll: {
@@ -143,7 +157,7 @@ export type AppState = AgentState & {
         below: number;
     };
     startup: AppStartup;
-    mode: WidgetMode;
+    vim?: VimState;
 };
 
 // @public (undocumented)
@@ -203,7 +217,7 @@ export type Listener<T extends ApiEventType> = (event: ApiEvent<T>, ctx: PluginA
 // @public (undocumented)
 export type MessageProps<T extends Role = Role> = {
     readonly message: Message<T>;
-    readonly mode: WidgetMode;
+    readonly mode: StreamMode;
 };
 
 // @public (undocumented)
@@ -247,6 +261,8 @@ export class PluginApi {
     get tools(): ToolsApi;
     get trusted(): boolean;
     get ui(): UiApi;
+    // (undocumented)
+    get vim(): VimApi;
 }
 
 // @public (undocumented)
@@ -307,7 +323,7 @@ export type SessionNodeProps<T extends "state" | "custom", Data extends object =
     readonly node: Omit<SessionNode<T>, "data"> & {
         readonly data: Readonly<Partial<Data>>;
     };
-    readonly mode: WidgetMode;
+    readonly mode: StreamMode;
 };
 
 // @public (undocumented)
@@ -338,6 +354,10 @@ export class StateApi {
         scope?: PluginStateScope;
     }): Promise<void>;
 }
+
+export { StreamMode }
+
+export { StreamView }
 
 // @public (undocumented)
 export type StreamWidget<P extends Props = {}> = WidgetFactory<P> & {
@@ -373,7 +393,7 @@ export type ToolProps<T extends Tool = Tool> = {
     readonly pending: boolean;
     readonly result?: ToolResultSnapshot<T>;
     readonly params: Readonly<Partial<ParamsOf<T>>>;
-    readonly mode: WidgetMode;
+    readonly mode: StreamMode;
 };
 
 // @public (undocumented)
@@ -408,12 +428,13 @@ export class UiApi {
     append(widget: StreamWidget): Promise<void>;
     bind(binding: KeyBinding): () => void;
     confirm(opts: string | ConfirmProps): Promise<boolean | undefined>;
+    execAction(action: string, args?: Record<string, unknown>): boolean;
     input(opts: string | InputProps): Promise<string | undefined>;
     get interactive(): boolean;
-    notify(msg: TextContent, opts?: NotifProps): Overlay | void;
+    notify(msg: TextContent, opts?: NotifProps): NotifHandle | void;
     overlay<T extends WidgetFactory>(w: T, opts?: Partial<OverlayState>): Overlay<[NodeOf<T>]> | undefined;
     pick<T extends Option = Option>(opts: PickOpts<T>): Promise<T | undefined>;
-    registerAction<T extends ArgsOpts = ArgsOpts>(action: Action<T>): () => void;
+    registerAction<T extends ArgsOpts = ArgsOpts>(action: ActionSpec<T>): () => void;
     registerWidget<T extends Tool = Tool>(widget: ToolWidget<T>): () => void;
     // (undocumented)
     registerWidget<Data extends object>(widget: SessionNodeWidget<"custom", Data> | SessionNodeWidget<"state", Data>): () => void;
@@ -425,6 +446,13 @@ export class UiApi {
     get theme(): Theme;
     set theme(theme: Theme);
     get themes(): ThemesApi;
+    // (undocumented)
+    get view(): StreamView & {
+        name: string;
+    };
+    set view(value: string | (StreamView & {
+        name: string;
+    }));
 }
 
 // @public (undocumented)
@@ -439,14 +467,33 @@ export type UiWidget = {
 } & WidgetFactory;
 
 // @public (undocumented)
+export class VimApi {
+    // (undocumented)
+    get focus(): BufferView | undefined;
+    getRegister(name?: string): Promise<Readonly<VimRegister> | undefined>;
+    // (undocumented)
+    map(keys: string, mapping: VimMapping, opts?: VimMapOptions): () => void;
+    // (undocumented)
+    get maps(): readonly VimMap[];
+    // (undocumented)
+    get mode(): VimMode | undefined;
+    // (undocumented)
+    get operator(): Readonly<{
+        keys: string;
+        desc?: string;
+    }> | undefined;
+    // (undocumented)
+    get opt(): VimOpt;
+}
+
+// @public (undocumented)
 export type WidgetKindProps<T extends CustomWidgetType> = T extends CustomWidgetType ? KindFilterProps<CustomWidget<T>["kind"]> extends (infer P) ? [P] extends [never] ? {
     kind: string;
 } : {
     kind: string;
 } & P : never : never;
 
-// @public (undocumented)
-export type WidgetMode = "preview" | "compact" | "full";
+export { WidgetMode }
 
 // (No @packageDocumentation comment for this package)
 

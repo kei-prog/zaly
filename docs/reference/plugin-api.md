@@ -698,6 +698,13 @@ confirm(opts: string | ConfirmProps): Promise<boolean | undefined>
 
 Return `true` for yes, `false` for no, or `undefined` if dismissed or unavailable.
 
+### api.ui.view
+
+```ts
+view: StreamView & { name: string }
+set view(value: string | (StreamView & { name: string }))
+```
+
 ### api.ui.overlay
 
 ```ts
@@ -720,14 +727,24 @@ The entry is not saved to the session, replayed, or sent to the model.
 Resolves once the widget is appended, without waiting for it to render.
 Without a terminal renderer, this is a no-op.
 
+### api.ui.execAction
+
+```ts
+execAction(action: string, args?: Record<string, unknown>): boolean
+```
+
+Execute an action by ID, using the current focus as its target.
+Returns whether a handler was found, not the handler's result or completion.
+Requires an active plugin; returns false without a terminal renderer.
+
 ### api.ui.notify
 
 ```ts
-notify(msg: TextContent, opts?: NotifProps): Overlay | void
+notify(msg: TextContent, opts?: NotifProps): NotifHandle | void
 ```
 
 Send a notification titled `Plugin <name>` unless a title is supplied.
-Returns an overlay when displayed in the UI, or nothing when logged instead.
+Returns a closable notification handle in the UI, or nothing when logged instead.
 
 ### api.ui.bind
 
@@ -741,7 +758,7 @@ it early. Requires an active plugin. Without a renderer, returns a no-op.
 ### api.ui.registerAction
 
 ```ts
-registerAction<T extends ArgsOpts = ArgsOpts>(action: Action<T>): () => void
+registerAction<T extends ArgsOpts = ArgsOpts>(action: ActionSpec<T>): () => void
 ```
 
 Register an action until plugin unload. The handler's arguments are inferred
@@ -754,6 +771,52 @@ renderer, returns a no-op.
 
 ```ts
 registerWidget(widget: CustomWidgets): () => void
+```
+
+## api.vim
+
+### api.vim.opt
+
+```ts
+opt: VimOpt
+```
+
+### api.vim.mode
+
+```ts
+mode: VimMode | undefined
+```
+
+### api.vim.operator
+
+```ts
+operator: Readonly<{ keys: string; desc?: string }> | undefined
+```
+
+### api.vim.getRegister
+
+```ts
+getRegister(name?: string): Promise<Readonly<VimRegister> | undefined>
+```
+
+Read a register, consulting the clipboard provider for +.
+
+### api.vim.maps
+
+```ts
+maps: readonly VimMap[]
+```
+
+### api.vim.map
+
+```ts
+map(keys: string, mapping: VimMapping, opts?: VimMapOptions): () => void
+```
+
+### api.vim.focus
+
+```ts
+focus: BufferView | undefined
 ```
 
 ## api.ui.themes

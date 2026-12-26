@@ -1,10 +1,14 @@
 import type { Node } from "../core/node.ts"
+import type { Input } from "../widgets/input.ts"
 import type { Actions } from "./actions.ts"
+import type { BufferPosition, BufferSelection } from "./buffer.ts"
+import type { InputControllerFactory } from "./controller.ts"
 import type { InputEvent, MouseEvent, TerminalResponseEvent } from "./decoder.ts"
 import type { KeyEvent, KeyPattern } from "./keys.ts"
 
 import { Emitter } from "@zaly/shared"
 import { Logger } from "@zaly/shared/logger"
+import { signal } from "../core/reactive.ts"
 import { canonical } from "./keys.ts"
 
 export type KeyPatterns = KeyPattern | readonly KeyPattern[]
@@ -22,18 +26,14 @@ export type KeymapEntry = string | KeyHandler
  * `.stop()` to consume the event; the router checks `.stopped` between
  * parent-chain hops and halts bubbling.
  */
-export interface RoutedKey {
-  name: string
-  text?: string
-  ctrl: boolean
-  alt: boolean
-  shift: boolean
-  meta: boolean
+export interface RoutedKey extends KeyEvent {
   /** Canonical pattern form (e.g. `"ctrl-a"`, `"shift-enter"`). Handy
    *  for `switch(ev.pattern)` matching without calling `keyMatches`. */
   pattern: string
   stopped: boolean
   stop: () => void
+  /** Re-route this key once an input command finishes awaiting literal input. */
+  replay?: () => void
 }
 
 /** A routed paste event — the pasted text + the same propagation control. */
@@ -44,6 +44,12 @@ export interface RoutedPaste {
 }
 
 export type InputRouterEvents = {
+  "input:open": { input: Input }
+  "input:close": { input: Input }
+  "input:change": { input: Input }
+  "input:cursor": { input: Input; cursor: BufferPosition }
+  "input:selection": { input: Input; selection: BufferSelection | undefined }
+
   "terminal-focus": { gained: boolean }
   key: { event: KeyEvent }
   mouse: { event: MouseEvent }
@@ -57,20 +63,26 @@ export type InputRouterEvents = {
  *
  * Dispatch priority for a key event (most-specific-first):
  *
- *   1. **Per-node `"key"` bubble** — focused node up to root. Each
- *      node's `on("key")` / `bind()` handlers fire. Calling `.stop()`
- *      ends dispatch. This is where local overrides live.
- *   2. **Keymap lookup** — a single table built by the `Actions`
- *      registry (`canonical pattern → action id | direct handler`).
- *      Action ids are dispatched through `Actions.dispatch(id)`,
- *      which walks the focus chain for `node.actions[id]` — or
- *      calls a catalog-level `fn` if the action has one.
- *   3. **Global `bind()` handlers** — a last-resort fallback for
- *      ad-hoc app-level bindings registered via `router.bind(...)`.
+ *   1. Explicit action targets (for example a select bound to the input).
+ *   2. Per-node `"key-capture"` on the focus chain (keyboard controllers).
+ *   3. Node action bindings, walking the focused node and its ancestors.
+ *   4. Per-node `"key"` bubble on the focus chain.
+ *   5. Global action bindings.
  *
- * Paste events follow a simple emit-and-bubble path — no keymap.
+ * Modal controllers resolve action mappings during capture instead of using
+ * the ordinary action passes. Paste events follow a simple emit-and-bubble path.
  */
 export class InputRouter extends Emitter<InputRouterEvents> {
+  readonly #controllerFactory = signal<InputControllerFactory | undefined>(undefined)
+
+  /** Reactive default factory. Explicit per-input controllers take precedence. */
+  get controllerFactory(): InputControllerFactory | undefined {
+    return this.#controllerFactory.get()
+  }
+  set controllerFactory(factory: InputControllerFactory | undefined) {
+    this.#controllerFactory.set(() => factory)
+  }
+
   #focused: Node[] = []
   /** Set by the Renderer so keymap-matched action ids can be
    *  dispatched through the catalog. */
@@ -184,21 +196,44 @@ export class InputRouter extends Emitter<InputRouterEvents> {
     return { ...event, click: count }
   }
 
-  #dispatchKey(event: KeyEvent): boolean {
-    void this.emit("key", { event })
+  #dispatchKey(event: KeyEvent, notify = true): boolean {
+    if (notify) void this.emit("key", { event })
     const routed = makeRoutedKey(event)
+    const origin = this.focused
+    routed.replay = () => {
+      if (this.focused === origin) this.#dispatchKey(event, false)
+    }
 
-    // Phase 1 - node actions
-    if (this.#actions?.dispatchKey(routed, { global: false, node: true })) return true
+    // Ordinary inputs offer bound targets first. Modal controllers resolve their own action mappings.
+    if (
+      origin?.mode === undefined &&
+      this.#actions?.dispatchKey(routed, { global: false, node: false, targets: true })
+    )
+      return true
 
-    // Phase 2 — per-node key bubble. Most-local wins.
+    // Controllers can consume keys before ordinary editing/action bindings.
+    for (let node: Node | undefined = this.focused; node !== undefined; node = node.parent) {
+      void node.emit("key-capture", { key: routed })
+      if (routed.stopped) return true
+    }
+
+    // Ordinary node actions on the focus chain.
+    if (
+      origin?.mode === undefined &&
+      this.#actions?.dispatchKey(routed, { global: false, node: true, targets: false })
+    )
+      return true
+
+    // Per-node key bubble. Most-local wins.
     for (let node: Node | undefined = this.focused; node !== undefined; node = node.parent) {
       void node.emit("key", { key: routed })
       if (routed.stopped) return true
     }
 
-    // Phase 3 - global actions
-    return this.#actions?.dispatchKey(routed, { global: true, node: false }) ?? false
+    // Global actions.
+    return origin?.mode === undefined
+      ? (this.#actions?.dispatchKey(routed, { global: true, node: false }) ?? false)
+      : false
   }
 
   #dispatchPaste(text: string): boolean {

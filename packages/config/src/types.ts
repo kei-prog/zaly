@@ -3,7 +3,8 @@ import type { ReasoningEffort } from "@zaly/ai"
 import type { McpServerConfig } from "@zaly/ai/mcp"
 import type { DeepPartial, Simplify } from "@zaly/shared"
 import type { JsonObject } from "@zaly/shared/json"
-import type { KeyPatterns, ShikiSelection } from "@zaly/tui"
+import type { ActionKeySpec, KeyPatterns, ShikiSelection } from "@zaly/tui"
+import type { VimOpt } from "@zaly/tui/vim"
 
 /** Ordered globs: last matching rule wins; a leading ! excludes. */
 export type ResourceRules = string[]
@@ -21,6 +22,18 @@ export type ResourceFilter = {
     /** Match callable namespace.functionName actions, as in MCP permissions. */
     tools?: ResourceRules
   }
+}
+
+export type WidgetMode = "compact" | "preview" | "full"
+export type StreamMode = WidgetMode | "hidden"
+
+export type StreamView = {
+  mode?: WidgetMode
+  reasoning?: StreamMode
+  tool?: Record<string, StreamMode>
+  message?: Record<string, StreamMode>
+  "session:custom"?: Record<string, StreamMode>
+  "session:state"?: Record<string, StreamMode>
 }
 
 export type FooterConfig = {
@@ -60,16 +73,16 @@ export type ResolvedConfig = {
   mcp?: Record<string, McpServerConfig>
   ui: {
     /** Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer. */
-    mode: "scrollback" | "fullscreen"
+    renderer: "scrollback" | "fullscreen"
+    /** Stream widget views */
+    views: Partial<Record<string, StreamView>>
+    /** Order of views cycled with Ctrl+o. The first view is the default */
+    viewCycle: string[]
     copyOnSelect: boolean
-    /** Tools whose result body should be hidden in the UI. */
-    collapsedTools: string[]
     /** Render images, if supported by the terminal */
     images: boolean
     /** Maximum number of visible rows in selection lists, like pickers and autocomplete. */
     listHeight: number
-    /** Whether to show the reasoning trace in the UI. */
-    reasoning: boolean
     /** Theme name or path to custom theme file */
     theme: string
     /** Syntax highlighting: auto uses the theme's Shiki counterpart or generates from its syntax slots; a bundled name overrides it. */
@@ -148,7 +161,7 @@ export type ResolvedConfig = {
   }
   /** Resource packs declared by this config. */
   packs?: string[]
-  keymap?: Record<string, KeyPatterns>
+  keymap?: Record<string, KeyPatterns | ActionKeySpec>
   /** Resource configuration for zaly. */
   resources?: Record<string, ResourceFilter>
   bash: {
@@ -164,6 +177,14 @@ export type ResolvedConfig = {
     /** Package manager command used for npm packs. */
     npm: string[]
   }
+  vim: {
+    /** Whether to enable Vim keybindings across inputs. Defaults to false. */
+    enabled: boolean
+    /** Enable optional QOL mappings. Defaults to true. */
+    extras: boolean
+    /** Live Vim editing options, shared across inputs. */
+    opt: VimOpt
+  }
 }
 
 export type Config = Simplify<
@@ -171,7 +192,7 @@ export type Config = Simplify<
 >
 
 export type ConfigInput = Omit<Config, "keymap"> & {
-  keymap?: Record<string, string | string[]>
+  keymap?: Record<string, string | string[] | ActionKeySpec>
 }
 
 export type ConfigScope = "user" | "project"

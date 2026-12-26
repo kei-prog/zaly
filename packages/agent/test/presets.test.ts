@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "pathe"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { PermissionManager } from "../src/permissions/manager.ts"
+import { permissiveWritePaths } from "../src/permissions/presets.ts"
 
 let cwd: string
 beforeEach(() => {
@@ -21,7 +22,6 @@ function manager(preset: keyof typeof permissionPresets, overrides?: Partial<Per
 }
 
 test.each([
-  ["strict", "ask", "ask"],
   ["readonly", "allow", "ask"],
   ["permissive", "allow", "allow"],
   ["yolo", "allow", "allow"],
@@ -36,21 +36,19 @@ test.each([
 test.each(["readonly", "permissive"] as const)(
   "%s allows reads but not writes outside the project by default",
   (preset) => {
-    const outside = join(cwd, "..", "external.txt")
+    const outside = normPath("~/zaly-outside-workspace/external.txt")
     const m = manager(preset, { read: { deny: ["secret"] } })
     expect(m.check({ kind: "read", path: outside }).verdict).toBe("allow")
     expect(m.check({ kind: "write", path: outside }).verdict).toBe("ask")
     expect(m.check({ kind: "read", path: join(cwd, "secret") }).verdict).toBe("deny")
     expect(m.search(cwd)).toEqual({ denyRead: [join(cwd, "secret")], kind: "exclude" })
     expect(m.shell(cwd)).toMatchObject({
-      allowRead: [],
       denyRead: expect.arrayContaining([join(cwd, "secret")]),
-      readAll: true,
     })
   }
 )
 
-test.each(["strict", "readonly", "permissive", "yolo"] as const)(
+test.each(["readonly", "permissive", "yolo"] as const)(
   "%s credential and network defaults",
   (preset) => {
     const m = manager(preset, { read: { allow: ["*"] } })
@@ -86,12 +84,12 @@ test.each(["strict", "readonly", "permissive", "yolo"] as const)(
   }
 )
 
-test("a strict policy can opt into read-all without granting writes", () => {
+test("readonly allows all reads without requiring read allow rules or granting writes", () => {
   const path = join(cwd, "..", "external.txt")
-  const m = manager("strict", { read: { allow: ["*"] } })
+  const m = manager("readonly")
   expect(m.check({ kind: "read", path }).verdict).toBe("allow")
   expect(m.check({ kind: "write", path }).verdict).toBe("ask")
-  expect(m.shell(cwd)).toMatchObject({ allowRead: [], allowWrite: [], readAll: true })
+  expect(m.shell(cwd)).toMatchObject({ allowWrite: [] })
 })
 
 test("explicit denies win over presets and session grants", () => {
@@ -99,11 +97,9 @@ test("explicit denies win over presets and session grants", () => {
   const access = { kind: "read", path: `${cwd}/.env` } as const
   expect(m.check(access, [access]).verdict).toBe("deny")
   expect(m.shell(cwd, [access])).toMatchObject({
-    allowRead: [],
     // The '/' write root is a POSIX sandbox policy.
     ...(process.platform !== "win32" ? { allowWrite: expect.arrayContaining(["/"]) } : {}),
     denyRead: [access.path],
-    readAll: true,
   })
 })
 
@@ -146,7 +142,7 @@ test("a nested config stays protected without narrowing repo-wide preset writes"
 test("configured paths resolve relative to the project config directory", () => {
   const projectConfigDir = join(cwd, "app", ".zaly")
   mkdirSync(projectConfigDir, { recursive: true })
-  const m = manager("strict", {
+  const m = manager("readonly", {
     projectConfigDir,
     write: { allow: ["docs"], deny: ["docs/private"] },
   })
@@ -173,7 +169,8 @@ test("a linked worktree's Git pointer is protected but not a write root", () => 
   writeFileSync(path, "gitdir: ../other/.git/worktrees/test\n")
   const m = manager("permissive")
   expect(m.check({ kind: "write", path }).verdict).toBe("deny")
-  expect(m.shell(cwd)?.allowWrite).toEqual([cwd])
+  expect(m.shell(cwd)?.allowWrite).toContain(cwd)
+  expect(m.shell(cwd)?.allowWrite).not.toContain(path)
   expect(m.shell(cwd)?.denyWrite).toContain(path)
 })
 
@@ -189,14 +186,14 @@ test("specific write grants and deny carve-outs reach Bash", () => {
 
 test("unsandboxed Bash rules are project-scoped and independent of file rules", () => {
   const access = { kind: "bash", path: join(cwd, "src") } as const
-  expect(manager("strict").check(access)).toMatchObject({
+  expect(manager("readonly").check(access)).toMatchObject({
     suggestions: [{ access: { kind: "bash", path: normPath(cwd) } }],
     verdict: "ask",
   })
-  const m = manager("strict", { bash: { allow: ["."], deny: ["private"] } })
+  const m = manager("readonly", { bash: { allow: ["."], deny: ["private"] } })
   expect(m.check(access).verdict).toBe("allow")
   expect(m.check({ ...access, path: join(cwd, "private") }).verdict).toBe("deny")
-  expect(m.check({ ...access, kind: "read" }).verdict).toBe("ask")
+  expect(m.check({ ...access, kind: "read" }).verdict).toBe("allow")
   expect(manager("yolo").requiresShellSandbox).toBe(false)
   const restricted = manager("yolo", { network: { deny: ["example.com"] } })
   expect(restricted.requiresShellSandbox).toBe(true)
@@ -207,7 +204,7 @@ test("shell fallback reuses the turn grant and rejects a late approval", async (
   const pending = Promise.withResolvers<boolean>()
   const prompted = Promise.withResolvers<void>()
   let prompts = 0
-  const m = manager("strict", {
+  const m = manager("readonly", {
     allow: async () => {
       if (++prompts === 1) return true
       prompted.resolve()
@@ -230,7 +227,6 @@ test("shell fallback reuses the turn grant and rejects a late approval", async (
 })
 
 test.each([
-  ["strict", "ask"],
   ["readonly", "ask"],
   ["permissive", "ask"],
   ["yolo", "allow"],
@@ -321,7 +317,7 @@ test("a turn grant cannot survive closure during authorization", async () => {
   )
 })
 
-test.each(["strict", "readonly", "permissive"] as const)(
+test.each(["readonly", "permissive"] as const)(
   "%s asks for the config directory and shares approval with plugins and Bash",
   async (preset) => {
     const config = join(cwd, ".zaly")
@@ -430,4 +426,181 @@ test("changing a config symlink while approval is pending requires another appro
   pending.resolve(true)
   await expect(write).rejects.toThrow("The requested path changed while awaiting approval.")
   expect(m.check({ kind: "write", path: join(config, "config.json") }).verdict).toBe("ask")
+})
+
+test("permissive defines named temp/cache/state write groups", () => {
+  expect(permissiveWritePaths({ env: {}, platform: "linux" })).toEqual({
+    bun: ["~/.bun/install/cache"],
+    cache: ["~/.cache"],
+    cargo: ["~/.cargo/registry", "~/.cargo/git"],
+    go: ["~/go/pkg/mod"],
+    gradle: ["~/.gradle/caches", "~/.gradle/wrapper/dists"],
+    ivy: ["~/.ivy2/cache"],
+    maven: ["~/.m2/repository"],
+    npm: ["~/.npm"],
+    nuget: ["~/.nuget/packages"],
+    pnpm: ["~/.local/share/pnpm/store"],
+    ruby: ["~/.bundle/cache", "~/.gem/specs"],
+    state: ["~/.local/state"],
+    tmp: ["/tmp"],
+    yarn: ["~/.yarn/berry/cache"],
+  })
+})
+
+test("cache groups honor XDG and package-manager environment overrides", () => {
+  const paths = permissiveWritePaths({
+    env: {
+      BUN_INSTALL: "/tools/bun",
+      CARGO_HOME: "/tools/cargo",
+      GOPATH: "/tools/go:/other/go",
+      GRADLE_USER_HOME: "/tools/gradle",
+      MAVEN_USER_HOME: "/tools/maven",
+      NPM_CONFIG_CACHE: "/cache/npm",
+      NUGET_PACKAGES: "/cache/nuget",
+      XDG_CACHE_HOME: "/cache",
+      XDG_STATE_HOME: "/state",
+      XDG_DATA_HOME: "/data",
+    },
+    platform: "linux",
+  })
+  expect(paths).toMatchObject({
+    bun: ["/tools/bun/install/cache"],
+    cache: ["/cache"],
+    cargo: ["/tools/cargo/registry", "/tools/cargo/git"],
+    go: ["/tools/go/pkg/mod"],
+    gradle: ["/tools/gradle/caches", "/tools/gradle/wrapper/dists"],
+    maven: ["/tools/maven/repository"],
+    npm: ["/cache/npm"],
+    nuget: ["/cache/nuget"],
+    pnpm: ["/data/pnpm/store"],
+    state: ["/state"],
+  })
+  expect(
+    permissiveWritePaths({
+      env: { BUN_INSTALL_CACHE_DIR: "/bun-cache", GOMODCACHE: "/go-cache", PNPM_HOME: "/pnpm" },
+      platform: "linux",
+    })
+  ).toMatchObject({ bun: ["/bun-cache"], go: ["/go-cache"], pnpm: ["/pnpm/store"] })
+  expect(
+    permissiveWritePaths({
+      env: { BUN_INSTALL: "", XDG_CACHE_HOME: "", XDG_STATE_HOME: "" },
+      platform: "linux",
+    })
+  ).toMatchObject({ bun: ["~/.bun/install/cache"], cache: ["~/.cache"], state: ["~/.local/state"] })
+})
+
+test("platform-specific cache paths remain narrow", () => {
+  expect(permissiveWritePaths({ env: {}, platform: "darwin" }).cache).toEqual([
+    "~/.cache",
+    "~/Library/Caches",
+  ])
+  expect(
+    permissiveWritePaths({
+      env: { LOCALAPPDATA: "C:/Users/test/AppData/Local", GOPATH: "C:/Go;D:/Go" },
+      platform: "win32",
+    })
+  ).toMatchObject({
+    go: ["C:/Go/pkg/mod"],
+    npm: ["C:/Users/test/AppData/Local/npm-cache"],
+    pnpm: ["C:/Users/test/AppData/Local/pnpm/store"],
+  })
+})
+
+test("only permissive allows the configured cache roots and explicit denies still win", () => {
+  const saved = { ...process.env }
+  process.env.XDG_CACHE_HOME = join(cwd, "..", "tool-cache")
+  process.env.XDG_STATE_HOME = join(cwd, "..", "tool-state")
+  try {
+    const cache = join(process.env.XDG_CACHE_HOME, "pkg", "data")
+    const state = join(process.env.XDG_STATE_HOME, "tool", "state.json")
+    for (const preset of ["readonly", "permissive"] as const) {
+      const p = manager(preset)
+      expect(p.check({ kind: "write", path: cache }).verdict).toBe(
+        preset === "permissive" ? "allow" : "ask"
+      )
+      expect(p.check({ kind: "write", path: state }).verdict).toBe(
+        preset === "permissive" ? "allow" : "ask"
+      )
+    }
+    const denied = manager("permissive", { write: { deny: [process.env.XDG_CACHE_HOME] } })
+    expect(denied.check({ kind: "write", path: cache }).verdict).toBe("deny")
+    expect(denied.shell(cwd)?.denyWrite).toContain(normPath(process.env.XDG_CACHE_HOME))
+  } finally {
+    for (const key of ["XDG_CACHE_HOME", "XDG_STATE_HOME"]) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  }
+})
+
+test("permissive does not allow package binaries, configuration, or neighboring home directories", () => {
+  const p = manager("permissive")
+  for (const path of [
+    "~/.bun/bin/bun",
+    "~/.cargo/bin/tool",
+    "~/.cargo/config.toml",
+    "~/.gradle/gradle.properties",
+    "~/.m2/settings.xml",
+    "~/.npmrc",
+    "~/.config/tool/config.json",
+  ]) {
+    expect(p.check({ kind: "write", path: normPath(path) }).verdict).toBe("ask")
+  }
+})
+
+test("credential stores remain write-denied even if located in an allowed state directory", () => {
+  const saved = { ...process.env }
+  process.env.XDG_STATE_HOME = join(cwd, "..", "tool-state")
+  process.env.ZALY_STATE = join(process.env.XDG_STATE_HOME, "zaly")
+  try {
+    const p = manager("permissive")
+    for (const name of ["auth.json", "mcp-auth.json"]) {
+      const path = join(process.env.ZALY_STATE, name)
+      expect(p.check({ kind: "read", path }).verdict).toBe("deny")
+      expect(p.check({ kind: "write", path }).verdict).toBe("deny")
+      expect(p.shell(cwd)?.denyWrite).toContain(normPath(path))
+    }
+  } finally {
+    for (const key of ["XDG_STATE_HOME", "ZALY_STATE"]) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  }
+})
+
+test.each([
+  { env: {}, platform: "linux", expected: ["/tmp"] },
+  { env: { TMPDIR: "/custom/tmp" }, platform: "linux", expected: ["/tmp", "/custom/tmp"] },
+  { env: { TMPDIR: "", TMP: "/custom/tmp" }, platform: "linux", expected: ["/tmp", "/custom/tmp"] },
+  { env: { TEMP: "/custom/temp" }, platform: "linux", expected: ["/tmp", "/custom/temp"] },
+  { env: { TMPDIR: "/tmp" }, platform: "linux", expected: ["/tmp"] },
+  {
+    env: { TMPDIR: "/var/folders/session/T" },
+    platform: "darwin",
+    expected: ["/tmp", "/var/folders/session/T"],
+  },
+  {
+    env: { TEMP: "C:/Temp", TMP: "D:/Temp", TMPDIR: "E:/Temp" },
+    platform: "win32",
+    expected: ["C:/Temp"],
+  },
+  { env: { TMP: "D:/Temp" }, platform: "win32", expected: ["D:/Temp"] },
+  { env: { SystemRoot: "D:/Windows" }, platform: "win32", expected: ["D:/Windows/temp"] },
+] satisfies { env: NodeJS.ProcessEnv; platform: NodeJS.Platform; expected: string[] }[])(
+  "temporary write roots honor OS environment precedence: $platform $env",
+  ({ env, platform, expected }) => {
+    expect(permissiveWritePaths({ env, platform }).tmp).toEqual(expected)
+  }
+)
+
+test.each([
+  ["readonly", "ask"],
+  ["permissive", "allow"],
+  ["yolo", "allow"],
+] as const)("%s temporary directory writes are %s", (preset, verdict) => {
+  const target = join(realpathSync(tmpdir()), "zaly-shared-temp-output.txt")
+  expect(manager(preset).check({ kind: "write", path: target }).verdict).toBe(verdict)
+  expect(
+    manager(preset, { write: { deny: [target] } }).check({ kind: "write", path: target }).verdict
+  ).toBe("deny")
 })

@@ -133,9 +133,6 @@ export class Renderer extends Emitter<RenderEvents> {
 
   readonly #decoder = new Decoder()
   readonly #stdin: TerminalReader & { setEncoding?: (enc: string) => void }
-  readonly #onUnhandledRejection = (reason: unknown): void => {
-    this.logger.child("unhandledRejection").error("Unhandled Rejection:", reason)
-  }
 
   #theme = signal<Theme>(defaultTheme)
   readonly #transparent = signal<Reactive<boolean>>(false)
@@ -436,7 +433,6 @@ export class Renderer extends Emitter<RenderEvents> {
     // setInterval(() => {
     //   console.log(this.stats.get())
     // }, 5000)
-    process.on("unhandledRejection", this.#onUnhandledRejection)
   }
 
   stop(): void {
@@ -448,7 +444,6 @@ export class Renderer extends Emitter<RenderEvents> {
     this.#running = false
     this.#syncSystemTheme()
     this.#detachInput()
-    process.off("unhandledRejection", this.#onUnhandledRejection)
     this.terminal.stop()
   }
 
@@ -540,6 +535,9 @@ export class Renderer extends Emitter<RenderEvents> {
       input: {
         bind: (binding) => this.actions.bind(binding),
         blur: (node) => this.input.blur(node),
+        get controllerFactory() {
+          return input.controllerFactory
+        },
         events: this.input,
         focus: (node) => this.input.focus(node),
         queries: this.queries,
@@ -625,6 +623,7 @@ export class Renderer extends Emitter<RenderEvents> {
     frame.commitBase()
     this.selection.renderStream(frame, this.ctx)
     await render(this.overlay)
+    if (!this.#running) return
     if (this.#debug) this.#renderDebug(frame)
     this.selection.renderScreen(frame, this.ctx)
     // Flush any side-channel transmits (e.g. KGP image data queued by
@@ -634,7 +633,11 @@ export class Renderer extends Emitter<RenderEvents> {
     // arrived first.
     this.terminal.flushTransmits()
     this.terminal.sync(() => {
-      const s = frame.paint()
+      const focused = this.input.focused
+      const s = frame.paint(
+        this.input.terminalFocus ? focused?.id : undefined,
+        focused?.cursorStyle
+      )
       this.stats.inc("paint-ops", s.ops)
       this.stats.inc("paint-rows", s.rows)
     })

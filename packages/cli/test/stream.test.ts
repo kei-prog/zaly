@@ -11,7 +11,10 @@ import { stripAnsi } from "@zaly/shared/ansi"
 import { createCtx } from "@zaly/tui"
 import { Box } from "@zaly/tui/widgets/box"
 import { afterEach, expect, test, vi } from "vitest"
+import { Renderer } from "../../tui/src/renderer/renderer.ts"
+import { MockReader, MockWriter } from "../../tui/test/renderer/mock.ts"
 import { attachStream } from "../src/app/stream.ts"
+import { toolAppFixture } from "./helpers/tool-app.ts"
 
 const ai = await import("@zaly/ai")
 
@@ -30,10 +33,9 @@ async function setup({ lazy = false } = {}) {
     session: new Emitter<SessionEvents>(),
   })
   const app = {
+    ...toolAppFixture(),
     agent,
-    state: { mode: "preview" },
     ctx: { widgets: new WidgetCollection() },
-    $: { ui: { collapsedTools: [], reasoning: true } },
     renderer: {
       stream: {
         append: (create: () => Node | readonly Node[], opts?: StreamAppendOptions) => {
@@ -278,7 +280,7 @@ test("live transcript entries can be recreated with settled content and the curr
     kind: "record",
     render: () => "new record renderer",
   })
-  view.state.mode = "compact"
+  view.state.view = "compact"
   view.nodes.push(...view.entries.flatMap(({ create }) => create()))
   const compact = await view.output()
   expect(compact).toContain("new compact: committed")
@@ -304,22 +306,42 @@ test("streamed compact blocks join across steps and keep their spacing on reviva
   await view.event({ type: "reasoning-delta", delta: "next thought" })
   await view.event({ type: "text-delta", delta: "assistant prose" })
   await view.event(call("call-1"))
-  await view.agent.emit("pending", { messages: [{ role: "user", content: "new turn" }] })
+  const user = { id: "new-turn", role: "user", content: "new turn" } as const
+  await view.agent.emit("pending", { messages: [user] })
   await view.event({ type: "reasoning-delta", delta: "new thought" })
+  view.stream.onMessage(user)
   view.stream.flush()
 
   const render = async () => {
-    view.nodes.push(...view.entries.flatMap(({ create }) => create()))
-    await view.output()
-    return view.nodes.map((node) => {
-      if (!(node instanceof Box)) throw new Error("Expected a transcript bubble")
-      return node.state.padding
+    const renderer = new Renderer({
+      altScreen: true,
+      hookSignals: false,
+      stdin: new MockReader(),
+      stdout: new MockWriter(160, 40),
     })
+    renderer.start()
+    try {
+      const blocks: Node[][] = []
+      for (const [index, { create }] of view.entries.entries())
+        renderer.stream.append(() => {
+          const nodes = [create()].flat()
+          blocks[index] = nodes
+          return nodes
+        })
+      await renderer.render()
+      view.nodes.push(...blocks.flat())
+      return view.nodes.map((node) => {
+        if (!(node instanceof Box)) throw new Error("Expected a transcript bubble")
+        return node.state.padding
+      })
+    } finally {
+      renderer.stop()
+    }
   }
   const gap = [1, 0, 0, 0]
   expect(await render()).toEqual([gap, gap, gap, gap, gap, gap, gap])
   await Promise.all(view.nodes.splice(0).map((node) => node.emit("unmount")))
-  view.state.mode = "compact"
+  view.state.view = "compact"
   const joined = [0, 0, 0, 0]
   expect(await render()).toEqual([gap, joined, joined, gap, gap, gap, gap])
 })
@@ -482,55 +504,18 @@ test.each(["flush", "reset"] as const)(
   }
 )
 
-test("ui.reasoning=false suppresses live native reasoning deltas without splitting text", async () => {
+test("ACP stream respects stream view reasoning visibility reactively", async () => {
+  const { signal } = await import("@zaly/tui")
   const nodes: Node[] = []
   const ctx = await createCtx({ width: 160 })
-  const agent = Object.assign(new Emitter<AgentEvents>(), {
-    ctx: Object.assign(new Emitter<AgentContextEvents>(), { cwd: process.cwd() }),
-    session: new Emitter<SessionEvents>(),
-  })
-  const app = {
-    $: { ui: { collapsedTools: [], reasoning: false } },
-    agent,
-    ctx: { widgets: new WidgetCollection() },
-    renderer: {
-      stream: {
-        append: (create: () => Node) => {
-          const node = create()
-          nodes.push(node)
-          return node
-        },
-      },
-    },
-  } as unknown as App
-  const stream = attachStream(app)
-  streams.push(stream)
-
-  await agent.emit("stream-event", { event: { delta: "secret thought", type: "reasoning-delta" } })
-  expect(nodes).toHaveLength(0)
-
-  await agent.emit("stream-event", { event: { delta: "Hello ", type: "text-delta" } })
-  await agent.emit("stream-event", { event: { delta: "middle thought", type: "reasoning-delta" } })
-  await agent.emit("stream-event", { event: { delta: "world", type: "text-delta" } })
-  expect(nodes).toHaveLength(1)
-  const rows = await Promise.all(nodes.map((n) => n.render(ctx)))
-  const rendered = stripAnsi(rows.flat().join("\n"))
-  expect(rendered).toContain("Hello world")
-  expect(rendered).not.toContain("secret thought")
-  expect(rendered).not.toContain("middle thought")
-})
-
-test("ACP stream respects ui.reasoning and live showReasoning toggles", async () => {
-  const nodes: Node[] = []
-  const ctx = await createCtx({ width: 160 })
-  let showReasoning = false
+  const [reasoningMode, setReasoningMode] = signal<"hidden" | "preview">("hidden")
   const acp = Object.assign(new Emitter<{ "stream-event": { event: StreamEvent } }>(), {
     cwd: process.cwd(),
   })
   const app = {
-    $: { ui: { collapsedTools: [], reasoning: false } },
     acp,
     ctx: { widgets: new WidgetCollection() },
+    getMode: (type?: string) => (type === "reasoning" ? reasoningMode() : "preview"),
     renderer: {
       stream: {
         append: (create: () => Node) => {
@@ -541,9 +526,6 @@ test("ACP stream respects ui.reasoning and live showReasoning toggles", async ()
         reset: vi.fn(),
       },
     },
-    get showReasoning() {
-      return showReasoning
-    },
   } as unknown as App
   const stream = attachStream(app)
   streams.push(stream)
@@ -552,24 +534,16 @@ test("ACP stream respects ui.reasoning and live showReasoning toggles", async ()
     event: { delta: "hidden acp thought", type: "reasoning-delta" },
   })
   await acp.emit("stream-event", { event: { delta: "visible reply", type: "text-delta" } })
-  expect(nodes).toHaveLength(1)
-
-  showReasoning = true
-  await acp.emit("stream-event", { event: { delta: "shown acp thought", type: "reasoning-delta" } })
   expect(nodes).toHaveLength(2)
-  expect(nodes[1].state.sticky).toBe(true)
 
-  showReasoning = false
-  await acp.emit("stream-event", {
-    event: { delta: "suppressed tail thought", type: "reasoning-delta" },
-  })
-  expect(nodes).toHaveLength(2)
-  expect(nodes[1].state.sticky).toBe(false)
-
-  const rows = await Promise.all(nodes.map((n) => n.render(ctx)))
-  const rendered = stripAnsi(rows.flat().join("\n"))
+  let rows = await Promise.all(nodes.map((n) => n.render(ctx)))
+  let rendered = stripAnsi(rows.flat().join("\n"))
   expect(rendered).toContain("visible reply")
-  expect(rendered).toContain("shown acp thought")
   expect(rendered).not.toContain("hidden acp thought")
-  expect(rendered).not.toContain("suppressed tail thought")
+
+  setReasoningMode("preview")
+  rows = await Promise.all(nodes.map((n) => n.render(ctx)))
+  rendered = stripAnsi(rows.flat().join("\n"))
+  expect(rendered).toContain("visible reply")
+  expect(rendered).toContain("hidden acp thought")
 })

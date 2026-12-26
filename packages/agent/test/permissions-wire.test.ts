@@ -1,7 +1,8 @@
 import type { StreamEvent, ToolResult } from "@zaly/ai"
 import type { Agent } from "../src/agent.ts"
+import type { BashToolMeta } from "../src/tools/bash.ts"
 
-import { defineTool, justText } from "@zaly/ai"
+import { defineTool, justText, toParts } from "@zaly/ai"
 import { stripAnsi } from "@zaly/shared/ansi"
 import { which } from "@zaly/shared/process"
 import { shellQuote } from "@zaly/shared/shell"
@@ -17,7 +18,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "pathe"
 import { Type } from "typebox"
 import { describe, expect, test, vi } from "vitest"
@@ -26,7 +27,9 @@ import { editTool } from "../src/tools/edit.ts"
 import { fetchTool } from "../src/tools/fetch.ts"
 import { findTool } from "../src/tools/find.ts"
 import { grepTool } from "../src/tools/grep.ts"
+import { readTool } from "../src/tools/read.ts"
 import { writeTool } from "../src/tools/write.ts"
+import { Sandbox } from "../src/utils/sandbox.ts"
 import { loadAgent, mockModel } from "./helpers.ts"
 
 const testWithRg = test.skipIf(!which("rg"))
@@ -149,7 +152,7 @@ test("network approvals reach fetch and new Bash policies for one turn", async (
   const agent = await loadAgent({
     allow,
     model: mockModel([request!, first!, stop!, second!, stop!]),
-    permissions: { preset: "strict", read: { allow: ["*"] } },
+    permissions: { preset: "readonly", read: { allow: ["*"] } },
     tools: [inspect],
   })
   await runWithTimeout(agent)
@@ -177,7 +180,7 @@ test.each([
     model: mockModel(
       callThenStop("request_permission", { desc: "Download docs", kind: "network", path })
     ),
-    permissions: { network: { deny: ["example.invalid"] }, preset: "strict" },
+    permissions: { network: { deny: ["example.invalid"] }, preset: "readonly" },
     tools: [],
   })
   await runWithTimeout(agent)
@@ -242,7 +245,7 @@ describe("real tools do not leave the agent stuck in running-tools", () => {
     const agent = await loadAgent({
       env: { ...process.env, ZALY_TEST_SHELL_ENV: "manual-shell-ok" },
       model: mockModel(callThenStop("bash", params)),
-      permissions: { preset: "strict" },
+      permissions: { preset: "readonly", read: { deny: ["."] } },
       tools: [bashTool],
     })
     const { result } = await agent.useTool<typeof bashTool>("bash", params, "User shell command", {
@@ -254,32 +257,41 @@ describe("real tools do not leave the agent stuck in running-tools", () => {
     expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
   })
 
-  test("strict Bash does not fall back to an unrestricted shell", async () => {
-    const agent = await loadAgent({
-      model: mockModel(callThenStop("bash", { command: "echo must-not-run" })),
-      permissions: { preset: "strict" },
-      tools: [bashTool],
+  test("readonly Bash does not fall back to an unrestricted shell when sandboxing is unavailable", async () => {
+    const unavailable = Object.getOwnPropertyDescriptor(Sandbox, "unavailable")!
+    Object.defineProperty(Sandbox, "unavailable", {
+      configurable: true,
+      get: () => "Test sandbox unavailable",
     })
-    await runWithTimeout(agent)
-    expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+    try {
+      const agent = await loadAgent({
+        model: mockModel(callThenStop("bash", { command: "echo must-not-run" })),
+        permissions: { preset: "readonly" },
+        tools: [bashTool],
+      })
+      await runWithTimeout(agent)
+      expect(lastToolPart(agent)?.error?.code).toBe("PERMISSION_DENIED")
+    } finally {
+      Object.defineProperty(Sandbox, "unavailable", unavailable)
+    }
   })
 
   test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
-    "Bash uses the SRT API for workspace isolation",
+    "Bash uses SRT for workspace/temp writes and read isolation",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "zaly-bash-sandbox-")))
       const cwd = join(root, "workspace")
       const outside = join(root, "outside.txt")
-      const blocked = join(root, "not-created.txt")
+      const tempFile = join(root, "temp-output.txt")
       try {
         mkdirSync(cwd)
         writeFileSync(outside, "outside-marker")
         writeFileSync(join(cwd, "private.txt"), "private-marker")
         const protectedFile = join(cwd, "protected file.txt")
         writeFileSync(protectedFile, "protected")
-        const blockedPaths = [blocked, blocked, ...[1, 2, 3].map((i) => `${blocked}.${i}`)]
+        const tempPaths = [tempFile, tempFile, ...[1, 2, 3].map((i) => `${tempFile}.${i}`)]
         const writes = await Promise.all(
-          blockedPaths.map(async (path) => `: > ${await shellQuote([path])}`)
+          tempPaths.map(async (path) => `: > ${await shellQuote([path])}`)
         )
         const command = [
           'printf "%s" "$ZALY_TEST_SHELL_ENV" > local.txt && cat local.txt',
@@ -301,31 +313,11 @@ describe("real tools do not leave the agent stuck in running-tools", () => {
         })
         await runWithTimeout(agent, 5000)
         const part = lastToolPart(agent)
-        if (process.platform === "linux") {
-          expect(part?.meta).toMatchObject({
-            possibleViolations: true,
-            violations: expect.arrayContaining([
-              expect.objectContaining({ line: `deny openat ${blocked}` }),
-              expect.objectContaining({ line: `deny openat ${protectedFile}` }),
-            ]),
-          })
-          expect(JSON.stringify(part?.meta)).not.toContain(`deny openat ${join(cwd, "local.txt")}`)
-          const report = Array.isArray(part?.content)
-            ? part.content.find((p) => p.type === "meta" && p.tag === "possible-sandbox-violations")
-            : undefined
-          if (report?.type !== "meta" || typeof report.data !== "string") {
-            throw new Error("Expected a sandbox violation summary")
-          }
-          const lines = report.data.split("\n")
-          expect(lines).toHaveLength(4)
-          expect(new Set(lines.slice(0, 3)).size).toBe(3)
-          expect(lines[3]).toMatch(/^\+\d+ more$/)
-        }
         const text = stripAnsi(justText(part?.content ?? ""))
         expect(text).toContain("workspace-ok\n$literal")
         expect(text).not.toContain("outside-marker")
         expect(text).not.toContain("private-marker")
-        expect(existsSync(blocked)).toBe(false)
+        expect(existsSync(tempFile)).toBe(true)
       } finally {
         rmSync(root, { force: true, recursive: true })
       }
@@ -538,7 +530,7 @@ test("fetch asks about the initial HTTPS destination under strict", async () => 
   const agent = await loadAgent({
     allow,
     model: mockModel(callThenStop("fetch", { url: "https://example.invalid/path" })),
-    permissions: { preset: "strict" },
+    permissions: { preset: "readonly" },
     tools: [fetchTool],
   })
   await runWithTimeout(agent)
@@ -559,7 +551,7 @@ test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
       model: mockModel(
         callThenStop("bash", { command: "curl -sS --max-time 2 http://example.invalid/" })
       ),
-      permissions: { preset: "strict", read: { allow: ["*"] } },
+      permissions: { preset: "readonly", read: { allow: ["*"] } },
       tools: [bashTool],
     })
     await runWithTimeout(agent, 5000)
@@ -587,7 +579,7 @@ test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
     const agent = await loadAgent({
       allow,
       model: mockModel([request!, first!, stop!, second!, stop!]),
-      permissions: { preset: "strict", read: { allow: ["*"] } },
+      permissions: { preset: "readonly", read: { allow: ["*"] } },
       tools: [bashTool],
     })
     await runWithTimeout(agent, 5000)
@@ -601,7 +593,7 @@ test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
 )
 
 describe("missing file grant confirmation", () => {
-  const outside = join(realpathSync(tmpdir()), "zaly-outside-workspace", ".env")
+  const outside = join(homedir(), "zaly-outside-workspace", ".env")
   test.each([
     { preset: "permissive", approve: undefined, runs: false },
     { preset: "permissive", approve: false, runs: false },
@@ -779,6 +771,260 @@ test.skipIf(process.env.ZALY_TEST_SRT !== "1")(
       )
     } finally {
       await agent.dispose()
+      rmSync(cwd, { force: true, recursive: true })
+    }
+  }
+)
+
+test.skipIf(process.platform === "win32" || process.env.ZALY_TEST_SRT !== "1")(
+  "permissive Bash allows cache/state writes but preserves credentials and explicit denies",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "zaly-cache-policy-")))
+    const cwd = join(root, "workspace")
+    const cache = join(root, "cache")
+    const state = join(root, "state")
+    const previous = {
+      XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
+      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+      ZALY_STATE: process.env.ZALY_STATE,
+    }
+    process.env.XDG_CACHE_HOME = cache
+    process.env.XDG_STATE_HOME = state
+    process.env.ZALY_STATE = join(state, "zaly")
+    const write = join(cache, "pkg/data")
+    const denied = join(cache, "private")
+    const outside = join(root, "settings.json")
+    const credential = join(state, "zaly/auth.json")
+    let agent: Agent | undefined
+    try {
+      mkdirSync(cwd)
+      mkdirSync(cache, { recursive: true })
+      mkdirSync(join(state, "zaly"), { recursive: true })
+      writeFileSync(denied, "protected")
+      writeFileSync(outside, "protected settings")
+      writeFileSync(credential, "{}")
+      const probe = [
+        `mkdir -p '${cache}/pkg'; printf cache > '${write}'`,
+        `mkdir -p '${state}/tool' '${state}/zaly'; printf state > '${state}/tool/state.json'`,
+        `if printf forbidden > '${denied}'; then exit 90; fi`,
+        `if printf forbidden > '${outside}'; then exit 91; fi`,
+        `if printf forbidden > '${credential}'; then exit 92; fi`,
+        "printf cache-check-ok",
+      ].join("\n")
+      agent = await loadAgent({
+        cwd,
+        permissions: { preset: "permissive", write: { deny: [denied, outside] } },
+        tools: [bashTool],
+        model: mockModel(callThenStop("bash", { command: probe })),
+      })
+      await runWithTimeout(agent, 5000)
+      expect(lastToolPart(agent)).toMatchObject({ meta: { code: 0 } })
+      expect(readFileSync(write, "utf8")).toBe("cache")
+      expect(readFileSync(join(state, "tool/state.json"), "utf8")).toBe("state")
+      expect(readFileSync(denied, "utf8")).toBe("protected")
+      expect(readFileSync(outside, "utf8")).toBe("protected settings")
+      expect(readFileSync(credential, "utf8")).toBe("{}")
+    } finally {
+      await agent?.dispose()
+      for (const key of ["XDG_CACHE_HOME", "XDG_STATE_HOME", "ZALY_STATE"] as const) {
+        if (previous[key] === undefined) delete process.env[key]
+        else process.env[key] = previous[key]
+      }
+      rmSync(root, { force: true, recursive: true })
+    }
+  }
+)
+
+test.skipIf(process.platform !== "darwin" || process.env.ZALY_TEST_SRT !== "1")(
+  "Bash receives grouped sandbox violations without changing enforcement",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "zaly-violation-groups-"))
+    const cwd = join(root, "workspace")
+    const denied = join(root, "denied")
+    let agent: Agent | undefined
+    try {
+      mkdirSync(cwd)
+      mkdirSync(denied)
+      const paths = ["cache-one", "cache-two", "cache-three"].map((name) => join(denied, name))
+      const command = paths.map((path) => `printf blocked > ${JSON.stringify(path)}`).join("\n")
+      agent = await loadAgent({
+        cwd,
+        permissions: { preset: "readonly" },
+        tools: [bashTool],
+        model: mockModel(callThenStop("bash", { command })),
+      })
+      await runWithTimeout(agent, 5000)
+      const result = lastToolPart(agent)
+      const meta = result?.meta as BashToolMeta | undefined
+      expect(meta?.code).not.toBe(0)
+      const grouped = meta?.violations?.find(({ line }) => line.endsWith(`${denied}/ — 3 files`))
+      expect(grouped).toBeDefined()
+      expect(
+        toParts(result?.content ?? "").some(
+          (part) =>
+            part.type === "meta" &&
+            part.tag === "sandbox-violations" &&
+            typeof part.data === "string" &&
+            part.data.includes(grouped!.line)
+        )
+      ).toBe(true)
+      for (const path of paths) expect(existsSync(path)).toBe(false)
+    } finally {
+      await agent?.dispose()
+      rmSync(root, { force: true, recursive: true })
+    }
+  }
+)
+
+test.skipIf(process.platform === "win32" || process.env.ZALY_TEST_SRT !== "1")(
+  "Unix sockets work while filesystem socket creation still respects write rules",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "zaly-unix-"))
+    const cwd = join(root, "workspace")
+    const allowed = join(cwd, "allowed")
+    const denied = join(cwd, "denied")
+    let agent: Agent | undefined
+    try {
+      mkdirSync(allowed, { recursive: true })
+      mkdirSync(denied)
+      const script = `
+const net = require('node:net');
+(async () => {
+  const path = ${JSON.stringify(join(allowed, "agent.sock"))};
+  const server = net.createServer(socket => socket.on('data', () => socket.end('pong')));
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path, resolve);
+  });
+  const response = await new Promise((resolve, reject) => {
+    let data = '';
+    const client = net.createConnection(path, () => client.write('ping'));
+    client.on('data', chunk => { data += chunk; });
+    client.once('end', () => resolve(data));
+    client.once('error', reject);
+  });
+  if (response !== 'pong') throw new Error('Socket round-trip failed');
+  await new Promise((resolve, reject) => {
+    const blocked = net.createServer();
+    blocked.once('error', error => {
+      if (['EACCES', 'EROFS'].includes(error.code)) resolve();
+      else reject(error);
+    });
+    blocked.listen(${JSON.stringify(join(denied, "blocked.sock"))}, () => {
+      blocked.close(() => reject(new Error('Socket was created in a denied directory')));
+    });
+  });
+  await new Promise(resolve => server.close(resolve));
+  console.log('unix-socket-ok');
+})().catch(error => { console.error(error); process.exit(1); });`
+      const command = await shellQuote([which("node")!, "-e", script])
+      agent = await loadAgent({
+        cwd,
+        permissions: {
+          preset: "readonly",
+          network: { deny: ["*"] },
+          write: { allow: [allowed], deny: [denied] },
+        },
+        tools: [bashTool],
+        model: mockModel(callThenStop("bash", { command })),
+      })
+      await runWithTimeout(agent, 5000)
+      const result = lastToolPart(agent)
+      expect(justText(result?.content ?? "")).toContain("unix-socket-ok")
+      expect(result?.meta).toMatchObject({ code: 0 })
+      expect(existsSync(join(denied, "blocked.sock"))).toBe(false)
+    } finally {
+      await agent?.dispose()
+      rmSync(root, { force: true, recursive: true })
+    }
+  }
+)
+
+test.skipIf(process.platform === "win32" || process.env.ZALY_TEST_SRT !== "1")(
+  "permissive Bash reuses host temporary files across runs and preserves explicit denies",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "zaly-bash-shared-temp-")))
+    const cwd = join(root, "workspace")
+    const temp = join(root, "temp")
+    const denied = join(temp, "private.txt")
+    const direct = join("/tmp", `${root.split("/").at(-1)}.txt`)
+    let agent: Agent | undefined
+    try {
+      mkdirSync(cwd)
+      mkdirSync(temp)
+      writeFileSync(denied, "protected")
+      const first = `printf kept > "$TMPDIR/kept.txt"; printf direct > ${await shellQuote([direct])}; printf '%s' "$TMPDIR"`
+      const second = [
+        'cat "$TMPDIR/kept.txt"',
+        `cat ${await shellQuote([direct])}`,
+        `if printf forbidden > ${await shellQuote([denied])}; then exit 90; fi`,
+      ].join("\n")
+      agent = await loadAgent({
+        cwd,
+        env: { ...process.env, TMPDIR: temp },
+        permissions: { preset: "permissive", write: { deny: [denied] } },
+        tools: [bashTool],
+        model: mockModel([
+          ...callThenStop("bash", { command: first }, "temp-first"),
+          ...callThenStop("bash", { command: second }, "temp-second"),
+        ]),
+      })
+      await runWithTimeout(agent, 5000)
+      expect(lastToolPart(agent)).toMatchObject({ meta: { code: 0 } })
+      expect(justText(lastToolPart(agent)?.content ?? "")).toContain(temp)
+      expect(readFileSync(join(temp, "kept.txt"), "utf8")).toBe("kept")
+      expect(readFileSync(direct, "utf8")).toBe("direct")
+      await runWithTimeout(agent, 5000)
+      expect(lastToolPart(agent)).toMatchObject({ meta: { code: 0 } })
+      expect(justText(lastToolPart(agent)?.content ?? "")).toContain("keptdirect")
+      expect(readFileSync(denied, "utf8")).toBe("protected")
+      await agent.dispose()
+      agent = undefined
+      expect(readFileSync(join(temp, "kept.txt"), "utf8")).toBe("kept")
+    } finally {
+      await agent?.dispose()
+      rmSync(direct, { force: true })
+      rmSync(root, { force: true, recursive: true })
+    }
+  }
+)
+
+test.skipIf(process.platform === "win32" || process.env.ZALY_TEST_SRT !== "1")(
+  "readonly tools can read session artifacts without special grants or Bash writes",
+  async () => {
+    // Put the session under home, outside cwd and the public temp mounts, so
+    // this verifies home/session reads need no allow-back masks or special grants.
+    const sessionDir = realpathSync(mkdtempSync(join(homedir(), ".zaly-session-access-")))
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "zaly-session-workspace-")))
+    const artifact = join(sessionDir, "bash/output.log")
+    let agent: Agent | undefined
+    try {
+      mkdirSync(join(sessionDir, "bash"))
+      writeFileSync(artifact, "session-output-marker")
+      const command = [
+        `cat ${await shellQuote([artifact])}`,
+        `if printf forbidden > ${await shellQuote([artifact])}; then exit 90; fi`,
+      ].join("\n")
+      agent = await loadAgent({
+        cwd,
+        session: { dir: sessionDir },
+        permissions: { preset: "readonly", read: { allow: ["."] } },
+        tools: [readTool, bashTool],
+        model: mockModel([
+          ...callThenStop("read", { path: artifact }, "read-artifact"),
+          ...callThenStop("bash", { command }, "cat-artifact"),
+        ]),
+      })
+      await runWithTimeout(agent, 5000)
+      expect(lastToolPart(agent)?.isError).not.toBe(true)
+      expect(justText(lastToolPart(agent)?.content ?? "")).toContain("session-output-marker")
+      await runWithTimeout(agent, 5000)
+      expect(lastToolPart(agent)).toMatchObject({ meta: { code: 0 } })
+      expect(justText(lastToolPart(agent)?.content ?? "")).toContain("session-output-marker")
+      expect(readFileSync(artifact, "utf8")).toBe("session-output-marker")
+    } finally {
+      await agent?.dispose()
+      rmSync(sessionDir, { force: true, recursive: true })
       rmSync(cwd, { force: true, recursive: true })
     }
   }

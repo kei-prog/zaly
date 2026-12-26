@@ -176,11 +176,10 @@ describe("ResourcePack", () => {
 
 test("config loading does not fall back to defaults for invalid permission rules", async () => {
   const dir = tmp()
-  writeFileSync(
-    join(dir, "config.json"),
-    JSON.stringify({ permissions: { deny: ["read(/private)"] } })
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ permissions: { read: { deny: [42] } } }))
+  await expect(ConfigFile.load(dir, "user", new Logger())).rejects.toThrow(
+    /config\.permissions\.read\.deny\.0/
   )
-  await expect(ConfigFile.load(dir, "user", new Logger())).rejects.toThrow(/permissions\/deny/)
 })
 
 test("permissions retain raw paths and combine lists across layers", async () => {
@@ -199,7 +198,7 @@ test("permissions retain raw paths and combine lists across layers", async () =>
     await manager.update({
       permissions: {
         network: { deny: ["blocked.example.com"] },
-        preset: "strict",
+        preset: "readonly",
         read: { deny: [".env"] },
         write: { allow: ["docs"], deny: ["private"] },
       },
@@ -439,4 +438,20 @@ test("resource ownership resolves roots and nested packs with directory boundari
   expect(manager.owner(join(userDir, "plugins", "entry.ts"))?.scope).toBe("user")
   expect(manager.owner(join(projectDir, "plugins", "entry.ts"))?.scope).toBe("project")
   expect(manager.owner(join(`${userDir}-other`, "plugins", "entry.ts"))).toBeUndefined()
+})
+
+test("loading a legacy strict config migrates it and emits a console warning", async () => {
+  const dir = tmp()
+  writeFileSync(
+    join(dir, "config.json"),
+    JSON.stringify({ permissions: { preset: "strict", read: { deny: ["private"] } } })
+  )
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+  try {
+    const file = await ConfigFile.load(dir, "user", new Logger())
+    expect(file.$.permissions).toEqual({ preset: "readonly", read: { deny: ["private"] } })
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('migrated to "readonly"'))
+  } finally {
+    warn.mockRestore()
+  }
 })

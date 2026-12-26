@@ -438,6 +438,8 @@ export type EditTool = typeof editTool;
 
 // @public (undocumented)
 export type EditToolMeta = FileMeta & {
+    adds?: number;
+    dels?: number;
     original: string;
 } & ({
     content: string;
@@ -497,6 +499,8 @@ export type FileMeta = {
     kind: "read" | "write" | "edit";
     full?: boolean;
     unchanged?: boolean;
+    adds?: number;
+    dels?: number;
 };
 
 // @public (undocumented)
@@ -626,7 +630,7 @@ export interface PermissionPreset {
 }
 
 // @public (undocumented)
-export type PermissionPresetName = "strict" | "readonly" | "permissive" | "yolo";
+export type PermissionPresetName = "readonly" | "permissive" | "yolo";
 
 // @public
 export interface PermissionRequest {
@@ -814,11 +818,9 @@ export type SessionSearchTool = typeof sessionSearchTool;
 
 // @public (undocumented)
 export type ShellPolicy = {
-    allowRead: readonly string[];
     allowWrite: readonly string[];
     denyRead: readonly string[];
     denyWrite: readonly string[];
-    readAll?: boolean;
     network?: PathRules;
     networkGrants?: readonly string[];
     askNetwork?: (destination: string) => Promise<boolean>;
@@ -1244,6 +1246,8 @@ export type WriteTool = typeof writeTool;
 // @public (undocumented)
 export type WriteToolMeta = FileMeta & {
     original?: string;
+    adds?: number;
+    dels?: number;
 };
 
 // (No @packageDocumentation comment for this package)

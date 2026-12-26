@@ -1,5 +1,5 @@
 import type { ResolvedConfig } from "@zaly/config"
-import type { ThemeKey } from "@zaly/tui"
+import type { AnyStyle, ThemeKey } from "@zaly/tui"
 import type { BoxStyle } from "@zaly/tui/widgets/box"
 import type { App } from "../app.ts"
 import type { LayoutItem, LayoutWidgets } from "./layout.ts"
@@ -133,6 +133,31 @@ const builtin = {
             return u !== undefined && u.input + u.output + u.cacheRead + u.cacheWrite > 0
           }),
         }
+      ),
+  },
+  vim: {
+    desc: "Vim mode indicator, hidden when disabled",
+    widget: ({ vim }) =>
+      text(
+        ({ style }) => {
+          const styles: Record<string, AnyStyle> = {
+            c: "primary",
+            d: "error",
+            insert: "primary",
+            normal: "success",
+            operator: "accent",
+            visual: "info",
+          }
+          const mode = vim?.mode ?? "normal"
+          let s = styles[mode]
+          let m = mode as string
+          if (mode === "operator") {
+            s = styles[vim?.operator?.keys ?? "op"] ?? s
+            m = vim?.operator?.desc ?? "operator"
+          }
+          return style.add(s).inverse(` ${m.toUpperCase()} `)
+        },
+        { visible: memo(() => !!vim && vim.mode !== "insert") }
       ),
   },
   zaly: {

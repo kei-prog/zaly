@@ -8,10 +8,11 @@ import { toolRegistry } from "../../agent/src/tools/registry.ts"
 import { appActions } from "../../cli/src/app/actions.ts"
 import { Cli, mainCommand } from "../../cli/src/cli.ts"
 import { modelsCommand } from "../../cli/src/commands/models.ts"
+import { Actions } from "../../tui/src/input/actions.ts"
 import { defaultActions } from "../../tui/src/input/defaults.ts"
 import { pluginReference } from "./docs-plugin.ts"
 import { settingsReference } from "./docs-settings.ts"
-import { widgetReferences } from "./docs-widgets.ts"
+import { actionBindings, widgetReferences } from "./docs-widgets.ts"
 import { workspace } from "./utils.ts"
 
 export { schemaType, settingsReference } from "./docs-settings.ts"
@@ -50,10 +51,12 @@ export async function referencePages(): Promise<Record<string, string>> {
     commands.push("")
   }
   const keys = ["| Action | Keys | Description |", "| --- | --- | --- |"]
-  for (const [id, action] of Object.entries(actions).toSorted(([a], [b]) => a.localeCompare(b))) {
-    const bindings = typeof action.keys === "string" ? [action.keys] : action.keys
-    if (!bindings?.length) continue
-    keys.push(`| ${code(id)} | ${bindings.map(code).join(", ")} | ${cell(action.desc ?? "")} |`)
+  const actionCatalog = new Actions()
+  actionCatalog.register(actions)
+  for (const action of actionCatalog.list().toSorted((a, b) => a.id.localeCompare(b.id))) {
+    const bindings = actionBindings(action)
+    if (!bindings.length) continue
+    keys.push(`| ${code(action.id)} | ${bindings.join(", ")} | ${cell(action.desc ?? "")} |`)
   }
   const flags: string[] = []
   for (const [name, command] of [

@@ -15,6 +15,9 @@
             "items": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/definitions/ActionKeySpec"
           }
         ]
       }
@@ -76,22 +79,22 @@
       "description": "Backend configuration for the web search tool."
     },
     "ui": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-2457-3685-src_types.ts-2451-3685-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-2865-4102-src_types.ts-2859-4102-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
     },
     "skills": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3695-3971-src_types.ts-3685-3971-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4112-4388-src_types.ts-4102-4388-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
     },
     "commands": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4011-4270-src_types.ts-3971-4270-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-713995114889%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4428-4687-src_types.ts-4388-4687-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-785595114889%3E%3E"
     },
     "compaction": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4284-4969-src_types.ts-4270-4969-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4701-5386-src_types.ts-4687-5386-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
     },
     "masking": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4980-5720-src_types.ts-4969-5720-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5397-6137-src_types.ts-5386-6137-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
     },
     "permissions": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-5735-6015-src_types.ts-5720-6015-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6152-6432-src_types.ts-6137-6432-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
     },
     "packs": {
       "type": "array",
@@ -108,10 +111,13 @@
       "description": "Resource configuration for zaly."
     },
     "bash": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6217-6335-src_types.ts-6209-6335-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6650-6768-src_types.ts-6642-6768-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
     },
     "system": {
-      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6410-6608-src_types.ts-6335-6608-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-71391472311933%3E%3E"
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-6843-7041-src_types.ts-6768-7041-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-78551472311933%3E%3E"
+    },
+    "vim": {
+      "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-7048-7308-src_types.ts-7041-7308-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
     },
     "mcp": {
       "type": "object",
@@ -125,6 +131,42 @@
     }
   },
   "definitions": {
+    "ActionKeySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "normal": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "insert": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "visual": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "operator": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "AcpAgentConfig": {
       "type": "object",
       "properties": {
@@ -190,11 +232,11 @@
       ],
       "additionalProperties": false
     },
-    "Simplify<DeepPartial<structure-src_types.ts-2457-3685-src_types.ts-2451-3685-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-2865-4102-src_types.ts-2859-4102-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "mode": {
+        "renderer": {
           "type": "string",
           "enum": [
             "scrollback",
@@ -202,15 +244,22 @@
           ],
           "description": "Terminal display mode. Scrollback preserves terminal history/search; fullscreen uses an alternate screen with a fixed footer."
         },
-        "copyOnSelect": {
-          "type": "boolean"
+        "views": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/Simplify%3CDeepPartial%3CStreamView%3E%3E"
+          },
+          "properties": {}
         },
-        "collapsedTools": {
+        "viewCycle": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Tools whose result body should be hidden in the UI."
+          "description": "Order of views cycled with Ctrl+o. The first view is the default"
+        },
+        "copyOnSelect": {
+          "type": "boolean"
         },
         "images": {
           "type": "boolean",
@@ -219,10 +268,6 @@
         "listHeight": {
           "type": "number",
           "description": "Maximum number of visible rows in selection lists, like pickers and autocomplete."
-        },
-        "reasoning": {
-          "type": "boolean",
-          "description": "Whether to show the reasoning trace in the UI."
         },
         "theme": {
           "type": "string",
@@ -254,7 +299,7 @@
           "description": "Maximum number of visible rows in the session tree."
         },
         "footer": {
-          "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-3609-3660-src_types.ts-3597-3660-src_types.ts-2457-3685-src_types.ts-2451-3685-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139%3E%3E"
+          "$ref": "#/definitions/Simplify%3CDeepPartial%3Cstructure-src_types.ts-4026-4077-src_types.ts-4014-4077-src_types.ts-2865-4102-src_types.ts-2859-4102-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855%3E%3E"
         },
         "header": {
           "type": "array",
@@ -264,6 +309,62 @@
         }
       },
       "description": "Simplify a type by flattening its properties."
+    },
+    "Simplify<DeepPartial<StreamView>>": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/definitions/WidgetMode"
+        },
+        "reasoning": {
+          "$ref": "#/definitions/StreamMode"
+        },
+        "tool": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/StreamMode"
+          }
+        },
+        "message": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/StreamMode"
+          }
+        },
+        "session:custom": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/StreamMode"
+          }
+        },
+        "session:state": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/StreamMode"
+          }
+        }
+      },
+      "description": "Simplify a type by flattening its properties."
+    },
+    "WidgetMode": {
+      "type": "string",
+      "enum": [
+        "compact",
+        "preview",
+        "full"
+      ]
+    },
+    "StreamMode": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/WidgetMode"
+        },
+        {
+          "type": "string",
+          "const": "hidden"
+        }
+      ]
     },
     "ShikiSelection": {
       "anyOf": [
@@ -346,7 +447,7 @@
         "vitesse-light"
       ]
     },
-    "Simplify<DeepPartial<structure-src_types.ts-3609-3660-src_types.ts-3597-3660-src_types.ts-2457-3685-src_types.ts-2451-3685-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-4026-4077-src_types.ts-4014-4077-src_types.ts-2865-4102-src_types.ts-2859-4102-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -365,7 +466,7 @@
       },
       "description": "Simplify a type by flattening its properties."
     },
-    "Simplify<DeepPartial<structure-src_types.ts-3695-3971-src_types.ts-3685-3971-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-4112-4388-src_types.ts-4102-4388-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -384,7 +485,7 @@
       },
       "description": "Simplify a type by flattening its properties."
     },
-    "Simplify<DeepPartial<structure-src_types.ts-4011-4270-src_types.ts-3971-4270-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-713995114889>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-4428-4687-src_types.ts-4388-4687-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-785595114889>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -403,7 +504,7 @@
       },
       "description": "Simplify a type by flattening its properties."
     },
-    "Simplify<DeepPartial<structure-src_types.ts-4284-4969-src_types.ts-4270-4969-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-4701-5386-src_types.ts-4687-5386-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -438,7 +539,7 @@
       },
       "description": "Simplify a type by flattening its properties."
     },
-    "Simplify<DeepPartial<structure-src_types.ts-4980-5720-src_types.ts-4969-5720-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-5397-6137-src_types.ts-5386-6137-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -465,7 +566,7 @@
       },
       "description": "Simplify a type by flattening its properties."
     },
-    "Simplify<DeepPartial<structure-src_types.ts-5735-6015-src_types.ts-5720-6015-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-6152-6432-src_types.ts-6137-6432-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -495,7 +596,6 @@
     "PermissionPresetName": {
       "type": "string",
       "enum": [
-        "strict",
         "readonly",
         "permissive",
         "yolo"
@@ -571,7 +671,7 @@
       },
       "description": "Ordered globs: last matching rule wins; a leading ! excludes."
     },
-    "Simplify<DeepPartial<structure-src_types.ts-6217-6335-src_types.ts-6209-6335-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-7139>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-6650-6768-src_types.ts-6642-6768-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -585,7 +685,7 @@
       },
       "description": "Simplify a type by flattening its properties."
     },
-    "Simplify<DeepPartial<structure-src_types.ts-6410-6608-src_types.ts-6335-6608-src_types.ts-1364-6610-src_types.ts-1334-6610-src_types.ts-0-71391472311933>>": {
+    "Simplify<DeepPartial<structure-src_types.ts-6843-7041-src_types.ts-6768-7041-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-78551472311933>>": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -609,6 +709,80 @@
             "type": "string"
           },
           "description": "Package manager command used for npm packs."
+        }
+      },
+      "description": "Simplify a type by flattening its properties."
+    },
+    "Simplify<DeepPartial<structure-src_types.ts-7048-7308-src_types.ts-7041-7308-src_types.ts-1772-7310-src_types.ts-1742-7310-src_types.ts-0-7855>>": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether to enable Vim keybindings across inputs. Defaults to false."
+        },
+        "extras": {
+          "type": "boolean",
+          "description": "Enable optional QOL mappings. Defaults to true."
+        },
+        "opt": {
+          "$ref": "#/definitions/Simplify%3CDeepPartial%3Cdef-alias-_vim_types.ts-3761-4428-_vim_types.ts-0-45041180806772%3E%3E"
+        }
+      },
+      "description": "Simplify a type by flattening its properties."
+    },
+    "Simplify<DeepPartial<def-alias-_vim_types.ts-3761-4428-_vim_types.ts-0-45041180806772>>": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autoindent": {
+          "type": "boolean",
+          "description": "Copy leading indentation for newlines and opened lines."
+        },
+        "leader": {
+          "type": "string"
+        },
+        "clipboard": {
+          "type": "string",
+          "enum": [
+            "",
+            "unnamedplus"
+          ],
+          "description": "Route unqualified register operations to the internal unnamed register or +."
+        },
+        "initialmode": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "insert"
+          ],
+          "description": "Initial mode for newly attached views; changing this does not change existing modes."
+        },
+        "wrap": {
+          "type": "boolean"
+        },
+        "linebreak": {
+          "type": "boolean",
+          "description": "Prefer word boundaries when wrapping is enabled."
+        },
+        "tabwidth": {
+          "type": "number"
+        },
+        "shiftwidth": {
+          "type": "number",
+          "description": "Indentation columns; zero uses the target view's tab width."
+        },
+        "expandtab": {
+          "type": "boolean"
+        },
+        "shiftround": {
+          "type": "boolean"
+        },
+        "joinspaces": {
+          "type": "boolean"
+        },
+        "timeoutlen": {
+          "type": "number"
         }
       },
       "description": "Simplify a type by flattening its properties."

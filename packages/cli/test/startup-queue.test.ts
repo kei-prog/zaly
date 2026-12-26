@@ -52,10 +52,11 @@ function createStubApp(opts: {
     cwd: process.cwd(),
     footer: structuredClone(defaultSettings.ui.footer),
     header: structuredClone(defaultSettings.ui.header),
-    mode: "preview",
     scroll: { below: 0, offset: 0, total: 0 },
     startup: { ready: {} },
     status: opts.ready ? "ready" : "loading",
+    view: "preview",
+    views: structuredClone(defaultSettings.ui.views),
     working: !opts.ready,
   })
 
@@ -136,7 +137,7 @@ test("composer validates and queues plain messages and non-immediate slash comma
     canQueueStartupSubmit: true,
     ready: false,
   })
-  const composer = createComposer(app)
+  const composer = await createComposer(app)
   void composer.ui
 
   // Plain messages validate cleanly during startup and are held in the startup queue.
@@ -203,7 +204,7 @@ test("composer.submit awaits async slash actions before returning so queued foll
     { default: false }
   )
 
-  const composer = createComposer(app)
+  const composer = await createComposer(app)
   void composer.ui
 
   await composer.submit({ attachments: [], value: "/new" })
@@ -229,7 +230,7 @@ test("app.stop cancels startup queue before touching an unloaded agent", () => {
 
 test("appUi renders a compact queued indicator above the composer only while startup submits are queued", async () => {
   const { app, queue, widgets } = createStubApp({ canQueueStartupSubmit: true, ready: false })
-  const composer = createComposer(app)
+  const composer = await createComposer(app)
   const { dispose, root } = createRoot((d) => ({
     dispose: d,
     root: appUi({ app, composer, widgets }),

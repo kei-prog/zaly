@@ -1,6 +1,7 @@
 import type { SessionNode } from "@zaly/agent/session"
 import type { Message, ToolResultPart } from "@zaly/ai"
-import type { BubbleProp, BubbleStyle, WidgetMode } from "@zaly/plugin"
+import type { StreamMode } from "@zaly/config"
+import type { BubbleProp, BubbleStyle } from "@zaly/plugin"
 import type { Accessor, Node, Setter } from "@zaly/tui"
 import type { Props, WidgetFactory } from "@zaly/tui/widgets/widget"
 import type { App } from "./app.ts"
@@ -13,7 +14,7 @@ import { widget } from "@zaly/tui/widgets/widget"
 import { getCopyHistory } from "./copy-history.ts"
 import { assistantMessage } from "./widgets/assistant.ts"
 import { bubble } from "./widgets/bubble.ts"
-import { reasoningMessage, shouldShowReasoning } from "./widgets/reasoning.ts"
+import { reasoningMessage } from "./widgets/reasoning.ts"
 import { toolCall, ToolView } from "./widgets/tool.ts"
 import { userMessage } from "./widgets/user.ts"
 
@@ -25,7 +26,6 @@ export type MessageWidgets = {
 }
 
 export type MessageWidgetsOpts = {
-  joinPrevious?: boolean
   cwd?: string | ((message: Message) => string | undefined)
   pending?: boolean
   results?: ReadonlyMap<string, ToolResultPart>
@@ -46,48 +46,12 @@ export function indexToolResults(
   return results
 }
 
-/** Classify the last displayed block without resolving any widget factories. */
-export function endsCompact(message: Message, previous: boolean, reasoning: boolean): boolean {
-  if (message.meta?.visible === false) return previous
-  // Background task notifications and internal markers don't add transcript blocks.
-  if (
-    message.role === "system" &&
-    message.kind === "task" &&
-    Array.isArray(message.content) &&
-    message.content.some((part) => part.type === "meta" && part.tag === "task")
-  )
-    return previous
-  if (
-    message.role === "system" &&
-    !message.kind &&
-    Array.isArray(message.content) &&
-    message.content.length === 1 &&
-    message.content[0].type === "meta" &&
-    (message.content[0].tag === "context-pressure" || message.content[0].tag === "heartbeat")
-  )
-    return previous
-  // A custom renderer may replace the whole message. Conservatively start a new run.
-  if (message.kind || message.role === "user" || message.role === "system") return false
-  if (message.role !== "assistant") return previous
-  for (const part of toParts(message.content)) {
-    if (part.type === "text" && part.text !== "") previous = false
-    else if (
-      part.type === "tool-call" ||
-      (part.type === "reasoning" && part.text !== "" && reasoning)
-    )
-      previous = true
-  }
-  return previous
-}
-
 export function messageWidgets(
   messages: readonly Message[],
   app: App,
   opts: MessageWidgetsOpts = {}
 ): MessageWidgets[] {
-  const reasoning = shouldShowReasoning(app)
   const copyHistory = getCopyHistory(app)
-  let joinPrevious = opts.joinPrevious ?? false
   const ret: MessageWidgets[] = []
   const results = opts.results ?? indexToolResults(messages)
 
@@ -98,7 +62,6 @@ export function messageWidgets(
     const [pending, setPending] = opts.pending ? signal(true) : []
     const kind = m.kind ?? (m.role === "system" ? "system" : undefined)
     if (m.role === "user" || (kind && app.ctx.widgets.get("message", { kind, role: m.role }))) {
-      joinPrevious = false
       const [message, setMessage] = signal(m)
       const copy =
         m.role === "user" || m.role === "assistant"
@@ -134,7 +97,7 @@ export function messageWidgets(
                     return message()
                   },
                   get mode() {
-                    return app.state.mode
+                    return app.getMode("message", currentKind)
                   },
                 },
               })()
@@ -160,11 +123,9 @@ export function messageWidgets(
       })
     } else if (m.role === "assistant") {
       const parts = toParts(m.content)
-      if (kind) joinPrevious = false
       const widgets = parts
         .map((part, partIndex) => {
           if (part.type === "text" && part.text !== "") {
-            joinPrevious = false
             const copy = copyHistory?.reserve("assistant", `${m.id}:text:${partIndex}`)
             if (copy) copyHistory?.attach(copy, () => part.text)
             return () => {
@@ -175,26 +136,14 @@ export function messageWidgets(
               }
               return node
             }
-          } else if (part.type === "reasoning" && part.text !== "" && reasoning) {
-            const join = joinPrevious
-            joinPrevious = true
-            return () =>
-              reasoningMessage({
-                content: part.text,
-                cwd,
-                join,
-                mode: memo(() => app.state.mode),
-                pending,
-              })
+          } else if (part.type === "reasoning" && part.text !== "") {
+            return () => reasoningMessage({ content: part.text, cwd, pending }, app)
           } else if (part.type === "tool-call") {
-            const join = joinPrevious
-            joinPrevious = true
             return () =>
               toolCall(
                 new ToolView({
                   call: part,
                   cwd: cwd ?? process.cwd(),
-                  join,
                   pending,
                   result: results.get(part.id),
                 }),
@@ -203,7 +152,6 @@ export function messageWidgets(
           }
         })
         .filter((w) => w !== undefined)
-      if (kind) joinPrevious = false
       if (widgets.length > 0)
         ret.push({
           id: m.id,
@@ -236,7 +184,7 @@ function sessionNodeProps<T extends SessionNode<"custom" | "state">>(node: T, ap
   return {
     kind: node.kind,
     get mode() {
-      return app.state.mode
+      return app.getMode(`session:${node.type}`, node.kind)
     },
     node,
   }
@@ -268,7 +216,7 @@ export function sessionNodeWidgets(
 
   function render<N extends SessionNode<"custom" | "state">>(
     record: N,
-    factory: StreamFactory<{ readonly node: N; mode: WidgetMode }> | undefined
+    factory: StreamFactory<{ readonly node: N; mode: StreamMode }> | undefined
   ) {
     return factory && customWidget({ factory, pending, props: sessionNodeProps(record, app) })
   }
@@ -293,6 +241,7 @@ function customWidget<P extends Props>(opts: {
   return () => {
     const ret = bubble(
       {
+        hidden: memo(() => props.mode === "hidden"),
         pending: opts.pending,
         style: memo(() => {
           if (style) return typeof style === "function" ? style(props) : style

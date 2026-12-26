@@ -9,6 +9,582 @@ import { dirname, join } from "node:path"
 const packages = ["shared", "ai", "tui", "config", "plugin", "agent"]
 for (const pkg of packages) await import(`@zaly/${pkg}`)
 
+const {
+  TextBuffer,
+  BufferView,
+  configureEditing,
+  preparePaste,
+  pasteText,
+  createRenderer,
+  defaultInputController,
+} = await import("@zaly/tui")
+const plainBuffer = new TextBuffer("")
+const plainView = new BufferView(plainBuffer)
+configureEditing(plainView, () => ({ pasteMaxLines: 1 }))
+assert.equal(typeof preparePaste(plainView, "one\ntwo"), "object")
+pasteText(plainView, "one\ntwo")
+assert.equal(plainBuffer.objects.length, 1)
+pasteText(plainView, "one\ntwo")
+assert.equal(plainBuffer.text, "one\ntwo")
+assert.equal(plainBuffer.objects.length, 0)
+plainView.remove()
+const {
+  Vim,
+  nextWord,
+  registerBuiltins,
+  defaultVimOpt,
+  registerExtras,
+  vimKeys: parseVimKeys,
+} = await import("@zaly/tui/vim")
+const { canonical, keyMatches } = await import("@zaly/tui/keys")
+assert.equal(canonical("C-H"), "ctrl-shift-h")
+assert.equal(canonical("Ctrl-Escape"), "ctrl-esc")
+assert.equal(canonical("D-h"), "meta-h")
+assert.deepEqual(parseVimKeys("<M-h><A-h><D-h><C-H>"), [
+  "meta-h",
+  "alt-h",
+  "meta-h",
+  "ctrl-shift-h",
+])
+const metaEvent = { name: "h", alt: false, ctrl: false, shift: false, meta: true }
+assert.equal(keyMatches(metaEvent, "Super-h"), true)
+assert.equal(keyMatches(metaEvent, "Meta-h"), true)
+assert.equal(keyMatches(metaEvent, "Alt-h"), false)
+const { input: createInput } = await import("@zaly/tui/widgets/input")
+const field = createInput({ value: "draft" })
+assert(field.buffer instanceof TextBuffer)
+assert(field.view instanceof BufferView)
+assert.equal("on" in field.buffer, false)
+assert.equal("emit" in field.buffer, false)
+assert.equal("on" in field.view, false)
+assert.equal("emit" in field.view, false)
+assert.equal(typeof defaultInputController.key, "function")
+const clearHighlight = field.view.highlight(
+  { start: { line: 0, column: 0 }, end: { line: 0, column: 3 } },
+  { style: (style) => style.primary.bold }
+)
+assert.equal(field.view.highlights.length, 1)
+clearHighlight()
+assert.equal(field.view.highlights.length, 0)
+field.buffer.insert("!")
+assert.equal(field.text, "draft!")
+field.undo()
+assert.equal(field.text, "draft")
+field.buffer.select(0, 5)
+field.buffer.insert("new")
+assert.equal(field.text, "new")
+
+const vim = new Vim({ opt: { initialmode: "normal" } })
+const controller = vim.controller()
+field.controller = controller
+field.replace("one two", 0)
+function vimKeys(adapter, keys) {
+  for (const token of Array.isArray(keys) ? keys : parseVimKeys(keys)) {
+    const event = {
+      alt: false,
+      ctrl: false,
+      meta: false,
+      name: token,
+      pattern: token,
+      shift: false,
+      stopped: false,
+      text: token.length === 1 ? token : undefined,
+      stop() {
+        this.stopped = true
+      },
+    }
+    adapter.capture(event, field.view)
+    if (!event.stopped) adapter.key?.(event, field.view)
+  }
+}
+vimKeys(controller, "dw")
+assert.equal(field.text, "two")
+field.undo()
+assert.equal(field.text, "one two")
+vimKeys(controller, '"ayiw')
+field.replace("X", 0)
+vimKeys(controller, '"ap')
+assert.equal(field.text, "Xone")
+const clipboardVim = new Vim({
+  opt: { clipboard: "unnamedplus", initialmode: "normal" },
+  clipboard: { read: () => "clipboard", write() {} },
+})
+const clipboardController = clipboardVim.controller()
+field.controller = clipboardController
+field.replace("X", 0)
+vimKeys(clipboardController, "p")
+await clipboardVim.waitForIdle()
+assert.equal(field.text, "Xclipboard")
+assert.equal(typeof field.readClipboard, "function")
+const clipboardImage = {
+  type: "image",
+  format: "png",
+  data: new Uint8Array([1]),
+  path: "/tmp/image.png",
+}
+const richClipboardVim = new Vim({
+  opt: { clipboard: "unnamedplus", initialmode: "normal" },
+  clipboard: {
+    read: () => ({ lines: [[{ type: "object", id: 0, data: clipboardImage }]] }),
+    write() {},
+  },
+})
+const richClipboardController = richClipboardVim.controller()
+field.controller = richClipboardController
+field.replace("X", 0)
+vimKeys(richClipboardController, "p")
+await richClipboardVim.waitForIdle()
+assert.equal(field.text, "X[Image #1]")
+assert.deepEqual(field.consume(), { value: "X", attachments: [clipboardImage] })
+field.controller = controller
+controller.focus(field.view)
+assert.equal(typeof registerBuiltins, "function")
+const extrasVim = new Vim({ opt: { initialmode: "normal" } })
+const extrasController = extrasVim.controller()
+registerExtras(extrasVim)
+field.controller = extrasController
+extrasController.focus(field.view)
+field.replace("one", 0)
+vimKeys(extrasController, '"ayiw')
+for (const keys of ["zo", "zO"]) {
+  const pasted = "a\nb\nc\nd\ne\nf"
+  field.buffer.load("")
+  field.paste(pasted)
+  field.buffer.cursor = 0
+  assert.match(field.text, /\[Pasted text #\d+ \+6 lines\]/)
+  vimKeys(extrasController, keys)
+  assert.equal(field.text, pasted)
+  assert.equal(extrasVim.mode, "normal")
+  field.undo()
+  assert.match(field.text, /\[Pasted text #\d+ \+6 lines\]/)
+}
+extrasVim.opt.expandtab = true
+extrasVim.opt.shiftwidth = 2
+for (const [keys, indent] of [
+  ["]p", 2],
+  ["[p", 2],
+  [">p", 4],
+  [">P", 4],
+  ["<lt>p", 0],
+  ["<lt>P", 0],
+]) {
+  field.replace("  target", 0)
+  vimKeys(extrasController, `"a${keys}`)
+  const pasted = `${" ".repeat(indent)}one`
+  assert.equal(
+    field.text,
+    keys === "[p" || keys.endsWith("P") ? `${pasted}\n  target` : `  target\n${pasted}`
+  )
+  vimKeys(extrasController, "u")
+  assert.equal(field.text, "  target")
+}
+field.replace("abc", 1)
+vimKeys(extrasController, "[<space>")
+assert.equal(field.text, "\nabc")
+assert.equal(field.buffer.cursor, 2)
+vimKeys(extrasController, "]<space>")
+assert.equal(field.text, "\nabc\n")
+assert.equal(field.buffer.cursor, 2)
+field.controller = controller
+controller.focus(field.view)
+extrasVim.opt.expandtab = false
+extrasVim.opt.shiftwidth = 0
+field.replace("one\ntwo\n\nthree", 0)
+vimKeys(controller, '""yip')
+const paragraphRegister = await vim.getRegister('"')
+assert.equal(paragraphRegister.text, "one\ntwo\n")
+vimKeys(controller, "}")
+assert.equal(field.buffer.cursor, 8)
+field.replace("one\n", 0)
+vimKeys(controller, '""yap')
+const finalParagraphRegister = await vim.getRegister('"')
+assert.equal(finalParagraphRegister.text, "one\n\n")
+field.replace("abcdef", 1)
+vimKeys(controller, "3rX")
+await vim.waitForIdle()
+assert.equal(field.text, "aXXXef")
+vimKeys(controller, "u")
+assert.equal(field.text, "abcdef")
+field.replace("one two three", 0)
+vimKeys(controller, "dw.")
+assert.equal(field.text, "three")
+field.replace("one two", 0)
+vimKeys(controller, "iX<esc>w.")
+assert.equal(field.text, "Xone Xtwo")
+field.replace("abcdef", 1)
+vimKeys(controller, "vll<esc>gv")
+assert.deepEqual(field.buffer.selection, { anchor: 1, head: 4 })
+assert.equal(field.buffer.cursor, 3)
+vimKeys(controller, "o")
+assert.deepEqual(field.buffer.selection, { anchor: 4, head: 1 })
+vimKeys(controller, ["esc"])
+field.replace("One. Two. Three.", 0)
+vimKeys(controller, ")")
+assert.equal(field.buffer.cursor, 5)
+vimKeys(controller, '""yis')
+const sentenceRegister = await vim.getRegister('"')
+assert.equal(sentenceRegister.text, "Two.")
+vimKeys(controller, "das")
+assert.equal(field.text, "One. Three.")
+field.replace("a(b(c)d)e", 1)
+vimKeys(controller, "%")
+assert.equal(field.buffer.cursor, 7)
+vimKeys(controller, "d%")
+assert.equal(field.text, "ae")
+field.replace("one\ntwo\nthree", 1)
+vimKeys(controller, "100%")
+assert.equal(field.buffer.cursor, 9)
+field.replace("one two", 5)
+vimKeys(controller, "ge")
+assert.equal(field.buffer.cursor, 2)
+field.replace("one  \n two  ", 0)
+vimKeys(controller, "2g_")
+assert.equal(field.buffer.cursor, 9)
+vimKeys(controller, "3|")
+assert.equal(field.buffer.cursor, 8)
+field.replace("a,b,c", 0)
+vimKeys(controller, "f,;")
+await vim.waitForIdle()
+assert.equal(field.buffer.cursor, 3)
+vim.map("Q", () => ({ find: "t" }))
+field.replace("a,b,c", 0)
+vimKeys(controller, "Q,;")
+await vim.waitForIdle()
+assert.equal(field.buffer.cursor, 2)
+field.replace("abcdefgh\n12345678", 1)
+field.view.configure({ width: 4 })
+vimKeys(controller, "gj")
+assert.equal(field.buffer.cursor, 5)
+vimKeys(controller, "gk")
+assert.equal(field.buffer.cursor, 1)
+const registry = new Vim({ opt: { initialmode: "normal", leader: "," } })
+registry.map("<leader>w", nextWord)
+const mappedController = registry.controller()
+field.controller = mappedController
+field.buffer.replace("one two", 0)
+vimKeys(mappedController, ",w")
+assert.equal(field.buffer.cursor, 4)
+registry.focus = field.view
+assert.equal(registry.focus, field.view)
+assert.equal(registry.mode, "normal")
+vimKeys(mappedController, "d")
+assert.deepEqual(registry.operator, { keys: "d", desc: "Delete" })
+mappedController.blur(field.view)
+assert.equal(registry.operator, undefined)
+mappedController.focus(field.view)
+vimKeys(mappedController, "o")
+assert.equal(field.buffer.text, "one two\n")
+assert.equal(registry.mode, "insert")
+vimKeys(mappedController, ["esc"])
+assert.equal(field.buffer.cursor, 8)
+vimKeys(mappedController, "u")
+assert.equal(field.buffer.text, "one two")
+const namedRegister = await vim.getRegister("a")
+assert.equal(namedRegister?.text, "one")
+assert.equal(registry.opt.initialmode, "normal")
+assert.equal(defaultVimOpt.clipboard, "")
+assert.equal(defaultVimOpt.initialmode, "normal")
+assert.equal(defaultVimOpt.leader, "\\")
+assert.equal(defaultVimOpt.tabwidth, 8)
+assert.equal(defaultVimOpt.shiftwidth, 8)
+const optModule = await import("@zaly/tui/vim/opt")
+assert.equal(optModule.defaultVimOpt.tabwidth, 8)
+assert.equal(typeof optModule.validateVimOpt, "function")
+assert.equal(registry.controller().viewOptions.wrap, "char")
+registry.opt.linebreak = true
+assert.equal(registry.controller().viewOptions.wrap, "word")
+registry.opt.linebreak = false
+assert.equal(registry.controller().viewOptions.wrap, "char")
+registry.opt.wrap = false
+assert.equal(registry.controller().viewOptions.wrap, "none")
+registry.opt.wrap = true
+registry.opt.linebreak = true
+const mapLifetime = new AbortController()
+registry.map("q", "j", { mode: ["n", "v"], signal: mapLifetime.signal })
+assert.equal(
+  registry.maps.some((map) => map.keys === "q"),
+  true
+)
+mapLifetime.abort()
+assert.equal(
+  registry.maps.some((map) => map.keys === "q"),
+  false
+)
+registry.g.smoke = true
+registry.b(field.buffer).smoke = "buffer"
+registry.w(field.view).smoke = "view"
+assert.equal(registry.g.smoke, true)
+assert.equal(registry.b(field.buffer).smoke, "buffer")
+assert.equal(registry.w(field.view).smoke, "view")
+registry.map(
+  "q",
+  async (ctx) => {
+    const character = await ctx.api.getchar(ctx.view)
+    if (character === undefined) return
+    const at = ctx.buf.text.indexOf(character, ctx.offset + 1)
+    if (at !== -1) ctx.api.move(ctx.view, ctx.buf.positionAt(at), { inclusive: true })
+  },
+  { mode: ["n", "o"] }
+)
+field.replace("a,b,c", 0)
+vimKeys(mappedController, "dq,")
+await registry.waitForIdle()
+assert.equal(field.text, "b,c")
+vimKeys(mappedController, ".")
+await registry.waitForIdle()
+assert.equal(field.text, "c")
+registry.map(
+  "q",
+  async (ctx) => {
+    await Promise.resolve()
+    ctx.api.move(ctx.view, ctx.buf.positionAt(ctx.offset + ctx.count))
+  },
+  { mode: ["n", "o"] }
+)
+field.replace("abcd", 0)
+vimKeys(mappedController, "dq")
+await registry.waitForIdle()
+assert.equal(field.text, "bcd")
+vimKeys(mappedController, ".")
+await registry.waitForIdle()
+assert.equal(field.text, "cd")
+registry.opt.expandtab = true
+registry.opt.shiftwidth = 2
+field.replace("one\ntwo\nthree", 0)
+vimKeys(mappedController, ">>j.")
+await registry.waitForIdle()
+assert.equal(field.text, "  one\n  two\nthree")
+vimKeys(mappedController, "u")
+assert.equal(field.text, "  one\ntwo\nthree")
+field.replace("one\n two\nthree", 0)
+vimKeys(mappedController, "3J")
+assert.equal(field.text, "one two three")
+vimKeys(mappedController, "u")
+assert.equal(field.text, "one\n two\nthree")
+vimKeys(mappedController, "gJ")
+assert.equal(field.text, "one two\nthree")
+field.replace("one two", 0)
+vimKeys(mappedController, "gUiww.")
+await registry.waitForIdle()
+assert.equal(field.text, "ONE TWO")
+vimKeys(mappedController, "u")
+assert.equal(field.text, "ONE two")
+field.replace("Abc", 0)
+vimKeys(mappedController, "3~")
+assert.equal(field.text, "aBC")
+field.replace("", 0)
+vimKeys(mappedController, "iabc")
+registry.api.breakUndo(field.view)
+assert.equal(registry.mode, "insert")
+assert.equal(field.buffer.cursor, 3)
+vimKeys(mappedController, "def<esc>u")
+assert.equal(field.text, "abc")
+vimKeys(mappedController, "u")
+assert.equal(field.text, "")
+vimKeys(mappedController, "<ctrl-r><ctrl-r>")
+assert.equal(field.text, "abcdef")
+assert.equal(field.buffer.cursor, 3)
+field.replace("", 0)
+vimKeys(mappedController, "iabc<ctrl-g>udef<esc>u")
+assert.equal(field.text, "abc")
+registry.map(
+  ",",
+  (ctx) => {
+    ctx.api.insert(ctx.buf, ",")
+    ctx.api.breakUndo(ctx.view)
+  },
+  { mode: "i" }
+)
+field.replace("", 0)
+vimKeys(mappedController, "ione,two<esc>u")
+assert.equal(field.text, "one,")
+field.replace("one\ntwo\nthree", 1)
+assert.equal(registry.api.moveLines(field.view, 1), true)
+assert.equal(field.text, "two\none\nthree")
+assert.deepEqual(field.buffer.positionAt(field.buffer.cursor), { column: 1, line: 1 })
+vimKeys(mappedController, "kVj")
+assert.equal(registry.api.moveLines(field.view, 1), true)
+assert.equal(field.text, "three\ntwo\none")
+assert.equal(registry.mode, "visual")
+assert.deepEqual(field.buffer.selection, { anchor: 6, head: 13 })
+vimKeys(mappedController, "<esc>u")
+assert.equal(field.text, "two\none\nthree")
+vimKeys(mappedController, "u")
+assert.equal(field.text, "one\ntwo\nthree")
+field.replace("<one <two> >", 7)
+vimKeys(mappedController, "yi<lt>")
+const angleYank = await registry.getRegister()
+assert.equal(angleYank?.text, "two")
+vimKeys(mappedController, "2di>")
+assert.equal(field.text, "<>")
+vimKeys(mappedController, "u")
+const removeYankExtras = registerExtras(registry)
+field.replace("'aa' [bb]", 2)
+vimKeys(mappedController, "yiq")
+const quoteYank = await registry.getRegister()
+assert.equal(quoteYank?.text, "aa")
+field.replace("([one])", 3)
+vimKeys(mappedController, "yib")
+const bracketYank = await registry.getRegister()
+assert.equal(bracketYank?.text, "one")
+vimKeys(mappedController, "cibX<esc>")
+assert.equal(field.text, "([X])")
+field.replace("one two", 5)
+vimKeys(mappedController, "yiw")
+assert.equal(field.buffer.cursor, 5)
+const retainedYank = await registry.getRegister()
+assert.equal(retainedYank?.text, "two")
+field.replace("one\ntwo", 1)
+vimKeys(mappedController, "Vjy")
+assert.equal(field.buffer.cursor, 5)
+assert.equal(registry.mode, "normal")
+removeYankExtras()
+registry.opt.tabwidth = 4
+registry.opt.expandtab = true
+registry.opt.autoindent = true
+field.replace("abc", 3)
+registry.api.insertTab(field.view)
+assert.equal(field.text, "abc ")
+field.view.configure({ tabWidth: 2, expandTab: false })
+registry.opt.tabwidth = 8
+field.replace("x", 1)
+registry.api.insertTab(field.view)
+assert.equal(field.text, "x\t")
+assert.equal(field.view.tabWidth, 2)
+field.view.configure({ tabWidth: undefined, expandTab: undefined })
+assert.equal(field.view.tabWidth, 8)
+field.replace("  one", 5)
+registry.api.insertNewline(field.view)
+assert.equal(field.text, "  one\n  ")
+registry.opt.autoindent = false
+field.replace("  one", 5)
+registry.api.insertNewline(field.view)
+assert.equal(field.text, "  one\n")
+vimKeys(mappedController, "oX<esc>")
+assert.equal(field.text, "  one\n\nX")
+field.replace("one two", 0)
+vimKeys(mappedController, "vllsX<esc>u")
+assert.equal(field.text, "one two")
+mappedController.unmount(field.view)
+registry.focus = undefined
+const richBuffer = new TextBuffer()
+richBuffer.insertObject({ name: "asset" })
+const richFragment = richBuffer.extract()
+richBuffer.insertFragment(richFragment)
+assert.equal(richBuffer.length, 2)
+assert.deepEqual(
+  richBuffer.objects.map(({ object }) => object.id),
+  [1, 2]
+)
+richBuffer.undo()
+assert.equal(richBuffer.objects.length, 1)
+assert(Object.isFrozen(richBuffer.lines))
+const signalView = new BufferView(richBuffer)
+registry.attach(signalView)
+signalView.remove()
+assert.equal(signalView.signal.aborted, true)
+assert.equal(richBuffer.signal.aborted, false)
+richBuffer.remove()
+assert.equal(richBuffer.signal.aborted, true)
+
+const globalInputRenderer = await createRenderer({
+  hookSignals: false,
+  stdin: { isTTY: false, on() {}, off() {} },
+  stdout: {
+    isTTY: false,
+    columns: 80,
+    rows: 24,
+    write() {
+      return true
+    },
+  },
+})
+const inheritedA = createInput().mount(globalInputRenderer.mountCtx("ui"))
+const inheritedB = createInput().mount(globalInputRenderer.mountCtx("overlay"))
+try {
+  const sharedVim = new Vim({ opt: { initialmode: "insert" } })
+  registerExtras(sharedVim)
+  globalInputRenderer.input.controllerFactory = () => sharedVim.controller()
+  assert.notEqual(inheritedA.controller, defaultInputController)
+  assert.notEqual(inheritedA.controller, inheritedB.controller)
+  inheritedB.focus()
+  assert.equal(sharedVim.focus, inheritedB.view)
+  assert.equal(inheritedA.mode, "insert")
+  assert.equal(inheritedB.mode, "insert")
+  let modeHits = 0
+  const modeOff = globalInputRenderer.actions.bind({
+    id: "mode.probe",
+    fn: () => modeHits++,
+    normal: ["q"],
+  })
+  const modeKey = {
+    name: "q",
+    pattern: "q",
+    text: "q",
+    alt: false,
+    ctrl: false,
+    meta: false,
+    shift: false,
+    stopped: false,
+    stop() {
+      this.stopped = true
+    },
+  }
+  globalInputRenderer.input.dispatch({ type: "key", event: modeKey })
+  assert.equal(modeHits, 0)
+  sharedVim.api.setMode(inheritedA.view, "normal")
+  assert.equal(inheritedA.mode, "normal")
+  globalInputRenderer.input.dispatch({ type: "key", event: modeKey })
+  assert.equal(modeHits, 0)
+  inheritedA.focus()
+  globalInputRenderer.input.dispatch({ type: "key", event: modeKey })
+  assert.equal(modeHits, 1)
+  sharedVim.api.setMode(inheritedA.view, "insert")
+  globalInputRenderer.input.dispatch({ type: "key", event: modeKey })
+  assert.equal(modeHits, 1)
+  assert.equal(globalInputRenderer.actions.dispatch("mode.probe"), true)
+  assert.equal(modeHits, 2)
+  assert.equal(globalInputRenderer.actions.get("mode.probe").keys, undefined)
+  assert.deepEqual(globalInputRenderer.actions.get("mode.probe").vim, { normal: ["q"] })
+  modeOff()
+  const { select: createSelect } = await import("@zaly/tui/widgets/select")
+  const navigation = createSelect({ items: [{ text: "one" }, { text: "two" }] })
+    .bind(inheritedA)
+    .mount(globalInputRenderer.mountCtx("overlay"))
+  try {
+    inheritedA.buffer.load("one\ntwo", 0)
+    sharedVim.api.setMode(inheritedA.view, "normal")
+    globalInputRenderer.input.dispatch({ type: "key", event: { ...modeKey, name: "j", text: "j" } })
+    assert.equal(navigation.active, 1)
+    assert.equal(inheritedA.buffer.cursor, 0)
+  } finally {
+    navigation.unmount()
+  }
+  inheritedA.buffer.load("abc", 2)
+  sharedVim.api.setMode(inheritedA.view, "insert")
+  globalInputRenderer.input.dispatch({
+    type: "key",
+    event: { ...modeKey, name: "right", text: undefined },
+  })
+  assert.equal(inheritedA.buffer.cursor, 3)
+  globalInputRenderer.input.dispatch({ type: "key", event: { ...modeKey, name: "X", text: "X" } })
+  assert.equal(inheritedA.text, "abcX")
+  inheritedA.controller = defaultInputController
+  assert.equal(inheritedA.mode, undefined)
+  assert.equal(inheritedA.controller, defaultInputController)
+  inheritedA.controller = undefined
+  assert.notEqual(inheritedA.controller, defaultInputController)
+  globalInputRenderer.input.controllerFactory = undefined
+  assert.equal(inheritedA.controller, defaultInputController)
+  assert.equal(inheritedB.controller, defaultInputController)
+} finally {
+  inheritedA.unmount()
+  inheritedB.unmount()
+  inheritedA.buffer.remove()
+  inheritedB.buffer.remove()
+  globalInputRenderer.stop()
+}
+
 const { createMcpTools } = await import("@zaly/agent/mcp")
 assert.equal(typeof createMcpTools, "function")
 
@@ -91,6 +667,14 @@ const { Logger } = await import("@zaly/shared/logger")
 const config = await loadConfig({ cwd: process.cwd(), logger: new Logger() })
 assert.equal(config.$.keymap.test, "shift-a", "Packed config did not normalize keymaps")
 assert.equal(config.$.ui.shiki, "auto")
+assert.equal(config.$.vim.extras, true)
+assert.equal(config.$.vim.opt.clipboard, "unnamedplus")
+assert.equal(config.$.vim.opt.wrap, true)
+assert.equal(config.$.vim.opt.linebreak, true)
+assert.equal(config.$.vim.opt.shiftround, true)
+assert.equal(config.$.vim.opt.shiftwidth, 2)
+assert.equal(config.$.vim.opt.tabwidth, 2)
+assert.equal(config.$.vim.opt.timeoutlen, 300)
 assert.equal(config.$.bash.env.ZALY_TEST_KEY, "packed-env")
 assert.equal(config.models.$.local.models[0].id, "test", "Packed model validation failed")
 assert.equal(config.state.$.lastModel, "local/test", "Packed state validation failed")
@@ -205,11 +789,11 @@ const { input } = await import("@zaly/tui/widgets/input")
 const undoDraft = input({ value: "draft" })
 undoDraft.replace("changed", 2)
 undoDraft.undo()
-assert.equal(undoDraft.state.value, "draft")
-assert.equal(undoDraft.state.cursor, 5)
+assert.equal(undoDraft.text, "draft")
+assert.equal(undoDraft.buffer.cursor, 5)
 undoDraft.redo()
-assert.equal(undoDraft.state.value, "changed")
-assert.equal(undoDraft.state.cursor, 2)
+assert.equal(undoDraft.text, "changed")
+assert.equal(undoDraft.buffer.cursor, 2)
 undoDraft.replace("")
 undoDraft.paste("long pasted content\n".repeat(6))
 undoDraft.actions["input.deleteCharBack"]()
@@ -310,6 +894,7 @@ try {
       })
       if (!result.ok) throw result.error
       try {
+        assert.equal(result.plugin.api.ui.execAction("app.view", { view: "compact" }), false)
         const sessionApi = result.plugin.api.session
         assert.equal(sessionApi.id, facadeSession.id)
         assert.equal(sessionApi.workspace, process.cwd())

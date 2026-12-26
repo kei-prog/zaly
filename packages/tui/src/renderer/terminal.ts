@@ -7,7 +7,7 @@
  * escape sequences through the helpers exposed below.
  */
 
-import { inspect } from "node:util"
+import { stripTextAnchors } from "@zaly/shared/ansi"
 
 export interface TerminalWriter {
   readonly columns: number
@@ -26,6 +26,9 @@ export interface TerminalReader {
   resume?: () => void
   pause?: () => void
 }
+
+export type CursorStyle = "block" | "bar" | "underline"
+export type TerminalCursor = { row: number; col: number; style: CursorStyle }
 
 export type TerminalProgress = "inactive" | "progress" | "loading" | "error" | "paused"
 type ProgressState = {
@@ -68,6 +71,8 @@ export class Terminal {
   readonly #hookSignals: boolean
 
   #started = false
+  #cursorVisible = false
+  #cursorStyle?: CursorStyle
   #keyboardMode?: "kitty" | "extended"
   #reserveBottom: number
   #mouse = false
@@ -141,6 +146,8 @@ export class Terminal {
   start(): void {
     if (this.#started) return
     this.#started = true
+    this.#cursorVisible = false
+    this.#cursorStyle = undefined
     this.#writeProgress("progress", 0)
     this.#writeProgress("inactive")
 
@@ -179,14 +186,6 @@ export class Terminal {
         this.stop()
         process.exit(0)
       }
-      const onCrash = (err: unknown): void => {
-        this.stop()
-        const insp = process.versions.bun ? Bun.inspect : inspect
-        process.stdout.write("", () => {
-          process.stdout.write(insp(err, { colors: true }))
-        })
-      }
-      process.once("uncaughtException", onCrash)
       process.once("SIGINT", bye)
       process.once("SIGTERM", bye)
       const onExit = (): void => this.stop()
@@ -195,7 +194,6 @@ export class Terminal {
         process.off("SIGINT", bye)
         process.off("SIGTERM", bye)
         process.off("exit", onExit)
-        process.off("uncaughtException", onCrash)
       }
     }
   }
@@ -251,12 +249,14 @@ export class Terminal {
       // and any half-painted stream rows from an in-flight render that
       // was killed mid-paint (crash path). Scrollback is unaffected.
       this.write(
-        `${CSI}?1007l${CSI}?1006l${CSI}?1002l${CSI}?1000l${CSI}?1004l${CSI}?2004l${CSI}?2031l${CSI}?7h${CSI}?25h`
+        `${CSI}?1007l${CSI}?1006l${CSI}?1002l${CSI}?1000l${CSI}?1004l${CSI}?2004l${CSI}?2031l${CSI}?7h${CSI}0 q${CSI}?25h`
       )
       if (this.#altScreen) this.write(`${CSI}?1049l`)
     } finally {
       this.#keyboardMode = undefined
       this.#started = false
+      this.#cursorVisible = true
+      this.#cursorStyle = undefined
     }
 
     if (this.#stdin?.isTTY && typeof this.#stdin.setRawMode === "function") {
@@ -344,7 +344,7 @@ export class Terminal {
   /** Low-level write. Use escape helpers + this to emit sequences. */
   write(s: string): void {
     if (!this.#started) return
-    this.#stdout.write(s)
+    this.#stdout.write(stripTextAnchors(s))
   }
 
   #write(s: string): void {
@@ -380,6 +380,31 @@ export class Terminal {
     if (this.#pendingTransmits.length === 0) return
     this.#stdout.write(this.#pendingTransmits.join(""))
     this.#pendingTransmits.length = 0
+  }
+
+  /** Hide the editing cursor while painting or when its anchor is not visible. */
+  hideCursor(): void {
+    if (!this.#started || !this.#cursorVisible) return
+    this.write(`${CSI}?25l`)
+    this.#cursorVisible = false
+  }
+
+  /** Restore the editing cursor after all output, or hide it when no target is visible. */
+  setCursor(cursor?: TerminalCursor): void {
+    if (!this.#started) return
+    if (!cursor) {
+      this.hideCursor()
+      return
+    }
+    let output = this.moveTo(cursor.row, cursor.col)
+    if (this.#cursorStyle !== cursor.style) {
+      const shape = { bar: 6, block: 2, underline: 4 }[cursor.style]
+      output += `${CSI}${shape} q`
+      this.#cursorStyle = cursor.style
+    }
+    if (!this.#cursorVisible) output += `${CSI}?25h`
+    this.#cursorVisible = true
+    this.write(output)
   }
 
   /** Absolute cursor move (1-based). */

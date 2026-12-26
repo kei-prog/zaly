@@ -1,6 +1,6 @@
 {
   "name": "@zaly/plugin",
-  "version": "0.13.0",
+  "version": "0.17.0",
   "description": "Plugin-facing API and loader helpers for zaly.",
   "keywords": [
     "api",
@@ -62,7 +62,7 @@
     "jiti": "^2.7.0"
   },
   "peerDependencies": {
-    "typebox": "^1.4.9"
+    "typebox": "^1.4.10"
   },
   "engines": {
     "bun": ">=1.4.5",

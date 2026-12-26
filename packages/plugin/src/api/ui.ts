@@ -1,8 +1,8 @@
 import type { Tool } from "@zaly/ai"
 import type { ArgsOpts } from "@zaly/shared/args"
-import type { Action, KeyBinding, Theme } from "@zaly/tui"
+import type { ActionSpec, KeyBinding, Theme } from "@zaly/tui"
 import type { ConfirmProps, InputProps } from "@zaly/tui/services/dialog"
-import type { NotifProps } from "@zaly/tui/services/notifier"
+import type { NotifHandle, NotifProps } from "@zaly/tui/services/notifier"
 import type { PickOpts } from "@zaly/tui/services/picker"
 import type { Overlay, OverlayState } from "@zaly/tui/widgets/overlay"
 import type { Option } from "@zaly/tui/widgets/select"
@@ -13,10 +13,12 @@ import type {
   AppState,
   CustomWidgets,
   SessionNodeWidget,
+  StreamView,
   StreamWidget,
   ToolWidget,
 } from "../types.ts"
 
+import { defaultSettings } from "@zaly/config"
 import { readonly } from "@zaly/shared"
 import { TerminalApi } from "./terminal.ts"
 import { ThemesApi } from "./themes.ts"
@@ -77,10 +79,11 @@ export class UiApi {
       state = {
         busy,
         cwd: this.#plugin.api.agent.cwd,
-        mode: "preview",
         scroll: { below: 0, offset: 0, total: 0 },
         startup: { ready: {} },
         status,
+        view: this.#host.config.$.ui.viewCycle[0],
+        views: structuredClone(this.#host.config.$.ui.views),
         working: busy,
       }
     }
@@ -100,6 +103,30 @@ export class UiApi {
   /** Return `true` for yes, `false` for no, or `undefined` if dismissed or unavailable. */
   async confirm(opts: string | ConfirmProps): Promise<boolean | undefined> {
     return this.#host.dialog?.confirm(opts)
+  }
+
+  get view(): StreamView & { name: string } {
+    this.#plugin.assertLoaded()
+    for (const name of [this.state.view, this.#host.config.$.ui.viewCycle[0]]) {
+      const view = this.state.views[name]
+      if (view) return { ...view, name }
+    }
+    return { ...defaultSettings.ui.views.preview, name: "preview" }
+  }
+
+  set view(value: string | (StreamView & { name: string })) {
+    this.#plugin.assertActive()
+    if (!this.interactive) return
+    const state = this.#plugin.host.state
+    if (!state) return
+    const name = typeof value === "string" ? value : value.name
+    if (typeof value !== "string") {
+      const { name: _, ...view } = value
+      state.views = { ...state.views, [name]: view }
+    }
+    if (!Object.hasOwn(state.views, name) || !state.views[name])
+      throw new Error(`View does not exist: \`${name}\``)
+    state.view = name
   }
 
   /**
@@ -134,10 +161,25 @@ export class UiApi {
   }
 
   /**
-   * Send a notification titled `Plugin <name>` unless a title is supplied.
-   * Returns an overlay when displayed in the UI, or nothing when logged instead.
+   * Execute an action by ID, using the current focus as its target.
+   * Returns whether a handler was found, not the handler's result or completion.
+   * Requires an active plugin; returns false without a terminal renderer.
    */
-  notify(msg: TextContent, opts?: NotifProps): Overlay | void {
+  execAction(action: string, args?: Record<string, unknown>): boolean {
+    this.#plugin.assertActive()
+    return (
+      this.#host.renderer?.actions.dispatch(action, {
+        args: args ? { $: "", _: [], ...args } : undefined,
+        source: "plugin",
+      }) ?? false
+    )
+  }
+
+  /**
+   * Send a notification titled `Plugin <name>` unless a title is supplied.
+   * Returns a closable notification handle in the UI, or nothing when logged instead.
+   */
+  notify(msg: TextContent, opts?: NotifProps): NotifHandle | void {
     return this.#host.notify(msg, { title: `Plugin ${this.#plugin.name}`, ...opts })
   }
 
@@ -160,7 +202,7 @@ export class UiApi {
    *
    * @returns A function that unregisters the action early.
    */
-  registerAction<T extends ArgsOpts = ArgsOpts>(action: Action<T>): () => void {
+  registerAction<T extends ArgsOpts = ArgsOpts>(action: ActionSpec<T>): () => void {
     this.#plugin.assertActive()
     if (!this.#host.renderer) return () => {}
     const off = this.#host.renderer.actions.register([action])

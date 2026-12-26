@@ -6,11 +6,11 @@ import type { BubbleType } from "./widgets/bubble.ts"
 
 import { reasoningLevels } from "@zaly/ai"
 import { prettyPath } from "@zaly/shared"
+import { fitAnsi, stringWidth } from "@zaly/shared/ansi"
 import { maxLogLevel } from "@zaly/shared/logger"
-import { defineAction } from "@zaly/tui"
+import { defineAction, inspect } from "@zaly/tui"
 import { getCopyHistory } from "./copy-history.ts"
 import { bubble } from "./widgets/bubble.ts"
-import { shouldShowReasoning } from "./widgets/reasoning.ts"
 
 export type AppAction = keyof ReturnType<typeof appActions>
 
@@ -550,6 +550,7 @@ export function appActions({ app }: { app: App }) {
 
         await openPicker()
       },
+      insert: [],
       keys: ["ctrl-y"],
     },
     "app.copySelection": {
@@ -579,7 +580,7 @@ export function appActions({ app }: { app: App }) {
       desc: "Show or hide the keyboard shortcut help overlay.",
       fn: async () => {
         const { help } = await import("./widgets/help.ts")
-        app.ctx.info(help(app.actions))
+        app.ctx.info(help(app.actions, { vim: app.vim !== undefined }))
       },
     },
     "app.login": defineAction({
@@ -634,7 +635,9 @@ export function appActions({ app }: { app: App }) {
       cmd: "scroll-bottom",
       desc: "Scroll to the bottom of the message history.",
       fn: () => app.renderer.stream.scrollBottom(),
+      insert: ["<C-Down>"],
       keys: ["end", "ctrl-down"],
+      normal: ["<C-Down>"],
     },
     "app.scroll-down": {
       desc: "Scroll down in the message history.",
@@ -655,7 +658,9 @@ export function appActions({ app }: { app: App }) {
       cmd: "scroll-top",
       desc: "Scroll to the top of the message history.",
       fn: () => app.renderer.stream.scrollTop(),
+      insert: ["<C-Up>"],
       keys: ["home", "ctrl-up"],
+      normal: ["<C-Up>"],
     },
     "app.scroll-up": {
       desc: "Scroll up in the message history.",
@@ -676,6 +681,7 @@ export function appActions({ app }: { app: App }) {
         } catch {}
       },
       keys: ["esc"],
+      normal: ["<Esc>"],
     },
     "app.suspend": {
       desc: "Suspend zaly to the shell; run fg to resume (Unix only).",
@@ -693,55 +699,47 @@ export function appActions({ app }: { app: App }) {
         await pickTheme(app)
       },
     },
-    "app.thinking": defineAction({
-      args: {
-        mode: {
-          desc: "toggle, on, off, show, or hide",
-          positional: true,
-          type: "string",
-        },
-        save: {
-          desc: "Also save as default in user config.json",
-          short: "s",
-          type: "boolean",
-        },
-      },
-      cmd: "thinking",
-      desc: "Show or hide agent thinking / reasoning messages.",
-      fn: async ({ args }) => {
-        const currentlyOn = shouldShowReasoning(app)
-        const rawMode = args?.mode?.trim().toLowerCase()
-        let enable: boolean
-        if (!rawMode || rawMode === "toggle") {
-          enable = !currentlyOn
-        } else if (rawMode === "on" || rawMode === "show") {
-          enable = true
-        } else if (rawMode === "off" || rawMode === "hide" || rawMode === "hidden") {
-          enable = false
+    "app.view": {
+      cmd: "view",
+      desc: "Cycle through the stream views",
+      fn: async (action) => {
+        let next: string | undefined
+        if (action.key) {
+          const views = app.$.ui.viewCycle
+          if (views.length) next = views[(views.indexOf(app.state.view) + 1) % views.length]
         } else {
-          app.notify(
-            `Unknown thinking option \`${rawMode}\`. Use \`toggle\`, \`on\`, \`off\`, \`show\`, or \`hide\`.`,
-            { level: "warn" }
-          )
-          return
+          const items = Object.entries(app.state.views)
+            .filter(([, view]) => !!view)
+            .map(([name, view]) => ({
+              desc: inspect(view, { colors: true, indent: 0, style: app.renderer.ctx.style }),
+              name,
+              text: name,
+              view,
+            }))
+          const labelWidth = Math.max(...items.map((i) => stringWidth(i.name))) + 2
+          const sel = await app.pick({
+            active: items.findIndex((i) => i.name === app.state.view),
+            items,
+            render: (item, ctx) => {
+              const ret: string[] = []
+              ret.push(fitAnsi(ctx.style.optionName(item.name), labelWidth))
+              ret.push(
+                ctx.style.dim(inspect(item.view, { colors: true, indent: 0, style: ctx.style }))
+              )
+              return ret.join(" ")
+            },
+          })
+          if (sel) next = sel.name
         }
-        app.setShowReasoning(enable)
-        const saveDefault = args?.save === true
-        if (saveDefault) {
-          await app.ctx.config.update({ ui: { reasoning: enable } }, "user")
-        }
-        const suffix = saveDefault ? " (saved as default)" : " (this session)"
-        app.notify(
-          enable
-            ? `Thinking messages **shown**${suffix}.`
-            : `Thinking messages **hidden**${suffix}.`,
-          { level: "info" }
-        )
+        if (!next || next === app.state.view) return
+
+        app.state.view = next
+        app.notify(() => `- **view:** \`${app.state.view}\``, {
+          id: "widget-mode",
+          level: "info",
+          title: "Widget View",
+        })
       },
-    }),
-    "app.widget-mode": {
-      desc: "Toggle between compact and preview widget display modes.",
-      fn: () => (app.state.mode = app.state.mode === "preview" ? "compact" : "preview"),
       keys: ["ctrl-o"],
     },
     "composer.edit": {
@@ -759,6 +757,7 @@ export function appActions({ app }: { app: App }) {
       cmd: "history",
       desc: "Browse and pick from recent composer inputs.",
       fn: () => void app.composer.pickHistory(),
+      insert: ["<C-r>"],
       keys: ["ctrl-r"],
     },
     "config.edit": defineAction({

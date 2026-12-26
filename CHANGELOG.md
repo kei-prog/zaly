@@ -1,5 +1,161 @@
 # Changelog
 
+## [0.17.0](https://github.com/folke/zaly/compare/v0.16.2...v0.17.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **tui:** Input.state.value and Input.state.cursor are removed. Read input.text or input.buffer.text, use input.buffer.cursor, and edit through input or buffer methods. Initial value and cursor constructor options remain supported.
+
+### 🚀 Enhancements
+
+* **plugin:** add ui.execAction ([0cf7088](https://github.com/folke/zaly/commit/0cf70887a14eaaaaef35aae8a154550d6ca50432))
+* **plugin:** expose Vim options through api.vim.opt ([d976d58](https://github.com/folke/zaly/commit/d976d58fc52b34ec0c2a20cf5e2ad36b366237d6))
+* **tui:** add Alt-J/K line-moving extras ([8fbd344](https://github.com/folke/zaly/commit/8fbd34486b62d5b9de3848a867b541388e0ab514))
+* **tui:** add app-wide Vim editing ([d12b041](https://github.com/folke/zaly/commit/d12b0414be2fba29d4071edcdd045d05103705fd))
+* **tui:** add explicit Vim undo breakpoints ([062c96d](https://github.com/folke/zaly/commit/062c96d012b8976a4a126755dc7b56f1b3f84566))
+* **tui:** add Neovim Normal editing shortcuts ([37adc21](https://github.com/folke/zaly/commit/37adc2133dfed58e378926f39c2ddfa35331b683))
+* **tui:** add Neovim word-end and logical-line motions ([6bcbbff](https://github.com/folke/zaly/commit/6bcbbff110ca60d02faf4e8ba97e876ad7e99e67))
+* **tui:** add view-local range highlights and yank flashes ([76fb68e](https://github.com/folke/zaly/commit/76fb68e836a3d641327548f3048982ade9d26632))
+* **tui:** add Vim indentation, joins, and case operators ([71d759a](https://github.com/folke/zaly/commit/71d759a36f1b9899a6b10448d0fc704d762fd4b9))
+* **tui:** expand pasted text with Vim fold bindings ([6b93a6e](https://github.com/folke/zaly/commit/6b93a6e0b5e96becbd1c8a7ac7c88c5ecb8d3881))
+* **tui:** implement Neovim character replacement ([6a397e8](https://github.com/folke/zaly/commit/6a397e8cda72230eca7400afff9711e2e63796b0))
+* **tui:** implement Neovim character-find motions ([0811890](https://github.com/folke/zaly/commit/0811890fc9e66a9cf11277471024ff6d7fcf9856))
+* **tui:** implement Neovim paragraph motions and objects ([b25e51c](https://github.com/folke/zaly/commit/b25e51cfcab3541a0c867397bef65c1bdaaaed4f))
+* **tui:** implement Neovim percent matching and line jumps ([901e1ff](https://github.com/folke/zaly/commit/901e1ffe38b38a35324fd0c0fac8880c22842fef))
+* **tui:** implement Neovim sentence motions and text objects ([10f6335](https://github.com/folke/zaly/commit/10f63350411baa53a57eed089c92b80d248a74b7))
+* **tui:** implement semantic Vim dot-repeat ([3bd9617](https://github.com/folke/zaly/commit/3bd961763a6fdea605ab337289430f46e0d24ebb))
+* **tui:** refine Vim QOL extras ([1e44b59](https://github.com/folke/zaly/commit/1e44b5943e30afe250a71fb6b46f83b705de607a))
+* **tui:** restore Vim Visual selections and swap endpoints ([9ecee90](https://github.com/folke/zaly/commit/9ecee90cfdb5a623bc4dd92b8d3897c7ba7729b5))
+* **tui:** separate Vim builtins and QOL extras ([a5fe7ad](https://github.com/folke/zaly/commit/a5fe7ade6d5bd980d45e1aeae0a513fe067d0878))
+* **tui:** support mode-aware action bindings ([3cd8e46](https://github.com/folke/zaly/commit/3cd8e468c7f69f25300c0d223767c0b6f8d30429))
+* **tui:** unify live view and Vim editing policy ([20cf1f3](https://github.com/folke/zaly/commit/20cf1f3a99091f612bd9feda32eee2f14e9fa144))
+* **vim:** add angle and combined text objects ([c4ca844](https://github.com/folke/zaly/commit/c4ca844d86ad564487f1e0ed846bb98b25247e0f))
+* **vim:** keep the caret in place when yanking with extras ([5c30576](https://github.com/folke/zaly/commit/5c3057696001b9d6b395ffd3156c6298b41d9c34))
+* **vim:** unify action mappings and native editing ([2d82e49](https://github.com/folke/zaly/commit/2d82e49bb739259fd8dd0b58471a5ea47303bef7))
+* **vim:** unify options, config, and mapping lifetimes ([d53d691](https://github.com/folke/zaly/commit/d53d691598dadcf420687bd517f2400c7f42260d))
+
+
+### 🩹 Fixes
+
+* **cli:** centralize process error logging ([ae42322](https://github.com/folke/zaly/commit/ae423223a70b8b0a6f16546fd32af5230bbe0ece))
+* **cli:** footer mode now uses correct style for operator pending mode ([07da6c5](https://github.com/folke/zaly/commit/07da6c5f34859206984fd571eec12faf13985e42))
+* **dev:** generate pnpm workspace only while packing releases ([23bdc92](https://github.com/folke/zaly/commit/23bdc922a1baf8a473f3b1be4d0c915047057b7e))
+* **tui:** always clear input on completing an action ([482754a](https://github.com/folke/zaly/commit/482754a425ae69d358c208626880dc183a49f919))
+* **tui:** implement Neovim Visual delete and put behavior ([079a23f](https://github.com/folke/zaly/commit/079a23f98b2f9a4b84d8a2324381ffebcf596b9f))
+* **tui:** keep aligned blank paste rows empty ([d68afd4](https://github.com/folke/zaly/commit/d68afd488e1d1e51b856a0075110240e22257aca))
+* **tui:** match Neovim text-object selection semantics ([e445f63](https://github.com/folke/zaly/commit/e445f6366b2aa6a1a35f37697d013b658c3fe4b5))
+* **tui:** match Neovim word and linewise boundaries ([00913ce](https://github.com/folke/zaly/commit/00913ce65ff50ba2103756096f156c3145790bf2))
+* **tui:** preserve clipboard attachments in Vim puts ([94aa2eb](https://github.com/folke/zaly/commit/94aa2ebc26c6e3563a62d9e99053719de49fe731))
+* **tui:** restore complete input drafts after pickers ([813fb77](https://github.com/folke/zaly/commit/813fb7764bb17d0821930c8385bfc378ed382957))
+* **tui:** retain input history navigation in Vim mode ([3f98868](https://github.com/folke/zaly/commit/3f9886831eecc74940b8d22a90ca31b6075a9527))
+* **tui:** route bound target actions before input controllers ([a2ecd51](https://github.com/folke/zaly/commit/a2ecd51cfba20ae5cdfc36d77b63e22d6558d65f))
+
+
+### 💅 Refactors
+
+* **tui:** implement Vim commands through shared API primitives ([a841431](https://github.com/folke/zaly/commit/a841431d577b9e9c0034754f579de81a4d323b57))
+* **tui:** organize Vim as a top-level subsystem ([52068c0](https://github.com/folke/zaly/commit/52068c000cfec43bc9d23bf374d4e9e7b1bd08cc))
+* **tui:** share target-aware clipboard and paste APIs ([1623a05](https://github.com/folke/zaly/commit/1623a05ba2faca8999f380b5c83fa324e1030e99))
+* **vim:** separate clean and application defaults ([e115c5b](https://github.com/folke/zaly/commit/e115c5bf5c7400a94d1b22a7f151fa641129d3b0))
+* **vim:** use lowercase option names consistently ([52cd332](https://github.com/folke/zaly/commit/52cd332c53ecf6766dbf11ad4b49497a67601ee2))
+
+
+### ✅ Tests
+
+* **tui:** add clean Neovim compatibility fixtures ([6f4444e](https://github.com/folke/zaly/commit/6f4444eeb1a6f84792f277adc7d2723cffa5a81a))
+
+## [0.16.2](https://github.com/folke/zaly/compare/v0.16.1...v0.16.2) (2026-12-22)
+
+
+### ✅ Tests
+
+* fix tests ([8bb0453](https://github.com/folke/zaly/commit/8bb04535b105147fecf8ed94989ada2fc4d61668))
+
+## [0.16.1](https://github.com/folke/zaly/compare/v0.16.0...v0.16.1) (2026-12-22)
+
+
+### 🩹 Fixes
+
+* **config:** improve validation diagnostics and isolate test settings ([dd404bc](https://github.com/folke/zaly/commit/dd404bc59bdba3d488db1d0858b864fbda9253d2))
+
+## [0.16.0](https://github.com/folke/zaly/compare/v0.15.0...v0.16.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **tui:** Context-aware TextContent callbacks must return a string rather than a reactive accessor. Pass an existing accessor directly, or read reactive values inside the callback instead of returning a memo.
+* **cli:** Use ui.views and ui.viewCycle to configure stream presentation instead of ui.mode, ui.reasoning and ui.collapsedTools. Plugin AppState.mode is replaced by AppState.view, and the app.widget-mode action is replaced by app.view.
+* **tui:** better handling of multi notifications + replace functionality of existing notifications
+
+### 🚀 Enhancements
+
+* **cli:** add configurable stream views ([26d7bec](https://github.com/folke/zaly/commit/26d7beccbaebce7cd1f78fa178897222ef4d3bff))
+* **cli:** allow configuring the default widget mode (compact, preview, full) ([4e7ec34](https://github.com/folke/zaly/commit/4e7ec34d0d1571cc030199e130e589cfd236337c))
+* **plugin:** expose runtime stream views ([0f0e20f](https://github.com/folke/zaly/commit/0f0e20f4e6b1af0bfd272b5eb96c16814bcb29de))
+* **tui:** add reactive stream groups ([12eff40](https://github.com/folke/zaly/commit/12eff4088ea41c5b7737ac83ff4c6fa720259dbb))
+* **tui:** better handling of multi notifications + replace functionality of existing notifications ([cfff894](https://github.com/folke/zaly/commit/cfff894c436711d8c8d488dbcafdd4391af5d77a))
+
+
+### 🩹 Fixes
+
+* **agent:** treat `jsonPath:""` as not set for the `fetch` tool. Fixes [#140](https://github.com/folke/zaly/issues/140) ([d7b8e78](https://github.com/folke/zaly/commit/d7b8e78550bd7bf33a86758d7ca813aca91794be))
+* **tui:** anchor IME candidates to the focused input cursor ([6393b28](https://github.com/folke/zaly/commit/6393b2804cd0a782c981165c9d2afc93b11a38f7)), refs [#138](https://github.com/folke/zaly/issues/138)
+
+
+### 💅 Refactors
+
+* **config:** ui.mode -&gt; ui.renderer, --mode -&gt; --renderer (backward compatible) ([21863aa](https://github.com/folke/zaly/commit/21863aa100c1d2685fe9a7ead52d8063c62bc460))
+* **tui:** simplify context-aware text content ([0eb7407](https://github.com/folke/zaly/commit/0eb74076e7f367acaac12bc38a2c2b8e1c17c95b))
+
+## [0.15.0](https://github.com/folke/zaly/compare/v0.14.0...v0.15.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* **agent:** The strict preset is removed. Saved strict configurations migrate to readonly with a warning, allowing reads except protected credentials and explicit denies while writes still require approval. The CLI no longer accepts --permission strict, and ShellPolicy no longer exposes allowRead or readAll.
+* **agent:** Linux Bash write-deny rules only protect paths that exist when the sandbox is prepared. Missing denied paths can be created and modified during that invocation when their parent is writable; later invocations protect them once they exist.
+
+### 🚀 Enhancements
+
+* **agent:** allow shared temporary files in permissive mode ([f28c305](https://github.com/folke/zaly/commit/f28c305cbb471ef67e97771429393b4b339d60ea))
+* **agent:** simplify read permissions and remove strict preset ([6e7cdcd](https://github.com/folke/zaly/commit/6e7cdcd3073b35ebdbfd22f2cd26e80387912fbe))
+
+
+### 🩹 Fixes
+
+* **agent:** avoid sandbox stubs for missing write-denied paths ([95ad8c9](https://github.com/folke/zaly/commit/95ad8c9f421203b0fb358fda84e18220066f43b7))
+* **cli:** preserve defaults for partial tool widget overrides ([e448eba](https://github.com/folke/zaly/commit/e448eba4a424c98e95939a2b1a9205f884b6d550))
+
+
+### ✅ Tests
+
+* **agent:** avoid system ripgrep dependency in sandbox profiles ([e6d045b](https://github.com/folke/zaly/commit/e6d045b4e7a9b6f36f8cb36f5120be0431b508a6))
+
+## [0.14.0](https://github.com/folke/zaly/compare/v0.13.0...v0.14.0) (2026-12-20)
+
+
+### 🚀 Enhancements
+
+* **agent:** limit and sort task listings ([debaa73](https://github.com/folke/zaly/commit/debaa734419fd076041b4c35a052d7d62aa1a953))
+* **cli:** cache automatic Zaly and pack update checks ([1cb35d8](https://github.com/folke/zaly/commit/1cb35d813981fac6493d0d155550099780e43a5d))
+* **cli:** suspend to the shell with Ctrl-Z ([e8fd73f](https://github.com/folke/zaly/commit/e8fd73f96b82e622414f47ed74b4a7a7282cf950))
+* **tui:** add input undo and redo ([c29267d](https://github.com/folke/zaly/commit/c29267d0de1020356ee2746bc2210e088b0df1af))
+
+
+### 🩹 Fixes
+
+* **agent:** allow approved project configuration writes ([5882b88](https://github.com/folke/zaly/commit/5882b880473b7e6638171d6472567c68d8f38cbe))
+* **agent:** allow tool caches in permissive sandboxes ([4fc1f80](https://github.com/folke/zaly/commit/4fc1f80994d7a025d9c80bd06d10ce8ad7312490))
+* **agent:** allow Unix sockets in sandboxed commands ([702df70](https://github.com/folke/zaly/commit/702df7087ff86df9df2da7de6b641c129baf24a9))
+* **agent:** group sandbox violations by operation and directory ([db4e2a0](https://github.com/folke/zaly/commit/db4e2a0529d3155c6a5f05022764f38b2685497e))
+* **agent:** notify swarm parents when children stop ([756b29d](https://github.com/folke/zaly/commit/756b29d01695cacd0220ab043fbdef44cb9a3a73))
+
+
+### 🤖 CI
+
+* added issue/pr templates ([49a7001](https://github.com/folke/zaly/commit/49a70013f1a2a4834587e5396d728db2db95e014))
+
 ## [0.13.0](https://github.com/folke/zaly/compare/v0.12.0...v0.13.0) (2026-12-20)
 
 

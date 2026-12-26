@@ -1,7 +1,8 @@
-import type { ActionDef } from "@zaly/tui"
+import type { Action } from "../../tui/src/input/actions.ts"
 
 import { join } from "pathe"
 import { Node, Project, SyntaxKind } from "ts-morph"
+import { Actions } from "../../tui/src/input/actions.ts"
 import { defaultActions } from "../../tui/src/input/defaults.ts"
 import { workspace } from "./utils.ts"
 
@@ -39,6 +40,17 @@ const widgets: WidgetDoc[] = [
 
 const cell = (value: string) => value.replace(/\s+/g, " ").replaceAll("|", String.raw`\|`)
 const code = (value: string) => `\`${cell(value).replaceAll("`", "&#96;")}\``
+
+export function actionBindings(action: Action): string[] {
+  const vim = new Map<string, string[]>()
+  for (const [mode, keys] of Object.entries(action.vim ?? {})) {
+    for (const key of keys) vim.set(key, [...(vim.get(key) ?? []), mode])
+  }
+  return [
+    ...(action.keys ?? []).map((key) => `${code(key)} (non-Vim)`),
+    ...[...vim].map(([key, modes]) => `${code(key)} (${modes.join(", ")})`),
+  ]
+}
 
 export function widgetReferences(): Record<string, string> {
   const project = new Project({ skipAddingFilesFromTsConfig: true })
@@ -85,7 +97,8 @@ export function widgetReferences(): Record<string, string> {
           table(Array.isArray(props) ? `Props: ${prop}` : "Props", prop)
         if (events) table("Events", events)
         if (className) {
-          const defaults: Partial<Record<string, ActionDef>> = defaultActions
+          const defaults = new Actions()
+          defaults.register(defaultActions)
           const actions = source
             .getClassOrThrow(className)
             .getPropertyOrThrow("actions")
@@ -99,12 +112,14 @@ export function widgetReferences(): Record<string, string> {
             "| --- | --- | --- | --- |"
           )
           for (const action of actions.getProperties().filter(Node.isPropertyAssignment)) {
-            const key = action.getNameNode()
-            const id = Node.isStringLiteral(key) ? key.getLiteralValue() : action.getName()
-            const def = defaults[id]
-            const keys = typeof def?.keys === "string" ? [def.keys] : def?.keys
+            const nameNode = action.getNameNode()
+            const id = Node.isStringLiteral(nameNode)
+              ? nameNode.getLiteralValue()
+              : action.getName()
+            const def = defaults.get(id)
+            const keys = def ? actionBindings(def) : []
             lines.push(
-              `| ${code(id)} | ${cell(def?.desc ?? "")} | ${def?.cmd ? code(`/${def.cmd}`) : "—"} | ${keys?.length ? keys.map(code).join(", ") : "—"} |`
+              `| ${code(id)} | ${cell(def?.desc ?? "")} | ${def?.cmd ? code(`/${def.cmd}`) : "—"} | ${keys.length ? keys.join(", ") : "—"} |`
             )
           }
         }

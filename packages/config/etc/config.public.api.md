@@ -4,6 +4,7 @@
 
 ```ts
 
+import { ActionKeySpec } from '@zaly/tui';
 import { DeepPartial } from '@zaly/shared';
 import { Emitter } from '@zaly/shared';
 import { JsonFile } from '@zaly/shared/json';
@@ -20,6 +21,7 @@ import { ReasoningEffort } from '@zaly/ai';
 import { SearchOptions } from '@zaly/agent';
 import { ShikiSelection } from '@zaly/tui';
 import { Simplify } from '@zaly/shared';
+import { VimOpt } from '@zaly/tui/vim';
 
 // @public
 export function compareVersions(a: string, b: string): Promise<number>;
@@ -44,8 +46,6 @@ export class ConfigFile<T extends ConfigScope = ConfigScope> extends JsonFile<Co
     // (undocumented)
     static load<T extends ConfigScope>(dir: string, scope: T, logger: Logger, trusted?: () => boolean): Promise<ConfigFile<T>>;
     // (undocumented)
-    refresh(): Promise<this>;
-    // (undocumented)
     get scope(): T;
     // (undocumented)
     update(patch: ConfigPatch$1): Promise<this>;
@@ -53,7 +53,7 @@ export class ConfigFile<T extends ConfigScope = ConfigScope> extends JsonFile<Co
 
 // @public (undocumented)
 export type ConfigInput = Omit<Config, "keymap"> & {
-    keymap?: Record<string, string | string[]>;
+    keymap?: Record<string, string | string[] | ActionKeySpec>;
 };
 
 // @public (undocumented)
@@ -110,7 +110,6 @@ export const defaultSettings: {
     reasoning: "medium";
     trust: "ask";
     ui: {
-        collapsedTools: string[];
         copyOnSelect: true;
         footer: {
             left: string[];
@@ -119,13 +118,30 @@ export const defaultSettings: {
         header: string[];
         images: true;
         listHeight: number;
-        mode: "fullscreen";
-        reasoning: true;
+        renderer: "fullscreen";
         sessionTree: ("assistant" | "reasoning" | "tools")[];
         shiki: "auto";
         theme: string;
         transparent: false;
         treeHeight: number;
+        viewCycle: string[];
+        views: {
+            readonly preview: {
+                readonly mode: "preview";
+                readonly tool: {
+                    readonly read: "compact";
+                };
+            };
+            readonly compact: {
+                readonly mode: "compact";
+            };
+            readonly full: {
+                readonly mode: "full";
+                readonly tool: {
+                    readonly read: "preview";
+                };
+            };
+        };
     };
     compaction: {
         backgroundEnabled: true;
@@ -164,6 +180,24 @@ export const defaultSettings: {
         provider: string;
     };
     tools: string[];
+    vim: {
+        enabled: false;
+        extras: true;
+        opt: {
+            autoindent: true;
+            clipboard: "unnamedplus";
+            expandtab: false;
+            initialmode: "insert";
+            joinspaces: false;
+            leader: string;
+            linebreak: true;
+            shiftround: true;
+            shiftwidth: number;
+            tabwidth: number;
+            timeoutlen: number;
+            wrap: true;
+        };
+    };
 };
 
 // @public (undocumented)
@@ -196,12 +230,12 @@ export type ResolvedConfig = {
     search?: SearchOptions;
     mcp?: Record<string, McpServerConfig>;
     ui: {
-        mode: "scrollback" | "fullscreen";
+        renderer: "scrollback" | "fullscreen";
+        views: Partial<Record<string, StreamView>>;
+        viewCycle: string[];
         copyOnSelect: boolean;
-        collapsedTools: string[];
         images: boolean;
         listHeight: number;
-        reasoning: boolean;
         theme: string;
         shiki: ShikiSelection;
         sessionTree: ("assistant" | "reasoning" | "tools" | "system")[];
@@ -248,7 +282,7 @@ export type ResolvedConfig = {
         write?: PathRules;
     };
     packs?: string[];
-    keymap?: Record<string, KeyPatterns>;
+    keymap?: Record<string, KeyPatterns | ActionKeySpec>;
     resources?: Record<string, ResourceFilter>;
     bash: {
         env?: Record<string, string>;
@@ -258,7 +292,15 @@ export type ResolvedConfig = {
         git: string[];
         npm: string[];
     };
+    vim: {
+        enabled: boolean;
+        extras: boolean;
+        opt: VimOpt;
+    };
 };
+
+// @public
+export function resolveStreamMode(view: StreamView, type?: Exclude<keyof StreamView, "mode">, key?: string): StreamMode;
 
 // @public (undocumented)
 export const RESOURCE_TYPES: readonly ["plugins", "skills", "commands", "themes"];
@@ -396,6 +438,22 @@ export type State = {
     inputHistory?: string[];
     custom?: Record<string, JsonObject>;
 };
+
+// @public (undocumented)
+export type StreamMode = WidgetMode | "hidden";
+
+// @public (undocumented)
+export type StreamView = {
+    mode?: WidgetMode;
+    reasoning?: StreamMode;
+    tool?: Record<string, StreamMode>;
+    message?: Record<string, StreamMode>;
+    "session:custom"?: Record<string, StreamMode>;
+    "session:state"?: Record<string, StreamMode>;
+};
+
+// @public (undocumented)
+export type WidgetMode = "compact" | "preview" | "full";
 
 // (No @packageDocumentation comment for this package)
 

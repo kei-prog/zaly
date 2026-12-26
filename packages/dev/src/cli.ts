@@ -57,6 +57,8 @@ const main = defineCommand({
         },
       },
       run: async ({ args }) => {
+        const { checkPatches } = await import("./patches.ts")
+        checkPatches()
         if (args.schemas) {
           const { generateSchemas } = await import("./schemas.ts")
           for (const pkg of await resolvePkgs()) await generateSchemas(pkg.dir)
@@ -103,7 +105,15 @@ const main = defineCommand({
       run: async ({ args, rawArgs }) => {
         const pkg = await findPkg()
         const extras = rawArgs.filter((a) => a !== "--bun")
-        if (args.bun) await exec(["bun", "test", "--parallel", ...extras])
+        if (args.bun)
+          await exec([
+            "bun",
+            "test",
+            "--preload",
+            join(workspace, "packages/dev/test/setup.ts"),
+            "--parallel",
+            ...extras,
+          ])
         if (pkg) {
           await exec(["vitest", "-r", workspace, "--project", pkg.name, "run", ...extras])
         } else {

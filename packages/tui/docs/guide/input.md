@@ -10,15 +10,27 @@ The separation means users rebind keys without patching the widgets that provide
 
 ## Dispatch phases
 
-A key event flows through three phases:
+A key event flows through five phases:
 
 ```
-phase 1 — per-node "key" bubble on the focus chain
-phase 2 — keymap lookup → actions.dispatch
-phase 3 — router.bind() globals
+phase 0 — bindings on explicit action targets of the focused node
+phase 1 — per-node "key-capture" bubble on the focus chain
+phase 2 — node action bindings → actions.dispatch
+phase 3 — per-node "key" bubble on the focus chain
+phase 4 — global action bindings
 ```
 
-Any phase can mark the event consumed via `ev.stop()`. Phase 1 is where widgets intercept raw keys (autocomplete's arrow-key takeover, for example). Phase 2 is the mainline path — most bindings live here. Phase 3 catches the rest.
+Bound targets such as selects and autocomplete get first refusal for their own
+registered actions. Only visible, mounted targets participate, and this phase
+does not bubble into their parents. For example, a select bound to an input
+handles Up/Down before a Vim controller can interpret those keys as motions.
+Keys without a target binding, including Vim `j`/`k`, continue to the controller.
+
+Any phase can consume the event. Capture allows an input controller to interpret
+a key before ordinary input action bindings. Node bindings then resolve against
+the focused node and its ancestors. Unhandled keys bubble through `key`
+listeners, where the default input controller inserts printable text. Global
+actions run last. Programmatic action dispatch does not pass through controllers.
 
 ## Authoring actions on a widget
 
@@ -73,6 +85,85 @@ renderer.actions.dispatch("app.commit")
 ```
 
 Returns `true` when something handled it, `false` otherwise.
+
+## Mode-aware key bindings
+
+Ordinary input uses `keys`. Vim input uses the mode fields, with Vim notation:
+
+```ts
+renderer.actions.register({
+  "select.next": {
+    keys: ["down"],
+    normal: ["j", "<Down>"],
+    insert: ["<Down>"],
+  },
+  "select.close": {
+    keys: ["esc"],
+    normal: ["<Esc>"],
+  },
+})
+```
+
+The mode fields are `normal`, `insert`, `visual`, and `operator`. Supplying any
+mode field replaces all Vim defaults for that action; omitted modes have no
+binding. Without mode fields, ordinary `keys` become single-key Vim mappings in
+every mode. Empty arrays explicitly clear bindings.
+
+Vim mappings support sequences and `<leader>`. They resolve through the same
+engine as `vim.map()`: node actions (bound widgets, then the focus chain) precede
+ordinary user mappings, then non-node actions, fallback mappings, and built-ins.
+Bundled extras use `{ default: true }` to register fallbacks. Literal answers, such as the character following `f`, do
+not invoke mappings. Action handlers receive `ctx.count` and `ctx.explicitCount`
+from Vim; counted navigation can use the count directly.
+
+`input.mode` is readonly and supplied by `controller.getMode(view)`, or
+`undefined` for ordinary input. It reports the individual view's mode, not the
+Vim instance's global focus. Programmatic `actions.dispatch()` remains available
+in every mode.
+
+Registration resolves authored definitions into `Action.keys` (canonical ordinary
+patterns) and `Action.vim` (mode-keyed Vim sequences). Missing properties remain
+absent so metadata-only registrations preserve existing bindings. The catalog
+has no top-level mode fields.
+
+`whichKey({ node })` limits the action list to that widget but selects shortcuts
+using the focused input's live mode; an explicit `mode` overrides that context.
+It returns string bindings and suppresses keys claimed by higher-priority
+entries. Which-key widgets update on input mode and focus changes.
+
+## Key patterns
+
+Bindings use dash-separated modifiers and one key, such as `ctrl-h` or
+`ctrl-shift-h`. Modifier names and named keys are case-insensitive; printable
+characters retain their case. Modifier order does not matter.
+
+| Modifier               | Accepted names                              |
+| ---------------------- | ------------------------------------------- |
+| Control                | `ctrl`, `control`, `c`                      |
+| Shift                  | `shift`, `s`                                |
+| Alt                    | `alt`, `a`                                  |
+| Meta / Super / Command | `meta`, `m`, `super`, `d`, `cmd`, `command` |
+
+An uppercase ASCII letter implies Shift: `C-H`, `Ctrl-Shift-h`, and
+`ctrl-shift-H` all canonicalize to `ctrl-shift-h`, distinct from `ctrl-h`.
+This applies with every modifier. Punctuation does not imply a particular
+Shift combination: `!` and `shift-1` remain distinct, since layouts differ.
+Duplicate modifiers (including aliases such as `c-ctrl-h`) are rejected.
+
+Named-key aliases include `Escape` → `esc`, `BS` → `backspace`,
+`CR` / `Return` → `enter`, `Del` → `delete`, and `Ins` → `insert`.
+`Space`, `lt`, `Bslash`, and `Bar` name space, `<`, `\`, and `|` respectively.
+`NL` / `NewLine` name `ctrl-j`. Aliases work after modifiers too:
+`Ctrl-Escape` canonicalizes to `ctrl-esc`.
+
+Keyboard events expose `alt` and `meta` as distinct flags. `meta` covers the
+Windows/Linux Super key, macOS Command, and terminal Meta. Extended CSI reports
+fold both Kitty's Super bit (8) and Meta bit (32) into `meta`, including modified
+arrows and function keys. `super`, `cmd`, `command`, and `d` are aliases for
+`meta`; `<M-h>` and `<D-h>` therefore address the same binding, distinct from
+Alt+H. Legacy input cannot represent every distinction, such as Ctrl+H versus
+Backspace or Ctrl+Shift+H versus Ctrl+H. Bindings remain distinct even when a
+terminal cannot report them.
 
 ## Global key bindings
 

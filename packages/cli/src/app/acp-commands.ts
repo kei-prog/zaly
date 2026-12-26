@@ -1,4 +1,4 @@
-import type { Action } from "@zaly/tui"
+import type { ActionSpec } from "@zaly/tui"
 import type { AcpBackend } from "../acp/backend.ts"
 import type { AcpAvailableCommand } from "../acp/types.ts"
 import type { App } from "./app.ts"
@@ -26,7 +26,7 @@ function formatAcpCommandDesc(cmd: AcpAvailableCommand, agentLabel: string): str
 export function syncAcpCommands(app: App, acp: AcpBackend): void {
   app.actions.delete({ source: ACP_COMMANDS_SOURCE })
 
-  const registered: Action[] = []
+  const registered: ActionSpec[] = []
   const seenCmds = new Set<string>()
   const agentPrefix = acp.agent.id.replace(/[^a-zA-Z0-9_-]/g, "") || "acp"
 
@@ -60,7 +60,7 @@ function buildAcpCommandAction(
   raw: AcpAvailableCommand,
   acpCommandName: string,
   slashCmd: string
-): Action {
+): ActionSpec {
   return defineAction({
     cmd: slashCmd,
     desc: formatAcpCommandDesc(raw, acp.agent.label),

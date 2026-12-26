@@ -40,10 +40,11 @@ test("alt-u / alt-d jump between user messages aligned at the top of the viewpor
     stdout: stdout as unknown as RendererOptions["stdout"],
   })
   const app = {
-    $: { ui: { collapsedTools: [], reasoning: false } },
+    $: { ui: { viewCycle: ["preview"], views: { preview: { mode: "preview" } } } },
     ctx: { widgets: new WidgetCollection() },
+    getMode: () => "preview" as const,
     renderer,
-    state: { mode: "preview" },
+    state: { view: "preview", views: { preview: { mode: "preview" } } },
   } as unknown as App
 
   // Mount and focus a real Input in the footer, matching live Zaly composer focus.
@@ -76,7 +77,7 @@ test("alt-u / alt-d jump between user messages aligned at the top of the viewpor
     stdin.send("\x1bu")
     await new Promise((r) => setTimeout(r, 200))
     await renderer.render()
-    expect(composer.state.value).toBe("")
+    expect(composer.text).toBe("")
     expect(stripAnsi(renderer.stream.rows[1] ?? "")).toContain("❯")
     expect(stripAnsi(renderer.stream.rows[1] ?? "")).toContain("SECOND PROMPT")
 
@@ -101,7 +102,7 @@ test("alt-u / alt-d jump between user messages aligned at the top of the viewpor
     await new Promise((r) => setTimeout(r, 200))
     await renderer.render()
     expect(stripAnsi(renderer.stream.rows.join("\n"))).toContain("reply-2 line 12")
-    expect(composer.state.value).toBe("")
+    expect(composer.text).toBe("")
   } finally {
     renderer.stop()
   }

@@ -11,6 +11,7 @@ export const whichKey: (props: WhichKeyProps, ...children: Node[]) => Box<{}>;
 export type WhichKeyProps = {
     filter?: Reactive<ActionFilter>;
     node?: Node;
+    mode?: Reactive<VimMode | undefined>;
     labels?: Partial<Record<string, string>>;
 };
 

@@ -75,7 +75,7 @@ async function runPrompt(model: Model, flags: string[] = []) {
       value: {
         ...config.$,
         agent: undefined,
-        permissions: { preset: "strict" },
+        permissions: { preset: "readonly" },
       },
     })
     const updateState = vi.spyOn(config.state, "update")

@@ -207,20 +207,21 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
 
     const composerInput = renderer.ui.add(() => input({ value: "" }))
     const app = {
-      $: { ui: { collapsedTools: [...defaultSettings.ui.collapsedTools], reasoning: false } },
+      $: { ui: defaultSettings.ui },
       agent,
       composer: {
         input: composerInput,
         get value() {
-          return composerInput.state.value
+          return composerInput.text
         },
       },
       copyHistory,
       ctx: { widgets: new WidgetCollection() },
+      getMode: () => "preview" as const,
       notify,
       pick,
       renderer,
-      state: { mode: "preview" },
+      state: { view: "preview", views: defaultSettings.ui.views },
       yank: yankSpy,
     } as unknown as App
 
@@ -371,14 +372,14 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
     const { app, composerInput, pick, renderer, stdin, yanked } = await createHarness(80, 20)
 
     // 1) Empty session + composer draft -> Ctrl-Y copies draft directly without opening hints
-    composerInput.state.value = "Draft before any turn"
+    composerInput.replace("Draft before any turn")
     stdin.send("\x19")
     await new Promise((r) => setTimeout(r, 20))
     expect(yanked).toEqual([{ label: "draft", text: "Draft before any turn" }])
     expect(renderer.overlay.active).toHaveLength(0)
 
     // Add a turn
-    composerInput.state.value = ""
+    composerInput.replace("")
     for (const entry of messageWidgets(
       [
         { content: "Hello", role: "user" },
@@ -454,7 +455,7 @@ describe("real Renderer E2E for copy hints & Ctrl-y", () => {
     expect(yanked.at(-1)).toEqual({ label: "input", text: "Hello" })
 
     // 7) Live composer draft gets its own badge AFTER visible stream targets
-    composerInput.state.value = "Draft follow-up"
+    composerInput.replace("Draft follow-up")
     stdin.send("\x19")
     await new Promise((r) => setTimeout(r, 20))
     await renderer.render()
